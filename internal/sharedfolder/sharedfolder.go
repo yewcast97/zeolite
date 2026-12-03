@@ -77,7 +77,7 @@ func ownDir(path string) error {
 func (f *Folders) makeRoot() error {
 	for _, dir := range []string{filepath.Dir(f.root), f.root} {
 		if err := ownDir(dir); err != nil {
-			return fmt.Errorf("preparing the Shared Folders' root: %w", err)
+			return err
 		}
 	}
 	return nil

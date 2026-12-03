@@ -79,8 +79,8 @@ type pane struct {
 
 // What a Pane says while it shows no session.
 const (
-	paneOpening = "Starting a login shell…"
-	paneEnded   = "The shell ended."
+	paneOpening = "Starting shell…"
+	paneEnded   = "Shell exited."
 )
 
 // What the controls of a Pane's strip are called: the two that add a
@@ -505,12 +505,12 @@ func (v *sandboxView) paneView(c *ui.Context, p *pane) func() {
 			// or where the shell ended.
 			switch {
 			case p.viewport != nil:
-				opening = glyphButtonIn(c, "new-session-"+n, glyphTerminal, newSessionLabel+" in "+name, newSessionLabel+": a login shell, in the browser's place", t.Text).Clicked()
+				opening = glyphButtonIn(c, "new-session-"+n, glyphTerminal, newSessionLabel+" in "+name, newSessionLabel+" — replace Viewport with a login shell (keeps Browser Tabs open)", t.Text).Clicked()
 			case (p.session == nil && !p.opening) || (p.session != nil && p.session.over):
 				opening = glyphButtonIn(c, "new-session-"+n, glyphTerminal, newSessionLabel+" in "+name, newSessionLabel, t.Text).Clicked()
 			}
 			if s := p.session; s != nil && s.agent != "" && !s.over {
-				hiding = glyphButtonIn(c, "hide-"+n, glyphHide, hideLabel+" the session of "+name, hideLabel+": its session goes on, behind its glyph in the Header", t.Text).Clicked()
+				hiding = glyphButtonIn(c, "hide-"+n, glyphHide, hideLabel+" the session of "+name, hideLabel+" — keep Agent Session running in the Header", t.Text).Clicked()
 			}
 			if len(v.panes) > 1 {
 				closing = glyphButtonIn(c, "close-pane-"+n, glyphClose, "Close "+name, closePaneLabel, t.Text).Clicked()

@@ -77,20 +77,23 @@ func (c Config) Validate() []FieldError {
 	}
 
 	if !ValidID(c.ID) {
-		add(FieldID, "the ID must be 1 to 32 lower-case letters, digits or hyphens")
+		add(FieldID, "The ID must be 1 to 32 lower-case letters, digits or hyphens")
 	}
 	if name := strings.TrimSpace(c.Name); name == "" {
-		add(FieldName, "give the sandbox a name")
+		add(FieldName, "Give the sandbox a name")
 	} else if utf8.RuneCountInString(name) > 64 {
-		add(FieldName, "the name is longer than 64 characters")
+		add(FieldName, "The name is longer than 64 characters")
 	}
 
 	if len(c.AllowedInterfaces) == 0 {
-		add(FieldAllowedInterfaces, "choose what the sandbox leaves this Mac by")
+		add(FieldAllowedInterfaces, "Select an Interface")
 	}
 	named := map[string]bool{}
 	for _, ifc := range c.AllowedInterfaces {
 		switch {
+		case ifc.Name == "":
+			add(FieldAllowedInterfaces, "Select an Interface")
+			continue
 		case !ValidInterfaceName(ifc.Name):
 			add(FieldAllowedInterfaces, "%q is not a name such as en0 or utun4", ifc.Name)
 			continue
@@ -100,9 +103,9 @@ func (c Config) Validate() []FieldError {
 		named[ifc.Name] = true
 		switch n := ifc.Expectations(); {
 		case n > 1:
-			add(FieldAllowedInterfaces, "%s: name the exit addresses you expect, or say that any will do, or any but physical, or physical: one of the four", ifc.Name)
+			add(FieldAllowedInterfaces, "%s: select only one exit address rule", ifc.Name)
 		case n == 0:
-			add(FieldAllowedInterfaces, "%s: enter the exit address you expect there, or say that any will do, or any but physical, or physical", ifc.Name)
+			add(FieldAllowedInterfaces, "%s: enter an expected exit address, or select another match rule", ifc.Name)
 		}
 		for _, a := range ifc.ExpectedExitAddresses {
 			if _, err := ParsePublicIPv4(a); err != nil {
@@ -111,7 +114,7 @@ func (c Config) Validate() []FieldError {
 		}
 	}
 	if len(c.Gate.ProbeURLs) == 0 {
-		add(FieldProbeURLs, "enter a probe URL")
+		add(FieldProbeURLs, "Enter a probe URL")
 	}
 	for _, u := range c.Gate.ProbeURLs {
 		if err := checkProbeURL(u); err != nil {
@@ -120,30 +123,32 @@ func (c Config) Validate() []FieldError {
 	}
 	if c.Gate.ProbePin != "" {
 		if raw, err := base64.StdEncoding.DecodeString(c.Gate.ProbePin); err != nil || len(raw) != sha256.Size {
-			add(FieldProbePin, "the pin must be the base64 SHA-256 of a public key")
+			add(FieldProbePin, "The pin must be the base64 SHA-256 of a public key")
 		}
 	}
 	if _, err := ParsePublicIPv4(c.Gate.Resolver); err != nil {
-		add(FieldResolver, "enter the resolver as a public IPv4 address such as %s", DefaultResolver)
+		add(FieldResolver, "Enter the Resolver as a public IPv4 address such as %s", DefaultResolver)
 	}
 
 	for _, h := range c.HostConditions {
 		switch h.Kind {
 		case WiFiSSID:
-			if h.Value == "" || len(h.Value) > 32 {
-				add(FieldHostConditions, "a Wi-Fi network name is 1 to 32 bytes")
+			if h.Value == "" {
+				add(FieldHostConditions, "Enter a Wi-Fi network name")
+			} else if len(h.Value) > 32 {
+				add(FieldHostConditions, "Wi-Fi network name must be 32 bytes or fewer")
 			}
 		default:
-			add(FieldHostConditions, "unknown Host Condition %q", h.Kind)
+			add(FieldHostConditions, "Unknown Host Condition %q", h.Kind)
 		}
 	}
 
 	switch c.Clock.Timezone {
 	case "":
-		add(FieldTimezone, "choose a timezone")
+		add(FieldTimezone, "Choose a timezone")
 	case TimezoneAuto:
 		if err := checkProbeURL(c.Clock.TimezoneProbeURL); err != nil {
-			add(FieldTimezoneProbeURL, "%s", err)
+			add(FieldTimezoneProbeURL, "Invalid timezone probe URL: %s", err)
 		}
 	default:
 		if _, err := time.LoadLocation(c.Clock.Timezone); err != nil || c.Clock.Timezone == "Local" {
@@ -160,13 +165,13 @@ func (c Config) Validate() []FieldError {
 	// /dev/shm is charged to the memory limit. The Home and /tmp are on
 	// the VM's disk, and are not.
 	if c.Resources.MemoryMB < c.Resources.ShmMB+512 {
-		add(FieldMemory, "memory must exceed /dev/shm by at least 512 MB, which counts against it")
+		add(FieldMemory, "Memory must exceed /dev/shm (which counts toward memory) by at least 512 MB")
 	}
 
 	seen := map[string]bool{}
 	for _, p := range c.Packs {
 		if p == "" {
-			add(FieldPacks, "a Capability Pack has no name")
+			add(FieldPacks, "A Capability Pack has no name")
 		} else if seen[p] {
 			add(FieldPacks, "Capability Pack %q is listed twice", p)
 		}
@@ -174,7 +179,7 @@ func (c Config) Validate() []FieldError {
 	}
 
 	if c.SharedFolder != "" && !ValidSharedFolderName(c.SharedFolder) {
-		add(FieldSharedFolder, "a Shared Folder's name is 1 to 32 lower-case letters, digits or hyphens, such as research")
+		add(FieldSharedFolder, "A Shared Folder's name is 1 to 32 lower-case letters, digits or hyphens, such as research")
 	}
 
 	// A Host Tool runs in the sandbox's Shared Folder, and what is added
@@ -183,13 +188,13 @@ func (c Config) Validate() []FieldError {
 	case c.HostTools.Enabled && c.SharedFolder == "":
 		add(FieldHostTools, "Host Tools run in the sandbox's Shared Folder: give the sandbox one")
 	case !c.HostTools.Enabled && (c.HostTools.GPU || c.HostTools.MacName || len(c.HostTools.Applications) > 0):
-		add(FieldHostTools, "the GPU, this Mac's name and its Allowed Applications are given to Host Tools, which the sandbox does not have")
+		add(FieldHostTools, "The GPU, this Mac's name and its Allowed Applications are given to Host Tools, which the sandbox does not have")
 	}
 	applications := map[string]bool{}
 	for _, name := range c.HostTools.Applications {
 		switch {
 		case !ValidApplicationName(name):
-			add(FieldHostTools, "an Allowed Application is the name of one folder of /Applications, such as Blender.app: %q is not", name)
+			add(FieldHostTools, "An Allowed Application is the name of one folder of /Applications, such as Blender.app: %q is not", name)
 		case applications[name]:
 			add(FieldHostTools, "%s is an Allowed Application twice", name)
 		}
@@ -199,7 +204,7 @@ func (c Config) Validate() []FieldError {
 	// An agent started by an ACP Bridge works in the sandbox's Shared
 	// Folder, which is the one folder its client and it both have.
 	if c.ACPBridge && c.SharedFolder == "" {
-		add(FieldACPBridge, "an ACP Bridge's agent works in the sandbox's Shared Folder: give the sandbox one")
+		add(FieldACPBridge, "An ACP Bridge's agent works in the sandbox's Shared Folder: give the sandbox one")
 	}
 	return errs
 }

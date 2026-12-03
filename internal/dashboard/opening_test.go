@@ -184,7 +184,7 @@ func TestTheOpeningGivesWayToThePage(t *testing.T) {
 	if h.d.opening == nil || h.tt.HasText("Research") {
 		t.Fatalf("at its first frame the window shows %q, want the Opening alone", h.tt.Texts())
 	}
-	if _, ok := h.tt.Access("zeolite is starting. Skip the Opening"); !ok {
+	if _, ok := h.tt.Access("Skip Opening"); !ok {
 		t.Error("the Opening has no label for whoever does not see it")
 	}
 	h.tt.Advance(openingLasts / 3)

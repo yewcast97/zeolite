@@ -180,10 +180,10 @@ func (v *sandboxView) arrange() {
 // stand that way already, or the page has no room for another beside
 // the Panes that show a browser, which keep their size.
 const (
-	fullAcross  = "No more than four Panes stand side by side"
-	fullDown    = "No more than four Panes stand one over another"
-	tightAcross = "No room for another Pane beside this one: a Pane that shows a browser keeps its width"
-	tightDown   = "No room for another Pane below this one: a Pane that shows a browser keeps its height"
+	fullAcross  = "Maximum 4 Panes wide"
+	fullDown    = "Maximum 4 Panes tall"
+	tightAcross = "Not enough width (Viewports require 480×340)"
+	tightDown   = "Not enough height (Viewports require 480×340)"
 )
 
 // cannotDivide says why a Pane cannot be divided now, stacked or side by

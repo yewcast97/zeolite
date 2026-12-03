@@ -135,6 +135,16 @@ func TestInvalidFields(t *testing.T) {
 	}
 }
 
+func TestSetupIdentifiesMissingSelections(t *testing.T) {
+	cfg := gated()
+	cfg.AllowedInterfaces = []AllowedInterface{{AnyExitAddress: true}}
+	cfg.HostConditions = []HostCondition{{Kind: WiFiSSID}}
+	want := []FieldError{{FieldAllowedInterfaces, "Select an Interface"}, {FieldHostConditions, "Enter a Wi-Fi network name"}}
+	if got := cfg.Validate(); !slices.Equal(got, want) {
+		t.Errorf("validation = %v, want %v", got, want)
+	}
+}
+
 func TestParseExitAddressUnmaps(t *testing.T) {
 	a, err := ParseExitAddress(" ::ffff:203.0.113.7\n")
 	if err != nil {

@@ -21,7 +21,7 @@ const (
 	// LockProbeUnanswered: the probe got no answer.
 	LockProbeUnanswered LockReason = "Probe Unanswered"
 	// LockHostCondition: a Host Condition is unmet.
-	LockHostCondition LockReason = "Host Condition"
+	LockHostCondition LockReason = "Host Condition Unmet"
 	// LockPhysicalExitUnknown: the Interface in use expects this Mac's
 	// physical exit address, or any but it, and the app does not know this
 	// Mac's physical exit address now.

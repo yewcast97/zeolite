@@ -204,11 +204,11 @@ func (b *browser) take(tabs []viewport.BrowserTab) {
 
 // memoryIsFull is what the control that has a Pane show a browser says
 // while the sandbox has too much of its memory in use for another.
-const memoryIsFull = "The sandbox's memory is nearly all in use"
+const memoryIsFull = "Sandbox memory is nearly full"
 
 // paneTooSmall is what that control says on a Pane that is smaller than
 // a Viewport may be.
-var paneTooSmall = fmt.Sprintf("This Pane is too small to show a browser, which takes %d by %d", viewportMinWidth, viewportMinHeight)
+var paneTooSmall = fmt.Sprintf("Pane too small for Viewport (min %d×%d)", viewportMinWidth, viewportMinHeight)
 
 // memoryIsNearlyFull is whether the sandbox has so much of its memory in
 // use that no Pane of it is made to show a browser. Where its
@@ -245,13 +245,13 @@ func (v *sandboxView) cannotShow(p *pane, m pack.Manifest) string {
 // says to whoever rests the pointer on it: what it does, and what
 // becomes of the session the Pane shows.
 func showSays(p *pane, m pack.Manifest) string {
-	says := showLabel(m) + " in this Pane"
+	says := showLabel(m) + " here"
 	switch s := p.session; {
 	case s == nil || s.over:
 	case s.agent != "":
-		says += ": its session goes on, behind its glyph in the Header"
+		says += " (hides running Agent Session)"
 	default:
-		says += ": its shell ends, with what runs in it"
+		says += " (ends plain shell and its programs)"
 	}
 	return says
 }

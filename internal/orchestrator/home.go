@@ -34,7 +34,7 @@ func (o *Orchestrator) RemoveHome(ctx context.Context, sandboxID string) error {
 		return fmt.Errorf("the sandbox is running: stop it before its Home is deleted")
 	}
 	if _, err := o.docker.VolumeRemove(ctx, HomeVolume(sandboxID), client.VolumeRemoveOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
-		return fmt.Errorf("deleting the sandbox's Home: %w", err)
+		return err
 	}
 	return nil
 }

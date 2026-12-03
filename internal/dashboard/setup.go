@@ -53,7 +53,7 @@ func (v *sandboxView) setupView(c *ui.Context) {
 	ui.Scroll(c).Grow(1).FillWidth().Children(func() {
 		ui.Column(c).Gap(t.Space(4)).Padding(t.Space(5), t.Space(4), t.Space(8), t.Space(4)).MaxWidth(formWidth).Font(chromeFont).Children(func() {
 			if running(v.status.State) {
-				ui.Text(c, "Running: Check starts it again where this changed; what is in its Panes ends with that.").FontSize(textSmall).TextColor(t.TextMuted)
+				ui.Text(c, "Sandbox is running. Changes apply on restart (or via Check), which closes open Panes.").FontSize(textSmall).TextColor(t.TextMuted)
 			}
 			ui.Form(c, func() {
 				field("Name", sandbox.FieldName, "", func() {
@@ -63,25 +63,25 @@ func (v *sandboxView) setupView(c *ui.Context) {
 
 				ui.Fieldset(c, partNetwork, func() {
 					v.networkCheck(c, row)
-					v.leavesByField(c, row)
+					v.interfacesField(c, row)
 					ui.Field(c, "Probe URLs", func() {
-						row("Probe URLs", "HTTPS endpoints that answer with the caller's address as plain text, one per line. Each is asked every two seconds, and every second while an answer is overdue. An answer with an expected exit address keeps the gate open; one with another locks it.", ui.Start, func() {
+						row("Probe URLs", "Enter one HTTPS URL per line. Each must return the caller’s exit address as plain text. Probes run every two seconds, or every second while overdue. An expected address keeps the gate open. A mismatch locks it.", ui.Start, func() {
 							c.Key("probe")
 							ui.TextArea(c, &d.probeURLs).Height(t.Space(18)).Grow(1)
 						})
 					}).Error(errorOn(v.errs, sandbox.FieldProbeURLs))
 					field("Probe pin", sandbox.FieldProbePin, "Optional: the base64 SHA-256 of the public key the probe endpoints must present.", func() {
 						c.Key("pin")
-						ui.TextInput(c, &d.probePin).Placeholder("none").Grow(1)
+						ui.TextInput(c, &d.probePin).Placeholder("Optional (base64 SHA-256)").Grow(1)
 					})
-					field("Resolver", sandbox.FieldResolver, "The public DNS resolver the sandbox's name queries go to, as an IPv4 address. It is the only one the sandbox reaches.", func() {
+					field("Resolver", sandbox.FieldResolver, "Enter the public IPv4 address of the Resolver. All sandbox DNS lookups go there.", func() {
 						c.Key("resolver")
 						ui.TextInput(c, &d.resolver).Placeholder(sandbox.DefaultResolver).Grow(1)
 					})
 					ui.Field(c, "Hold", func() {
 						row("Hold", holdHelp, ui.Center, func() {
 							c.Key("hold")
-							ui.Checkbox(c, &d.hold, "Keep its connections while no probe answers")
+							ui.Checkbox(c, &d.hold, "Hold open connections when probes time out")
 						})
 					})
 					// The Host Conditions, under a label as short as
@@ -100,7 +100,7 @@ func (v *sandboxView) setupView(c *ui.Context) {
 									}
 								})
 							}
-							row("Host Conditions", "The gate is locked while any of these does not hold on this Mac, or cannot be read.", ui.Center, func() {
+							row("Host Conditions", "The gate locks if any Host Condition is unmet or cannot be read.", ui.Center, func() {
 								if glyphButton(c, "condition-add", glyphAdd, "Add Host Condition").Clicked() {
 									d.conditions = append(d.conditions, &conditionDraft{kind: conditionLabels[sandbox.HostConditionKinds[0]]})
 								}
@@ -118,16 +118,16 @@ func (v *sandboxView) setupView(c *ui.Context) {
 							ui.Column(c).Gap(t.Space(1)).Children(func() {
 								row("Host Tools", hostToolsHelp, ui.Center, func() {
 									c.Key("host-tools")
-									ui.Checkbox(c, &d.hostTools, "Run this Mac's programs in the folder")
+									ui.Checkbox(c, &d.hostTools, "Allow Mac programs in Shared Folder")
 								})
 								if d.hostTools {
 									row("The GPU", hostGPUHelp, ui.Center, func() {
 										c.Key("host-tools-gpu")
-										ui.Checkbox(c, &d.hostGPU, "With this Mac's GPU")
+										ui.Checkbox(c, &d.hostGPU, "Allow GPU access")
 									})
 									row("This Mac's name", hostMacNameHelp, ui.Center, func() {
 										c.Key("host-tools-name")
-										ui.Checkbox(c, &d.hostMacName, "With this Mac's name")
+										ui.Checkbox(c, &d.hostMacName, "Allow Mac hostname")
 									})
 									v.allowedApplicationRows(c, row)
 								}
@@ -178,7 +178,7 @@ func (v *sandboxView) setupView(c *ui.Context) {
 						c.Key("cpus")
 						ui.NumberInput(c, &d.cpus, 1, 64, 1).Width(fieldNarrow)
 					})
-					field("Memory (GB)", sandbox.FieldMemory, "/dev/shm is memory and counts against it. The sandbox's Home, /workspace, is on the VM's disk: it is kept when the sandbox stops, and has no limit of its own. So is /tmp, which is emptied when the sandbox stops.", func() {
+					field("Memory (GB)", sandbox.FieldMemory, "Includes /dev/shm. Home (/workspace) uses the VM’s disk, has no separate size limit and survives stops. /tmp also uses disk and clears on stop.", func() {
 						c.Key("memory")
 						ui.NumberInput(c, &d.memoryGB, 1, 256, 1).Width(fieldNarrow)
 					})
@@ -211,6 +211,8 @@ func (v *sandboxView) setupView(c *ui.Context) {
 						switch {
 						case len(v.errs) > 0:
 							ui.Text(c, "Not saved: see the fields marked above.").TextColor(t.Danger)
+						case v.saved && running(v.status.State):
+							ui.Text(c, "Saved. Restart or click Check to apply.").TextColor(t.TextMuted)
 						case v.saved:
 							ui.Text(c, "Saved.").TextColor(t.TextMuted)
 						}
@@ -229,11 +231,11 @@ func checkLine(c *ui.Context, row formRow, holds bool, says string, controls fun
 	ui.Field(c, "", func() {
 		row("", "", ui.Center, func() {
 			if holds {
-				glyphCheck.view(c, t.Success, glyphCell).Label("This holds")
+				glyphCheck.view(c, t.Success, glyphCell).Label("Gate open")
 			} else {
-				stateGlyphs[sandbox.StateStopped].view(c, t.TextMuted, glyphCell).Label("This does not hold yet")
+				stateGlyphs[sandbox.StateStopped].view(c, t.TextMuted, glyphCell).Label("Not verified")
 			}
-			ui.Text(c, says).FontSize(textSmall).TextColor(t.TextMuted).Grow(1).Shrink(1)
+			ui.Text(c.Key("gate-status"), says).FontSize(textSmall).TextColor(t.TextMuted).Grow(1).Shrink(1)
 			controls()
 		})
 	})
@@ -246,7 +248,7 @@ func (v *sandboxView) networkCheck(c *ui.Context, row formRow) {
 	t := c.Theme()
 	holds, says := v.networkLine()
 	checkLine(c, row, holds, says, func() {
-		tip := "Check: save this and start the sandbox, to see what its gate says here."
+		tip := "Save Setup and start sandbox to test its gate"
 		if glyphButtonIn(c, "check", glyphCheck, "Check", tip, t.Accent).Disabled(v.busy).Clicked() {
 			v.d.check(v.id)
 		}
@@ -255,7 +257,7 @@ func (v *sandboxView) networkCheck(c *ui.Context, row formRow) {
 
 // heldSays is what the app says of a gate that is locked while its Hold
 // lasts.
-const heldSays = "its connections are kept, what it sends waits, and it makes no new one"
+const heldSays = "holding existing connections · outbound sends waiting · new connections blocked"
 
 // networkLine is whether the sandbox's network is as required now, and
 // what the app says of it: what its gate does.
@@ -264,23 +266,17 @@ func (v *sandboxView) networkLine() (holds bool, says string) {
 	case sandbox.StateStarting:
 		return false, "Starting…"
 	case sandbox.StateGateOpen:
-		says = "Gate open"
+		says = v.status.String()
 		if v.gate.Interface != "" {
-			says += " · leaves by " + v.gate.Interface
-		}
-		if v.status.ExitAddress != "" {
-			says += " · seen at " + v.status.ExitAddress
+			says += " · Interface " + v.gate.Interface
 		}
 		return true, says
 	case sandbox.StateGateLocked:
-		says = "Gate locked"
-		if v.status.LockReason != "" {
-			says += ": " + string(v.status.LockReason)
-		}
+		says = v.status.String()
 		if v.gate.Held {
 			says += " · " + heldSays
 		}
 		return false, says
 	}
-	return false, "Not checked yet: Check starts the sandbox, and its gate says."
+	return false, "Not checked yet. Click Check to start the sandbox and verify the gate."
 }

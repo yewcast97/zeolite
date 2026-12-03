@@ -39,25 +39,25 @@ func (v *sandboxView) glyphsView(c *ui.Context) {
 // asks for its user.
 func (v *sandboxView) sessionGlyphSays(s *session) (label, tip string) {
 	title := agentTitle(s.agent)
-	where := "hidden"
-	tip = title + " · hidden: drag it onto a Pane to show it there"
+	where := "Hidden"
+	tip = title + " · Hidden — drag onto a Pane to show"
 	if v.roomForPane() {
-		tip = title + " · hidden: click to show it in a new Pane, or drag it onto a Pane"
+		tip = title + " · Hidden — click to open in a new Pane, or drag onto a Pane"
 	}
 	for i, p := range v.panes {
 		if p.session == s {
 			where = "in " + paneName(i)
-			tip = title + " · " + where + ": drag it onto another Pane to move it there"
+			tip = title + " · " + where + " — click to focus, or drag onto another Pane to swap"
 		}
 	}
 	label = title + ", " + where
 	switch {
 	case s.agentEnded:
-		label += ", its agent ended"
-		tip += " · its agent ended"
+		label += ", agent exited"
+		tip += " · agent exited"
 	case s.attention:
-		label += ", asks for you"
-		tip += " · asks for you"
+		label += ", needs attention"
+		tip += " · needs attention"
 	}
 	return label, tip
 }

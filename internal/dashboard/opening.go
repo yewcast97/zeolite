@@ -72,7 +72,7 @@ func (d *Dashboard) openingView(c *ui.Context) bool {
 	end := func() { d.opening = nil }
 	c.OnWindowShortcut(0, ui.KeyEscape, end)
 	c.Key("opening")
-	ui.ButtonBase(c).Fill().AutoFocus().Label("zeolite is starting. Skip the Opening").OnClick(end).Draw(o.paint)
+	ui.ButtonBase(c).Fill().AutoFocus().Label("Skip Opening").OnClick(end).Draw(o.paint)
 	return true
 }
 

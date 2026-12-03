@@ -280,6 +280,12 @@ func (b *fakeBackend) ACPBridgeCommand(sandboxID, agent string) string {
 	return "/Applications/zeolite.app/Contents/MacOS/zeolite acp-bridge " + sandboxID + " " + agent
 }
 
+func (b *fakeBackend) saveCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.saved)
+}
+
 func (b *fakeBackend) lastSaved() []sandbox.Config {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -864,7 +870,7 @@ func TestEmptyDashboardOffersANewSandbox(t *testing.T) {
 		t.Fatalf("an empty dashboard shows %q", h.tt.Texts())
 	}
 	h.click("New Sandbox")
-	h.settle("the new sandbox's Setup", func() bool { return h.tt.HasText("Leaves by") })
+	h.settle("the new sandbox's Setup", func() bool { return h.tt.HasText("Interfaces") })
 	if len(h.d.configs) != 1 || h.d.configs[0].Name != "Sandbox 1" || h.d.configs[0].Gate.Resolver != sandbox.DefaultResolver {
 		t.Errorf("configs %+v", h.d.configs)
 	}
@@ -885,12 +891,12 @@ func TestSetupShowsErrorsOnTheirFieldsAndRefusesToSave(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Clock.Timezone = "Mars/Olympus"
 	h := newHarness(t, []sandbox.Config{cfg})
-	saves := len(h.backend.saved)
+	saves := h.backend.saveCount()
 
 	h.replace("Resolver", "192.168.5.3")
 	h.click("Save")
 	for _, want := range []string{
-		"enter the resolver as a public IPv4 address such as 1.1.1.1",
+		"Enter the Resolver as a public IPv4 address such as 1.1.1.1",
 		`"Mars/Olympus" is not an IANA timezone name`,
 		"Not saved: see the fields marked above.",
 	} {
@@ -898,7 +904,7 @@ func TestSetupShowsErrorsOnTheirFieldsAndRefusesToSave(t *testing.T) {
 			t.Errorf("the form does not show %q; it shows %q", want, h.tt.Texts())
 		}
 	}
-	if len(h.backend.saved) != saves || h.d.configs[0].Gate.Resolver != sandbox.DefaultResolver {
+	if h.backend.saveCount() != saves || h.d.configs[0].Gate.Resolver != sandbox.DefaultResolver {
 		t.Error("a config with errors was saved")
 	}
 
@@ -906,7 +912,7 @@ func TestSetupShowsErrorsOnTheirFieldsAndRefusesToSave(t *testing.T) {
 	h.find("Timezone", "berlin")
 	h.replace("Name", "研究")
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	got := h.backend.lastSaved()[0]
 	if got.Gate.Resolver != "9.9.9.9" || got.Clock.Timezone != "Europe/Berlin" || got.Name != "研究" || got.ID != "s1" {
 		t.Errorf("saved %+v", got)
@@ -925,7 +931,7 @@ func TestTheGatesAddressesAreOfferedAmongThoseExpected(t *testing.T) {
 	cfg.AllowedInterfaces = append(cfg.AllowedInterfaces, sandbox.AllowedInterface{Name: "utun4", AnyExitAddress: true})
 	h := newHarness(t, []sandbox.Config{cfg})
 	v := h.d.view("s1")
-	const exits = "Expected exit addresses of way out 1"
+	const exits = "Expected exit addresses for Interface 1"
 	offered := func() string {
 		texts := h.tt.Texts()
 		from := slices.Index(texts, seenByGate)
@@ -1017,9 +1023,9 @@ func TestTheGatesAddressesAreOfferedAmongThoseExpected(t *testing.T) {
 	if got := v.draft.interfaces[0].exits; got != "203.0.113.7, 198.51.100.77, 192.0.2.5, 198.51.100.9" || h.tt.HasText(seenByGate) {
 		t.Fatalf("after a click on the address offered the row expects %q: %q", got, h.tt.Texts())
 	}
-	saves := len(h.backend.saved)
+	saves := h.backend.saveCount()
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	if got := h.backend.lastSaved()[0].AllowedInterfaces[0].ExpectedExitAddresses; !slices.Equal(got, []string{"203.0.113.7", "198.51.100.77", "192.0.2.5", "198.51.100.9"}) {
 		t.Errorf("saved the expected exit addresses %q", got)
 	}
@@ -1074,7 +1080,7 @@ func TestSavingSetupPreservesFractionalResources(t *testing.T) {
 func TestSharedMemorySaysWhatItIs(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
 	told := h.told("About /dev/shm (GB)")
-	for _, want := range []string{"Chromium and 3D engines crash with less than 2 GB", "counts against the sandbox's memory"} {
+	for _, want := range []string{"can crash with less than 2 GB", "counts against the sandbox's memory"} {
 		if !strings.Contains(told, want) {
 			t.Errorf("/dev/shm does not say %q: %s", want, told)
 		}
@@ -1262,10 +1268,10 @@ func TestStartRefusesAnInvalidConfig(t *testing.T) {
 	cfg.Gate.ProbeURLs = nil
 	h := newHarness(t, []sandbox.Config{cfg})
 	h.click("Start")
-	if len(h.backend.started) != 0 || len(h.backend.saved) != 0 {
+	if len(h.backend.started) != 0 || h.backend.saveCount() != 0 {
 		t.Fatal("an invalid config was saved or started")
 	}
-	if !h.tt.HasText("enter a probe URL") || !h.tt.HasText("Not saved: see the fields marked above.") {
+	if !h.tt.HasText("Enter a probe URL") || !h.tt.HasText("Not saved: see the fields marked above.") {
 		t.Errorf("the window does not say what is wrong: %q", h.tt.Texts())
 	}
 	// Check starts nothing either.
@@ -1423,7 +1429,7 @@ func TestMCPCallsAreListed(t *testing.T) {
 	// The session behind the list goes on, and is not looked at: what it
 	// asks for marks its sandbox.
 	h.connOf("s1", 0).shell.Write([]byte("\a"))
-	h.settle("the ring to be told", func() bool { return h.needs("s1") == "A session asks for you" })
+	h.settle("the ring to be told", func() bool { return h.needs("s1") == "Session needs attention" })
 	h.click(mcpCallsLabel)
 	h.settle("the Pane again", func() bool { return h.tt.HasText("Terminal") && h.needs("s1") == "" })
 	// A sandbox that stops has no list to show at its next start.
@@ -1474,7 +1480,7 @@ func TestViewportIsPacedByTheView(t *testing.T) {
 
 	// With the viewport out of sight nothing more is asked of the stream.
 	h.click("Setup")
-	h.settle("the Setup", func() bool { return h.tt.HasText("Leaves by") })
+	h.settle("the Setup", func() bool { return h.tt.HasText("Interfaces") })
 	time.Sleep(50 * time.Millisecond)
 	asked := stream.timesAsked()
 	for i := 0; i < 20; i++ {
@@ -1667,18 +1673,23 @@ func TestHostToolsInTheSetup(t *testing.T) {
 	}
 
 	h := newHarness(t, []sandbox.Config{cfg})
-	if h.tt.HasText("Run this Mac's programs in the folder") {
+	if h.tt.HasText("Allow Mac programs in Shared Folder") {
 		t.Fatalf("with no Shared Folder the Setup offers Host Tools: %q", h.tt.Texts())
 	}
 	h.giveFolder("research")
-	if !h.tt.HasText("Run this Mac's programs in the folder") || h.tt.HasText("With this Mac's GPU") || h.tt.HasText("With this Mac's name") {
+	if !h.tt.HasText("Allow Mac programs in Shared Folder") || h.tt.HasText("Allow GPU access") || h.tt.HasText("Allow Mac hostname") {
 		t.Fatalf("with a Shared Folder the Setup shows %q", h.tt.Texts())
 	}
 	texts := h.told("About Host Tools")
 	for _, want := range []string{
-		"by the tool run of the MCP server macos", "under the Host Tool Wall", "the system's own software, Homebrew's and the sandbox's Allowed Applications",
-		"none of your files, no network, no other program, no window", "which packages of Homebrew's you have installed",
-		"fills this Mac's disk, which nothing bounds", "do not open it as a program",
+		"macos MCP server’s run tool",
+		"Under the Host Tool Wall",
+		"read system software, Homebrew and Allowed Applications",
+		"write only in the Shared Folder and Host Tool Scratch",
+		"no access to personal files, network, other programs or windows",
+		"installed Homebrew packages and the Mac model and chip",
+		"Writes can fill the disk",
+		"avoid running them as programs",
 	} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("what is said of Host Tools lacks %q: %s", want, texts)
@@ -1690,18 +1701,18 @@ func TestHostToolsInTheSetup(t *testing.T) {
 		t.Errorf("what is said of Host Tools still gives it /Applications: %s", texts)
 	}
 	h.park()
-	h.click("Run this Mac's programs in the folder")
-	if !h.tt.HasText("With this Mac's GPU") || !h.tt.HasText("With this Mac's name") {
+	h.click("Allow Mac programs in Shared Folder")
+	if !h.tt.HasText("Allow GPU access") || !h.tt.HasText("Allow Mac hostname") {
 		t.Fatalf("with Host Tools the Setup shows %q", h.tt.Texts())
 	}
-	if texts := h.told("About The GPU") + h.told("About This Mac's name"); !strings.Contains(texts, "what Metal and VideoToolbox need") || !strings.Contains(texts, "The name often holds its owner's") {
+	if texts := h.told("About The GPU") + h.told("About This Mac's name"); !strings.Contains(texts, "through Metal and VideoToolbox") || !strings.Contains(texts, "hostname often contains your name") {
 		t.Errorf("what is said of the GPU and the name: %s", texts)
 	}
 	h.park()
-	h.click("With this Mac's GPU")
-	saves := len(h.backend.saved)
+	h.click("Allow GPU access")
+	saves := h.backend.saveCount()
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	if got := h.backend.lastSaved()[0]; got.SharedFolder != "research" || !reflect.DeepEqual(got.HostTools, sandbox.HostTools{Enabled: true, GPU: true}) {
 		t.Errorf("saved %+v", got)
 	}
@@ -1709,11 +1720,11 @@ func TestHostToolsInTheSetup(t *testing.T) {
 	// Given none again, the sandbox has no Host Tools, and their
 	// switches are not shown.
 	h.giveFolder(sharedFolderNone)
-	if h.tt.HasText("Run this Mac's programs in the folder") {
+	if h.tt.HasText("Allow Mac programs in Shared Folder") {
 		t.Errorf("with no Shared Folder the Setup still offers Host Tools: %q", h.tt.Texts())
 	}
 	h.click("Save")
-	h.settle("the config to be saved again", func() bool { return len(h.backend.saved) == saves+2 })
+	h.settle("the config to be saved again", func() bool { return h.backend.saveCount() == saves+2 })
 	if got := h.backend.lastSaved()[0]; got.SharedFolder != "" || !reflect.DeepEqual(got.HostTools, sandbox.HostTools{}) {
 		t.Errorf("with no Shared Folder again, saved %+v", got)
 	}
@@ -1748,7 +1759,7 @@ func TestACPBridgeInTheSetup(t *testing.T) {
 	if back.HostTools.Enabled {
 		t.Errorf("an ACP Bridge gave the sandbox Host Tools: %+v", back.HostTools)
 	}
-	// Switching it starts a running sandbox again.
+	// Check must restart a sandbox to apply a changed ACP Bridge.
 	without := back
 	without.ACPBridge = false
 	if sameStart(back, without) {
@@ -1765,20 +1776,23 @@ func TestACPBridgeInTheSetup(t *testing.T) {
 	}
 	texts := h.told("About ACP Bridge")
 	for _, want := range []string{
-		"an editor such as Zed or any other program that speaks the protocol", "give it to the client to start in that agent's place", "Each glyph under it copies a command", "in this Shared Folder",
-		"Install the agent there first, and log in to it, in a Terminal Session", "claude-agent-acp and codex-acp",
-		"a session in any other folder is refused",
-		"none of the client's files, no terminal of this Mac, none of the client's MCP servers, and no path of this Mac outside this folder",
-		"What the client does with what an agent says is the client's", "by none of the sandbox's ways out", "settings an editor reads among it",
-		"No Pane shows an agent started so", "starts a running sandbox again",
+		"ACP clients such as Zed",
+		"in this Shared Folder",
+		"Install the agent and log in using a Terminal Session first",
+		"claude-agent-acp and codex-acp respectively",
+		"Copy a command below and use it to start the agent from the client",
+		"Sessions outside this folder are refused",
+		"cannot access client files, Mac terminals, client MCP servers or Mac paths outside the folder",
+		"No Pane shows these agents",
+		"Anything the client fetches or opens uses your Mac’s network directly",
+		"agent-written files, including editor settings",
 	} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("what is said of the ACP Bridge lacks %q: %s", want, texts)
 		}
 	}
-	// The words the glossary keeps from it, and the one the window never
-	// says for a way out.
-	for _, never := range []string{"proxy", "gateway", "relay", "remote agent", "agent server", "connector", "adapter", "interface"} {
+	// The glossary reserves these terms for other concepts.
+	for _, never := range []string{"proxy", "gateway", "relay", "remote agent", "agent server", "connector", "adapter"} {
 		if strings.Contains(strings.ToLower(acpBridgeHelp+acpBridgeLabel), never) {
 			t.Errorf("what is said of the ACP Bridge says %q", never)
 		}
@@ -1817,9 +1831,9 @@ func TestACPBridgeInTheSetup(t *testing.T) {
 			t.Errorf("the control for %s copied %q, want %q", a.Title, got, want)
 		}
 	}
-	saves := len(h.backend.saved)
+	saves := h.backend.saveCount()
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	if got := h.backend.lastSaved()[0]; got.SharedFolder != "research" || !got.ACPBridge || got.HostTools.Enabled {
 		t.Errorf("saved %+v", got)
 	}
@@ -1831,7 +1845,7 @@ func TestACPBridgeInTheSetup(t *testing.T) {
 		t.Errorf("with no Shared Folder the Setup still offers an ACP Bridge: %q", h.tt.Texts())
 	}
 	h.click("Save")
-	h.settle("the config to be saved again", func() bool { return len(h.backend.saved) == saves+2 })
+	h.settle("the config to be saved again", func() bool { return h.backend.saveCount() == saves+2 })
 	if got := h.backend.lastSaved()[0]; got.SharedFolder != "" || got.ACPBridge {
 		t.Errorf("with no Shared Folder again, saved %+v", got)
 	}
@@ -1869,12 +1883,18 @@ func TestAllowedApplicationsInTheSetup(t *testing.T) {
 	if h.tt.HasText("Allowed Applications") {
 		t.Fatalf("without Host Tools the Setup shows %q", h.tt.Texts())
 	}
-	h.click("Run this Mac's programs in the folder")
+	h.click("Allow Mac programs in Shared Folder")
 	if !h.tt.HasText("Allowed Applications") || h.count("Allowed Application 1") != 0 {
 		t.Fatalf("with Host Tools the Setup shows %q", h.tt.Texts())
 	}
 	texts := h.told("About Allowed Applications")
-	for _, want := range []string{"folders of /Applications", "not even whether it is installed", "Xcode is one of them", "A link in /Applications is not offered"} {
+	for _, want := range []string{
+		"folders in /Applications",
+		"hides unlisted applications, including whether they are installed",
+		"Xcode is optional",
+		"command line tools work without it",
+		"Symlinks in /Applications are excluded",
+	} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("what is said of the Allowed Applications lacks %q: %s", want, texts)
 		}
@@ -1903,9 +1923,9 @@ func TestAllowedApplicationsInTheSetup(t *testing.T) {
 	}
 	h.click("Remove Allowed Application 3")
 	h.click("Remove Allowed Application 1")
-	saves := len(h.backend.saved)
+	saves := h.backend.saveCount()
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	if got, want := h.backend.lastSaved()[0].HostTools, (sandbox.HostTools{Enabled: true, Applications: []string{"Xcode.app"}}); !reflect.DeepEqual(got, want) {
 		t.Errorf("saved %+v, want %+v", got, want)
 	}
@@ -1965,11 +1985,11 @@ func TestASharedFolderInTheSetup(t *testing.T) {
 	}
 	texts := h.told("About "+sharedFolderField) + h.told("About Memory (GB)")
 	for _, want := range []string{
-		"mounted at /workspace/shared, beside the sandbox's Home, /workspace, which is its own",
-		"Choose one there is, or New folder… and name it",
+		"/workspace/shared, beside its own Home at /workspace",
+		"Select an existing Shared Folder or choose New folder… and enter a name",
 		"/Users/Shared/zeolite/shared.noindex/<name>",
-		"Sandboxes given the same folder mount the same one: each reads and writes all of it.",
-		"The sandbox's Home, /workspace, is on the VM's disk: it is kept when the sandbox stops, and has no limit of its own.",
+		"can read and write all its files",
+		"Home (/workspace) uses the VM’s disk, has no separate size limit and survives stops",
 	} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("the form does not say %q: %s", want, texts)
@@ -1992,13 +2012,13 @@ func TestASharedFolderInTheSetup(t *testing.T) {
 	h.tt.Frame()
 
 	// One that is there is chosen, and is the sandbox's.
-	saves := len(h.backend.saved)
+	saves := h.backend.saveCount()
 	h.giveFolder("notes")
 	if h.tt.HasText(newSharedFolderName) {
 		t.Errorf("with a folder chosen the Setup asks for a new one's name: %q", h.tt.Texts())
 	}
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	if got := h.backend.lastSaved(); got[0].SharedFolder != "notes" || got[1].SharedFolder != "" {
 		t.Errorf("saved %+v", got)
 	}
@@ -2007,21 +2027,21 @@ func TestASharedFolderInTheSetup(t *testing.T) {
 	// error on the field, as no name is, and nothing is saved.
 	h.giveFolder("My Folder")
 	h.click("Save")
-	if !h.tt.HasText("a Shared Folder's name is 1 to 32 lower-case letters, digits or hyphens, such as research") {
+	if !h.tt.HasText("A Shared Folder's name is 1 to 32 lower-case letters, digits or hyphens, such as research") {
 		t.Errorf("a bad name is not refused on its field: %q", h.tt.Texts())
 	}
 	h.replace(newSharedFolderName, "")
 	h.click("Save")
-	if !h.tt.HasText("name the new Shared Folder, or choose None") {
+	if !h.tt.HasText("Name the new Shared Folder, or choose None") {
 		t.Errorf("a new folder with no name is not refused on its field: %q", h.tt.Texts())
 	}
-	if len(h.backend.saved) != saves+1 || h.d.configs[0].SharedFolder != "notes" {
+	if h.backend.saveCount() != saves+1 || h.d.configs[0].SharedFolder != "notes" {
 		t.Error("a config with a bad Shared Folder's name was saved")
 	}
 
 	h.replace(newSharedFolderName, "research")
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+2 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+2 })
 	if got := h.backend.lastSaved(); got[0].SharedFolder != "research" || got[1].SharedFolder != "" {
 		t.Errorf("saved %+v", got)
 	}
@@ -2035,7 +2055,7 @@ func TestASharedFolderInTheSetup(t *testing.T) {
 	// None: the sandbox is given no Shared Folder.
 	h.giveFolder(sharedFolderNone)
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+3 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+3 })
 	if got := h.backend.lastSaved(); got[0].SharedFolder != "" {
 		t.Errorf("saved %+v", got)
 	}
@@ -2062,10 +2082,10 @@ func TestSeveralSandboxesAreGivenOneSharedFolder(t *testing.T) {
 	first.SharedFolder = "research"
 	h := newHarness(t, []sandbox.Config{first, gated("s2", "Builds")})
 	h.click("Builds")
-	saves := len(h.backend.saved)
+	saves := h.backend.saveCount()
 	h.giveFolder("research")
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	if got := h.backend.lastSaved(); got[0].SharedFolder != "research" || got[1].SharedFolder != "research" {
 		t.Errorf("saved %+v", got)
 	}
@@ -2145,7 +2165,7 @@ func TestSharedFolderPage(t *testing.T) {
 	// Delete asks, and Cancel deletes nothing.
 	h.click("Delete")
 	h.settle("the question", func() bool { return h.tt.HasText("Delete the Shared Folder “research”?") })
-	if !h.tt.HasText("Everything in it is deleted from this Mac. The sandboxes given it get an empty one at their next start.") {
+	if !h.tt.HasText("Permanently deletes all files in this Shared Folder. Sandboxes using it will get a fresh empty folder on next start.") {
 		t.Errorf("the question does not say what goes: %q", h.tt.Texts())
 	}
 	h.click("Cancel")
@@ -2156,12 +2176,12 @@ func TestSharedFolderPage(t *testing.T) {
 
 	// While a sandbox mounts the folder the backend refuses, and the
 	// folder stays.
-	h.backend.removeErr = errors.New("a running sandbox mounts it: stop the sandboxes given this Shared Folder first")
+	h.backend.removeErr = errors.New("Shared Folder is in use by a running sandbox. Stop those sandboxes first.")
 	h.click("Delete")
 	h.settle("the question", func() bool { return h.tt.HasText("Delete the Shared Folder “research”?") })
 	h.confirm("Delete")
 	h.settle("the refusal", func() bool {
-		return h.tt.HasText("The Shared Folder was not deleted: a running sandbox mounts it: stop the sandboxes given this Shared Folder first")
+		return h.tt.HasText("The Shared Folder was not deleted: Shared Folder is in use by a running sandbox. Stop those sandboxes first.")
 	})
 	if h.backend.wasRemoved() != "" || !slices.Contains(h.d.folders, "research") {
 		t.Fatalf("a folder that a sandbox mounts was deleted: %q", h.d.folders)
@@ -2174,7 +2194,7 @@ func TestSharedFolderPage(t *testing.T) {
 	h.settle("the question", func() bool { return h.tt.HasText("Delete the Shared Folder “research”?") })
 	h.confirm("Delete")
 	h.settle("the folder to be deleted", func() bool { return h.backend.wasRemoved() == "research" && !slices.Contains(h.d.folders, "research") })
-	if !strings.Contains(h.told("About this Shared Folder"), "Not on this Mac's disk yet: the app makes it when a sandbox given it starts.") {
+	if !strings.Contains(h.told("About this Shared Folder"), "This folder will be created when a sandbox using it starts.") {
 		t.Errorf("the page of a folder that is not on the disk does not say so: %q", h.tt.Texts())
 	}
 	if h.tt.HasText("The Shared Folder was not deleted") || slices.Contains(h.d.folders, "research") {
@@ -2191,12 +2211,12 @@ func TestSharedFolderPage(t *testing.T) {
 	// A folder no sandbox is given says so, and is gone from the sidebar
 	// once it is deleted.
 	h.click("old")
-	if !h.tt.HasText("No sandbox is given this folder: name it in a sandbox's Setup.") {
+	if !h.tt.HasText("No sandbox uses this Shared Folder. Select it in a sandbox's Setup.") {
 		t.Errorf("a folder no sandbox is given shows %q", h.tt.Texts())
 	}
 	h.click("Delete")
 	h.settle("the question", func() bool { return h.tt.HasText("Delete the Shared Folder “old”?") })
-	if h.tt.HasText("The sandboxes given it get an empty one at their next start.") {
+	if strings.Contains(strings.Join(h.tt.Texts(), "|"), "fresh empty folder") {
 		t.Error("the question speaks of sandboxes the folder is not given to")
 	}
 	h.confirm("Delete")
@@ -2217,7 +2237,7 @@ func TestDestroyLeavesTheSharedFolder(t *testing.T) {
 
 	h.click("Destroy")
 	h.settle("the question", func() bool { return h.tt.HasText("Destroy “Research”?") })
-	if !h.tt.HasText("Its Setup and its Home are deleted: everything in /workspace, the agents you installed there and their logins among it. Its Shared Folder, “research”, stays on this Mac.") {
+	if !h.tt.HasText("Deletes this sandbox’s Setup and Home (/workspace), including installed agents and logins. Shared Folder “research” will be kept.") {
 		t.Errorf("the question does not say the Home goes and the Shared Folder stays: %q", h.tt.Texts())
 	}
 	h.click("Cancel")
@@ -2231,7 +2251,7 @@ func TestDestroyLeavesTheSharedFolder(t *testing.T) {
 	h.tt.Frame()
 	h.click("Destroy")
 	h.settle("the question", func() bool { return h.tt.HasText("Destroy “Builds”?") })
-	if h.tt.HasText("stays on this Mac") {
+	if strings.Contains(strings.Join(h.tt.Texts(), "|"), "will be kept") {
 		t.Error("the question speaks of a Shared Folder the sandbox is not given")
 	}
 	h.click("Cancel")
@@ -2265,7 +2285,7 @@ func TestASandboxWhoseHomeIsNotDeletedIsKept(t *testing.T) {
 		}
 	}
 	h.settle("the refusal", func() bool {
-		return h.tt.HasText("Not destroyed: its Home could not be deleted: the runtime is not available")
+		return h.tt.HasText("Could not destroy sandbox: failed to delete Home: the runtime is not available")
 	})
 	if len(h.d.configs) != 1 || h.d.configs[0].ID != "s1" || h.d.selected != "s1" {
 		t.Errorf("after a Home that could not be deleted the sandboxes are %+v, and %q is shown", h.d.configs, h.d.selected)
@@ -2279,7 +2299,7 @@ func TestASandboxWhoseHomeIsNotDeletedIsKept(t *testing.T) {
 	h.backend.homeErr, h.backend.scratchErr = nil, errors.New("the sandbox's Host Tools are running")
 	h.d.destroy("s1")
 	h.settle("the second refusal", func() bool {
-		return h.tt.HasText("Not destroyed: its Host Tool Scratch could not be deleted: the sandbox's Host Tools are running")
+		return h.tt.HasText("Could not destroy sandbox: failed to delete Host Tool Scratch: the sandbox's Host Tools are running")
 	})
 	if got := strings.Join(h.backend.done(2), ", "); len(h.d.configs) != 1 || got != "stop s1, remove-home s1, remove-scratch s1" {
 		t.Errorf("after a Scratch that could not be deleted the sandboxes are %+v, and the backend was asked to %s", h.d.configs, got)
@@ -2343,7 +2363,7 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 		{Name: "en0", AnyExitAddress: true},
 	}
 	rows := newDraft(three, nil)
-	if got := rows.interfaces[0].expect + "|" + rows.interfaces[1].expect + "|" + rows.interfaces[2].expect; got != "any but physical|these addresses|any" {
+	if got := rows.interfaces[0].expect + "|" + rows.interfaces[1].expect + "|" + rows.interfaces[2].expect; got != "Any non-physical|Listed addresses|Any exit address" {
 		t.Fatalf("the rows expect %s", got)
 	}
 	if back, errs := rows.config(three); len(errs) != 0 || !reflect.DeepEqual(back.AllowedInterfaces, three.AllowedInterfaces) || len(back.Validate()) != 0 {
@@ -2375,42 +2395,43 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	// A row names its way out as the system does, where the system has a
 	// name for it, and the form has no other word for what it is.
 	texts := strings.Join(h.tt.Texts(), "|")
-	for _, want := range []string{"Leaves by", "Way out 1|" + wayTunnel, "Way out 2|" + wayWiFi, "Add a way out"} {
+	for _, want := range []string{"Interfaces", "Interface 1|" + wayTunnel, "Interface 2|" + wayWiFi, "Add Interface"} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("the form does not say %q: %s", want, texts)
 		}
 	}
-	if strings.Contains(strings.ToLower(texts), "interface") {
-		t.Errorf("the form speaks of interfaces: %s", texts)
-	}
 	// What there is to know of the rows is said by their glyph.
-	help := h.told("About Leaves by")
-	for _, want := range []string{"most preferred first", "The list is what is up now.", "any but physical", "asks the probe URLs by Wi-Fi and Ethernet too"} {
+	help := h.told("About Interfaces")
+	for _, want := range []string{
+		"Allowed Interfaces in priority order",
+		"menu lists Interfaces that are up",
+		"physical only",
+		"any non-physical exit address",
+		"probe Wi-Fi and Ethernet",
+		"lock the gate while physical exit addresses are unknown",
+	} {
 		if !strings.Contains(help, want) {
 			t.Errorf("what is said about the rows lacks %q: %s", want, help)
 		}
 	}
-	if strings.Contains(strings.ToLower(help), "interface") {
-		t.Errorf("what is said about the rows speaks of interfaces: %s", help)
-	}
 
 	// A row is added, which holds nothing until a way out is chosen for
 	// it among this Mac's.
-	h.click("Add a way out")
+	h.click("Add Interface")
 	if len(v.draft.interfaces) != 3 || v.draft.interfaces[2].name != "" || h.count(chooseWay) != 1 {
 		t.Fatalf("after a row was added there are %d rows: %q", len(v.draft.interfaces), h.tt.Texts())
 	}
-	h.choose("Way out 3", ways, wayUSB)
+	h.choose("Interface 3", ways, wayUSB)
 	if got := v.draft.interfaces[2].name; got != "en7" {
 		t.Fatalf("after %q was chosen the row names %q", wayUSB, got)
 	}
-	h.replace("Expected exit addresses of way out 3", "192.168.1.77")
-	saves := len(h.backend.saved)
+	h.replace("Expected exit addresses for Interface 3", "192.168.1.77")
+	saves := h.backend.saveCount()
 	// It is moved up twice: it keeps what was typed in it, and is the
 	// most preferred.
 	added := v.draft.interfaces[2]
-	h.click("Move way out 3 up")
-	h.click("Move way out 2 up")
+	h.click("Move Interface 3 up")
+	h.click("Move Interface 2 up")
 	order := func() string {
 		var names []string
 		for _, row := range v.draft.interfaces {
@@ -2424,22 +2445,22 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	// An address that is not public is an error on the field, and nothing
 	// is saved.
 	h.click("Save")
-	if !h.tt.HasText("Not saved: see the fields marked above.") || len(h.backend.saved) != saves {
+	if !h.tt.HasText("Not saved: see the fields marked above.") || h.backend.saveCount() != saves {
 		t.Fatalf("a row with an exit address that is not public was saved: %q", h.tt.Texts())
 	}
 	if texts := strings.Join(h.tt.Texts(), "|"); !strings.Contains(texts, `en7: "192.168.1.77": not a public address`) {
 		t.Errorf("the error does not name the way out and the address it is about: %s", texts)
 	}
-	h.replace("Expected exit addresses of way out 1", "203.0.113.50")
+	h.replace("Expected exit addresses for Interface 1", "203.0.113.50")
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	got := h.backend.lastSaved()[0].AllowedInterfaces
 	if len(got) != 3 || got[0].Name != "en7" || len(got[0].ExpectedExitAddresses) != 1 || got[0].ExpectedExitAddresses[0] != "203.0.113.50" || got[0].AnyExitAddress || got[1].Name != "utun4" || got[2].Name != "en0" {
 		t.Fatalf("saved the Interfaces %+v", got)
 	}
 
 	// A row is removed, and the others keep their order.
-	h.click("Remove way out 2")
+	h.click("Remove Interface 2")
 	if order() != "en7 en0" {
 		t.Errorf("after the second row was removed the rows are %q", order())
 	}
@@ -2449,17 +2470,17 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	// the row, and is saved only then.
 	choose := func(row int, expect string) {
 		t.Helper()
-		h.choose("Expected at way out "+strconv.Itoa(row), expectations, expect)
+		h.choose("Expected exit address for Interface "+strconv.Itoa(row), expectations, expect)
 		if got := v.draft.interfaces[row-1].expect; got != expect {
 			t.Fatalf("after choosing %q, way out %d expects %q", expect, row, got)
 		}
 	}
 	choose(1, expectAnyButPhysical)
-	if _, asked := h.tt.Find("Expected exit addresses of way out 1"); asked || v.draft.interfaces[0].exits != "203.0.113.50" {
+	if _, asked := h.tt.Find("Expected exit addresses for Interface 1"); asked || v.draft.interfaces[0].exits != "203.0.113.50" {
 		t.Errorf("a row that expects any but physical asks for addresses, or lost them: %q; %q", v.draft.interfaces[0].exits, h.tt.Texts())
 	}
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+2 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+2 })
 	got = h.backend.lastSaved()[0].AllowedInterfaces
 	if len(got) != 2 || !got[0].AnyExitAddressButPhysical || got[0].AnyExitAddress || len(got[0].ExpectedExitAddresses) != 0 || !got[1].AnyExitAddress {
 		t.Fatalf("saved the Interfaces %+v", got)
@@ -2467,11 +2488,11 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	choose(1, expectAny)
 	choose(2, expectAnyButPhysical)
 	choose(1, expectListed)
-	if _, asked := h.tt.Find("Expected exit addresses of way out 1"); !asked {
+	if _, asked := h.tt.Find("Expected exit addresses for Interface 1"); !asked {
 		t.Errorf("a row that expects these addresses again does not ask for them: %q", h.tt.Texts())
 	}
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+3 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+3 })
 	got = h.backend.lastSaved()[0].AllowedInterfaces
 	if len(got) != 2 || got[0].Expectations() != 1 || len(got[0].ExpectedExitAddresses) != 1 || got[0].ExpectedExitAddresses[0] != "203.0.113.50" || !got[1].AnyExitAddressButPhysical || got[1].AnyExitAddress {
 		t.Fatalf("saved the Interfaces %+v", got)
@@ -2492,38 +2513,38 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 func TestAWayOutIsChosenByWhatTheSystemCallsIt(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{sandbox.NewConfig("s1", "Fresh")})
 	v := h.d.view("s1")
-	saves := len(h.backend.saved)
+	saves := h.backend.saveCount()
 	if h.count(chooseWay) != 1 || len(v.draft.interfaces) != 1 {
 		t.Fatalf("a new sandbox's form shows %q", h.tt.Texts())
 	}
 	h.click("Save")
-	if !h.tt.HasText("choose what the sandbox leaves this Mac by") || len(h.backend.saved) != saves {
+	if !h.tt.HasText("Select an Interface") || h.backend.saveCount() != saves {
 		t.Fatalf("a sandbox with no way out was saved: %q", h.tt.Texts())
 	}
 
 	// What is offered is what this Mac has now: the system's title and
 	// the name of each, and no address of this Mac's.
-	h.click("Way out 1")
+	h.click("Interface 1")
 	h.settle("this Mac's ways out to be offered", func() bool {
 		return h.count(wayWiFi) == 1 && h.count(wayTunnel) == 1 && h.count(wayUSB) == 1
 	})
 	h.tt.Key(0, ui.KeyEscape)
 	h.tt.Frame()
-	h.choose("Way out 1", ways, wayWiFi)
+	h.choose("Interface 1", ways, wayWiFi)
 	if got := v.draft.interfaces[0].name; got != "en0" || h.count(chooseWay) != 0 {
 		t.Fatalf("after %q was chosen the row names %q: %q", wayWiFi, got, h.tt.Texts())
 	}
-	h.choose("Expected at way out 1", expectations, expectAny)
+	h.choose("Expected exit address for Interface 1", expectations, expectAny)
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	if got := h.backend.lastSaved()[0].AllowedInterfaces; len(got) != 1 || got[0].Name != "en0" || !got[0].AnyExitAddress {
 		t.Errorf("saved the Interfaces %+v", got)
 	}
 
 	// Another is chosen in its place.
-	h.choose("Way out 1", ways, wayTunnel)
+	h.choose("Interface 1", ways, wayTunnel)
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+2 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+2 })
 	if got := h.backend.lastSaved()[0].AllowedInterfaces; len(got) != 1 || got[0].Name != "utun4" {
 		t.Errorf("saved the Interfaces %+v", got)
 	}
@@ -2550,7 +2571,7 @@ func TestTheCardSaysTheGatesFacts(t *testing.T) {
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", InterfaceChange: 1, ExitAddress: "203.0.113.7", ProbeLatency: 83 * time.Millisecond, PacketsPassed: 4211, PacketsRejected: 3}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "2026-11-18T09:30:00Z", Daemons: []sandbox.DaemonState{{Pack: browser.Name, Error: "chromium exited"}}}})
 	h.tt.Frame()
-	const want = "State|GATE OPEN [203.0.113.7]|Leaves by|en0|Exit address|203.0.113.7|Expected|203.0.113.7|Probe latency|83 ms|Packets|4211 passed, 3 rejected|Sandbox clock|2026-11-18T09:30:00Z|web-test-browser|chromium exited"
+	const want = "State|GATE OPEN [203.0.113.7]|Interface|en0|Exit address|203.0.113.7|Expected|203.0.113.7|Probe latency|83 ms|Packets|4211 passed, 3 rejected|Sandbox clock|2026-11-18T09:30:00Z|web-test-browser|chromium exited"
 	if facts := h.facts("Research"); facts != want {
 		t.Errorf("a running sandbox's Card says\n%s\nwant\n%s", facts, want)
 	}
@@ -2586,18 +2607,18 @@ func TestTheInterfaceInUseIsShown(t *testing.T) {
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.113.7"}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "utun4", InterfaceChange: 1, ExitAddress: "203.0.113.7"}})
 	h.tt.Frame()
-	if facts := h.facts("Research"); !strings.Contains(facts, "Leaves by|utun4") || !strings.Contains(facts, "Expected|203.0.113.7") {
+	if facts := h.facts("Research"); !strings.Contains(facts, "Interface|utun4") || !strings.Contains(facts, "Expected|203.0.113.7") {
 		t.Errorf("with the tunnel in use the Card says %s", facts)
 	}
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", InterfaceChange: 2, ExitAddress: "198.51.100.4"}})
 	h.tt.Frame()
-	if facts := h.facts("Research"); !strings.Contains(facts, "Leaves by|en0") || !strings.Contains(facts, "Expected|any exit address") {
+	if facts := h.facts("Research"); !strings.Contains(facts, "Interface|en0") || !strings.Contains(facts, "Expected|any exit address") {
 		t.Errorf("with en0 in use the Card says %s", facts)
 	}
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockNoInterface}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{LockReason: sandbox.LockNoInterface, InterfaceChange: 3}})
 	h.tt.Frame()
-	if facts := h.facts("Research"); !strings.Contains(facts, "State|GATE LOCKED [No Interface]") || !strings.Contains(facts, "Leaves by|nothing: none of its ways out is up") {
+	if facts := h.facts("Research"); !strings.Contains(facts, "State|GATE LOCKED [No Interface]") || !strings.Contains(facts, "Interface|None (no Allowed Interface is up)") {
 		t.Errorf("with no Interface in use the Card says %s", facts)
 	}
 	// The glyph of its state says the same to whoever does not see it.
@@ -2625,7 +2646,7 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 
 	// Not known: the Card says so in the app's own words.
 	texts := shown(sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockPhysicalExitUnknown}, sandbox.GateTelemetry{LockReason: sandbox.LockPhysicalExitUnknown})
-	for _, want := range []string{"GATE LOCKED [Physical Exit Address Unknown]", "Needs you|Gate locked: Physical Exit Address Unknown", "Expected|any but physical (not known)"} {
+	for _, want := range []string{"GATE LOCKED [Physical Exit Address Unknown]", "Expected|any non-physical (not known)"} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("with this Mac's physical exit addresses unknown the window does not say %q: %s", want, texts)
 		}
@@ -2636,9 +2657,9 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 	// Known: named, one or several, or said to be none.
 	open := sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "198.51.100.9"}
 	for want, physical := range map[string][]string{
-		"Expected|any but physical (203.0.113.9)":                   {"203.0.113.9"},
-		"Expected|any but physical (203.0.113.10, 203.0.113.9)":     {"203.0.113.10", "203.0.113.9"},
-		"Expected|any but physical (this Mac has no other way out)": nil,
+		"Expected|any non-physical (203.0.113.9)":                       {"203.0.113.9"},
+		"Expected|any non-physical (203.0.113.10, 203.0.113.9)":         {"203.0.113.10", "203.0.113.9"},
+		"Expected|any non-physical (no physical exit address detected)": nil,
 	} {
 		if texts := shown(open, sandbox.GateTelemetry{Open: true, ExitAddress: "198.51.100.9", PhysicalExitAddresses: physical, PhysicalExitKnown: true}); !strings.Contains(texts, want) {
 			t.Errorf("with the physical exit addresses %v the Card does not say %q: %s", physical, want, texts)
@@ -2653,17 +2674,17 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "2026-11-18T01:33:01Z"}})
 	for _, what := range []string{"locked", "open"} {
 		texts := shown(sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockPhysicalExitUnknown}, sandbox.GateTelemetry{LockReason: sandbox.LockPhysicalExitUnknown})
-		expected := "any but physical (not known)"
+		expected := "any non-physical (not known)"
 		if what == "open" {
 			texts = shown(sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "198.51.100.199"}, sandbox.GateTelemetry{Open: true, ExitAddress: "198.51.100.199",
 				ProbeLatency: 1234 * time.Millisecond, PacketsPassed: 123456, PacketsRejected: 1234, PhysicalExitAddresses: []string{"203.0.113.119", "203.0.113.120"}, PhysicalExitKnown: true})
-			expected = "any but physical (203.0.113.119, 203.0.113.120)"
+			expected = "any non-physical (203.0.113.119, 203.0.113.120)"
 		}
 		if !strings.Contains(texts, "Expected|"+expected) {
 			t.Fatalf("%s: the Card does not say %q: %s", what, expected, texts)
 		}
 		h.rest("Research")
-		for _, fact := range []string{"Setup", "Stop", "Clone", "Destroy", "State", "Leaves by", "utun9", "Exit address", "Expected", expected, "Probe latency", "Packets", "Sandbox clock", "2026-11-18T01:33:01Z"} {
+		for _, fact := range []string{"Setup", "Stop", "Clone", "Destroy", "State", "Interface", "utun9", "Exit address", "Expected", expected, "Probe latency", "Packets", "Sandbox clock", "2026-11-18T01:33:01Z"} {
 			box, ok := h.tt.Find(fact)
 			if !ok {
 				t.Fatalf("%s: at %dx%d the window does not show %q: %q", what, width, height, fact, h.tt.Texts())
@@ -2680,7 +2701,7 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 	// physical exit address.
 	texts = shown(sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "203.0.113.9"},
 		sandbox.GateTelemetry{LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "203.0.113.9", PhysicalExitAddresses: []string{"203.0.113.9"}, PhysicalExitKnown: true})
-	for _, want := range []string{"GATE LOCKED [Exit Address Mismatch]", "Exit address|203.0.113.9", "Expected|any but physical (203.0.113.9)"} {
+	for _, want := range []string{"GATE LOCKED [Exit Address Mismatch]", "Exit address|203.0.113.9", "Expected|any non-physical (203.0.113.9)"} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("locked on this Mac's physical exit address the window does not say %q: %s", want, texts)
 		}
@@ -2708,7 +2729,7 @@ func TestThisMacsPhysicalExitAddressIsExpected(t *testing.T) {
 
 	// Chosen in the form, it is what is saved.
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
-	h.choose("Expected at way out 1", expectations, expectPhysical)
+	h.choose("Expected exit address for Interface 1", expectations, expectPhysical)
 	if h.tt.HasText("203.0.113.7") {
 		t.Error("the addresses typed before are shown beside an expectation that takes none")
 	}
@@ -2717,7 +2738,7 @@ func TestThisMacsPhysicalExitAddressIsExpected(t *testing.T) {
 	if got := h.backend.lastSaved()[0].AllowedInterfaces; len(got) != 1 || got[0].Name != "en0" || !got[0].PhysicalExitAddress || got[0].Expectations() != 1 {
 		t.Fatalf("saved %+v", got)
 	}
-	if help := h.told("About Leaves by"); !strings.Contains(help, "or physical and no other") || strings.Contains(strings.ToLower(help), "interface") {
+	if help := h.told("About Interfaces"); !strings.Contains(help, "or physical only") {
 		t.Errorf("what is said about the rows: %s", help)
 	}
 
@@ -2725,7 +2746,7 @@ func TestThisMacsPhysicalExitAddressIsExpected(t *testing.T) {
 	physical := sandbox.AllowedInterface{Name: "en0", PhysicalExitAddress: true}
 	for want, gate := range map[string]sandbox.GateTelemetry{
 		"physical (not known)":                {},
-		"physical (there is none)":            {PhysicalExitKnown: true},
+		"physical (none detected)":            {PhysicalExitKnown: true},
 		"physical (203.0.113.7)":              {PhysicalExitKnown: true, PhysicalExitAddresses: []string{"203.0.113.7"}},
 		"physical (203.0.113.7, 203.0.113.8)": {PhysicalExitKnown: true, PhysicalExitAddresses: []string{"203.0.113.7", "203.0.113.8"}},
 	} {
@@ -2761,11 +2782,11 @@ func TestARowOfTheAllowedInterfacesFitsTheSmallestWindow(t *testing.T) {
 			return box
 		}
 		// A way out that is not up now is still the row's, and says so.
-		if h.count("utun9 · not up now") != 1 || h.count(wayWiFi) != 1 {
+		if h.count("utun9 (offline)") != 1 || h.count(wayWiFi) != 1 {
 			t.Errorf("at %dx%d the rows name their ways out as %q", size[0], size[1], h.tt.Texts())
 		}
 		for _, n := range []string{"1", "2"} {
-			way, up, remove, expect := inside("Way out "+n), inside("Move way out "+n+" up"), inside("Remove way out "+n), inside("Expected at way out "+n)
+			way, up, remove, expect := inside("Interface "+n), inside("Move Interface "+n+" up"), inside("Remove Interface "+n), inside("Expected exit address for Interface "+n)
 			// One line, in this order, none over another, with room to
 			// read the longest of this Mac's names.
 			if !(way.X+way.W <= up.X && up.X+up.W <= remove.X) || way.W < 330 {
@@ -2777,14 +2798,14 @@ func TestARowOfTheAllowedInterfacesFitsTheSmallestWindow(t *testing.T) {
 			}
 			if n == "1" {
 				// With no address to ask for, it has the line.
-				if _, asked := h.tt.Find("Expected exit addresses of way out " + n); asked || expect.X+expect.W != remove.X+remove.W {
+				if _, asked := h.tt.Find("Expected exit addresses for Interface " + n); asked || expect.X+expect.W != remove.X+remove.W {
 					t.Errorf("at %dx%d row %s: what is expected is at %+v, want it to end with the line at %v", size[0], size[1], n, expect, remove.X+remove.W)
 				}
 				continue
 			}
 			// The addresses beside it, to the line's end, with room for
 			// two of them.
-			exits := inside("Expected exit addresses of way out " + n)
+			exits := inside("Expected exit addresses for Interface " + n)
 			if exits.Y != expect.Y || exits.X < expect.X+expect.W || exits.X+exits.W != remove.X+remove.W || exits.W < 240 {
 				t.Errorf("at %dx%d row %s: the addresses are at %+v, want them beside %+v, to the line's end at %v", size[0], size[1], n, exits, expect, remove.X+remove.W)
 			}
@@ -2803,7 +2824,7 @@ func TestCheckStartsTheSandboxWithItsSetupShown(t *testing.T) {
 	if got := h.order(partNetwork, sharedFolderField, "Clock Policy", "Resources"); got != partNetwork+" "+sharedFolderField+" Clock Policy Resources" {
 		t.Errorf("the Setup's parts stand in the order %q", got)
 	}
-	if !h.tt.HasText("Not checked yet: Check starts the sandbox, and its gate says.") {
+	if !h.tt.HasText("Not checked yet. Click Check to start the sandbox and verify the gate.") {
 		t.Errorf("before the network was checked the Setup says %q", h.tt.Texts())
 	}
 
@@ -2815,24 +2836,28 @@ func TestCheckStartsTheSandboxWithItsSetupShown(t *testing.T) {
 		defer h.backend.mu.Unlock()
 		return len(h.backend.started) == 1 && h.backend.started[0].ID == "s1"
 	})
-	if len(h.backend.saved) != 1 || !v.showSetup || !h.tt.HasText(partNetwork) || !h.tt.HasText("Starting…") || h.tt.HasText("Pane 1") {
-		t.Fatalf("after Check: %d saves, and the window shows %q", len(h.backend.saved), h.tt.Texts())
+	if h.backend.saveCount() != 1 || !v.showSetup || !h.tt.HasText(partNetwork) || !h.tt.HasText("Starting…") || h.tt.HasText("Pane 1") {
+		t.Fatalf("after Check: %d saves, and the window shows %q", h.backend.saveCount(), h.tt.Texts())
 	}
 	// A locked gate is said there. The sandbox runs: its first Pane has
 	// its shell, behind the Setup.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockProbeUnanswered}})
 	h.settle("the first Pane's shell", func() bool { return len(v.panes) == 1 && v.panes[0].session != nil })
-	if !h.tt.HasText("Gate locked: Probe Unanswered") || h.tt.HasText("Terminal") || !h.tt.HasText("Running: Check starts it again where this changed; what is in its Panes ends with that.") {
+	if !h.tt.HasText("GATE LOCKED [Probe Unanswered]") || h.tt.HasText("Terminal") || !h.tt.HasText("Sandbox is running. Changes apply on restart (or via Check), which closes open Panes.") {
 		t.Errorf("with its gate locked the Setup says %q", h.tt.Texts())
+	}
+	h.click("Save")
+	if !h.tt.HasText("Saved. Restart or click Check to apply.") {
+		t.Errorf("saving a running sandbox showed %q", h.tt.Texts())
 	}
 	// The gate opens: the line holds, and says what the gate does.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", ExitAddress: "203.0.113.7"}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &open})
 	h.tt.Frame()
-	if !h.tt.HasText("Gate open · leaves by en0 · seen at 203.0.113.7") {
+	if !h.tt.HasText("GATE OPEN [203.0.113.7] · Interface en0") {
 		t.Fatalf("with its gate open the Setup says %q", h.tt.Texts())
 	}
-	if _, holds := h.tt.Find("This holds"); !holds {
+	if _, holds := h.tt.Find("Gate open"); !holds {
 		t.Errorf("the open gate is not ticked: %q", h.tt.Texts())
 	}
 
@@ -3317,7 +3342,7 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 	if facts := h.facts("Research"); !strings.Contains(facts, "|Agents|Claude Code|") {
 		t.Errorf("the Card says %s", facts)
 	}
-	if told := h.told("Claude Code, in Pane 1"); !strings.Contains(told, "Claude Code · in Pane 1: drag it onto another Pane to move it there") {
+	if told := h.told("Claude Code, in Pane 1"); !strings.Contains(told, "Claude Code · in Pane 1 — click to focus, or drag onto another Pane to swap") {
 		t.Errorf("the glyph says %s", told)
 	}
 	h.park()
@@ -3330,8 +3355,8 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 	if !open(agent) || len(v.sessions) != 2 || h.tt.HasText(hideLabel+" the session") {
 		t.Fatalf("after Hide the agent's session is open: %v, of %d sessions: %q", open(agent), len(v.sessions), h.tt.Texts())
 	}
-	glyph("Claude Code, hidden")
-	if told := h.told("Claude Code, hidden"); !strings.Contains(told, "hidden: click to show it in a new Pane, or drag it onto a Pane") {
+	glyph("Claude Code, Hidden")
+	if told := h.told("Claude Code, Hidden"); !strings.Contains(told, "Hidden — click to open in a new Pane, or drag onto a Pane") {
 		t.Errorf("the hidden glyph says %s", told)
 	}
 	h.park()
@@ -3339,7 +3364,7 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 
 	// A click on the glyph of a Hidden session shows it in a new Pane,
 	// with the keyboard: no shell is started for it.
-	h.click("Claude Code, hidden")
+	h.click("Claude Code, Hidden")
 	h.settle("the session's Pane", func() bool {
 		return len(v.panes) == 2 && v.panes[1].session != nil && v.panes[1].session.id == agent.id
 	})
@@ -3365,11 +3390,11 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 	if !open(agent) || !open(shell) || len(v.sessions) != 2 {
 		t.Fatalf("closing an Agent Session's Pane: the agent's session is open: %v", open(agent))
 	}
-	glyph("Claude Code, hidden")
+	glyph("Claude Code, Hidden")
 
 	// Dropped on a Pane, a Hidden session takes it: the plain shell that
 	// was there ends, since nothing stands for it in the Header.
-	h.drag("Claude Code, hidden", "Pane 1 of Research")
+	h.drag("Claude Code, Hidden", "Pane 1 of Research")
 	h.settle("the shell to end", func() bool { return !open(shell) && len(v.sessions) == 1 })
 	if v.panes[0].session.id != agent.id || !open(agent) {
 		t.Fatalf("a Hidden session dropped on a Pane: %q", h.tt.Texts())
@@ -3388,11 +3413,11 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 	}
 	h.click("Hide the session of Pane 1")
 	h.settle("the Pane's own shell", func() bool { return v.panes[0].session != nil && v.panes[0].session.id != agent.id })
-	h.drag("Claude Code, hidden", "Pane 2 of Research")
+	h.drag("Claude Code, Hidden", "Pane 2 of Research")
 	if v.panes[1].session.id != agent.id || v.paneOf(v.sessions[slices.IndexFunc(v.sessions, func(s *session) bool { return s.id == other.id })]) != nil || !open(other) || !open(agent) {
 		t.Fatalf("a Hidden session dropped on another Agent Session's Pane: %q", h.tt.Texts())
 	}
-	glyph("Codex, hidden")
+	glyph("Codex, Hidden")
 	glyph("Claude Code, in Pane 2")
 
 	// An agent that quits in sight leaves a plain shell: its glyph goes,
@@ -3401,7 +3426,7 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 	if h.tt.HasText("Claude Code") || !open(agent) || v.panes[1].session.id != agent.id || len(v.agentSessions()) != 1 {
 		t.Fatalf("after the agent in sight quit the window shows %q", h.tt.Texts())
 	}
-	glyph("Codex, hidden")
+	glyph("Codex, Hidden")
 
 	// With four Panes side by side, a Hidden session takes half of the
 	// last one's room, under it.
@@ -3412,7 +3437,7 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 	}
 	codex := v.sessions[slices.IndexFunc(v.sessions, func(s *session) bool { return s.agent == "codex" })]
 	shells := len(h.backend.opened())
-	h.click("Codex, hidden")
+	h.click("Codex, Hidden")
 	h.settle("the session's Pane", func() bool { return len(v.panes) == maxPanesAcross+1 && v.panes[maxPanesAcross].session == codex })
 	above, ok := h.tt.Find(paneName(maxPanesAcross-1) + " of Research")
 	came, ok2 := h.tt.Find(paneName(maxPanesAcross) + " of Research")
@@ -3426,16 +3451,16 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 	// With sixteen Panes there is no room for a Hidden session to show
 	// itself: its glyph says to drag it, and a click does nothing.
 	h.fill()
-	if told := h.told("Codex, hidden"); !strings.Contains(told, "Codex · hidden: drag it onto a Pane to show it there") {
+	if told := h.told("Codex, Hidden"); !strings.Contains(told, "Codex · Hidden — drag onto a Pane to show") {
 		t.Errorf("with sixteen Panes the hidden glyph says %s", told)
 	}
 	h.park()
-	h.click("Codex, hidden")
+	h.click("Codex, Hidden")
 	h.settle("a frame", func() bool { return true })
 	if len(v.panes) != maxPanesAcross*maxPanesDown || v.paneOf(codex) != nil {
 		t.Fatalf("a click on a hidden glyph made a seventeenth Pane")
 	}
-	glyph("Codex, hidden")
+	glyph("Codex, Hidden")
 
 	// A sandbox that stops takes every session with it, the Hidden ones
 	// too.
@@ -3471,11 +3496,11 @@ func TestAHiddenSessionAsksThroughItsGlyph(t *testing.T) {
 	// its user. Shown, it has been looked at.
 	agent := hidden("opencode")
 	agent.shell.Write([]byte("\a"))
-	h.settle("the ring to be told", func() bool { return h.needs("s1") == "A session asks for you" })
-	if _, ok := h.tt.Find("OpenCode, hidden, asks for you"); !ok || h.marks() != 1 || !h.markedAfter("Research") {
+	h.settle("the ring to be told", func() bool { return h.needs("s1") == "Session needs attention" })
+	if _, ok := h.tt.Find("OpenCode, Hidden, needs attention"); !ok || h.marks() != 1 || !h.markedAfter("Research") {
 		t.Fatalf("a Hidden session rang: the window shows %q", h.tt.Texts())
 	}
-	h.click("OpenCode, hidden, asks for you")
+	h.click("OpenCode, Hidden, needs attention")
 	h.settle("the session to be looked at", func() bool { return h.needs("s1") == "" })
 	if _, ok := h.tt.Find("OpenCode, in Pane 2"); !ok || h.marks() != 0 {
 		t.Fatalf("after it was shown the window shows %q", h.tt.Texts())
@@ -3492,17 +3517,17 @@ func TestAHiddenSessionAsksThroughItsGlyph(t *testing.T) {
 	// it any more.
 	status := sandbox.WorkstationStatus{Sessions: []sandbox.SessionState{{ID: agent.id}, {ID: v.panes[0].session.id}}}
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &status})
-	h.settle("the end to be told", func() bool { return h.needs("s1") == "An agent ended" })
-	if _, ok := h.tt.Find("OpenCode, hidden, its agent ended"); !ok || h.marks() != 1 {
+	h.settle("the end to be told", func() bool { return h.needs("s1") == "Agent exited" })
+	if _, ok := h.tt.Find("OpenCode, Hidden, agent exited"); !ok || h.marks() != 1 {
 		t.Fatalf("an agent ended out of sight: the window shows %q", h.tt.Texts())
 	}
-	if facts := h.facts("Research"); !strings.Contains(facts, "Needs you|An agent ended") {
+	if facts := h.facts("Research"); !strings.Contains(facts, "Needs attention|Agent exited") {
 		t.Errorf("the Card says %s", facts)
 	}
 	// Said again, it is still so.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &status})
 	h.settle("a frame", func() bool { return true })
-	h.click("OpenCode, hidden, its agent ended")
+	h.click("OpenCode, Hidden, agent exited")
 	h.settle("the session to be looked at", func() bool { return h.needs("s1") == "" && len(v.agentSessions()) == 0 })
 	if h.tt.HasText("OpenCode") || len(v.panes) != 2 || v.panes[1].session.id != agent.id {
 		t.Fatalf("after the session whose agent ended was shown the window shows %q", h.tt.Texts())
@@ -3523,11 +3548,11 @@ func TestAHiddenSessionAsksThroughItsGlyph(t *testing.T) {
 	screen := v.sessions[0].term
 	h.settle("its last words", func() bool { return strings.Contains(screen.Text(), "last words") })
 	agent.shell.Close()
-	h.settle("the end to be told", func() bool { return h.needs("s1") == "An agent ended" })
-	if _, ok := h.tt.Find("Grok, hidden, its agent ended"); !ok || len(v.sessions) != 2 {
+	h.settle("the end to be told", func() bool { return h.needs("s1") == "Agent exited" })
+	if _, ok := h.tt.Find("Grok, Hidden, agent exited"); !ok || len(v.sessions) != 2 {
 		t.Fatalf("a Hidden session's shell ended: the window shows %q", h.tt.Texts())
 	}
-	h.click("Grok, hidden, its agent ended")
+	h.click("Grok, Hidden, agent exited")
 	h.settle("the session to be looked at", func() bool { return h.needs("s1") == "" && len(v.panes) == 2 })
 	if !strings.Contains(v.panes[1].session.term.Text(), "last words") || !h.tt.HasText("New Session in Pane 2") || h.tt.HasText("Grok") {
 		t.Fatalf("the session that ended out of sight shows %q", h.tt.Texts())
@@ -3564,7 +3589,7 @@ func TestARaisedHandMarksItsSession(t *testing.T) {
 	// session is looked at.
 	h.click("Scraper")
 	raise("s1", agent.id)
-	if why := h.needs("s1"); why != "A session asks for you" || h.marks() != 1 || !h.markedAfter("Research") {
+	if why := h.needs("s1"); why != "Session needs attention" || h.marks() != 1 || !h.markedAfter("Research") {
 		t.Fatalf("a hand raised while another sandbox was shown: %q, %d marks", why, h.marks())
 	}
 	if why := h.needs("s2"); why != "" {
@@ -3585,13 +3610,13 @@ func TestARaisedHandMarksItsSession(t *testing.T) {
 	h.click("Hide the session of Pane 1")
 	h.settle("the Pane's own shell", func() bool { return v.panes[0].session != nil && v.panes[0].session.id != agent.id })
 	raise("s1", agent.id)
-	if _, ok := h.tt.Find("Claude Code, hidden, asks for you"); !ok || h.marks() != 1 || h.needs("s1") != "A session asks for you" {
+	if _, ok := h.tt.Find("Claude Code, Hidden, needs attention"); !ok || h.marks() != 1 || h.needs("s1") != "Session needs attention" {
 		t.Fatalf("a Hidden session's hand: the window shows %q", h.tt.Texts())
 	}
-	if facts := h.facts("Research"); !strings.Contains(facts, "Needs you|A session asks for you") {
+	if facts := h.facts("Research"); !strings.Contains(facts, "Needs attention|Session needs attention") {
 		t.Errorf("the Card says %s", facts)
 	}
-	h.click("Claude Code, hidden, asks for you")
+	h.click("Claude Code, Hidden, needs attention")
 	h.settle("the session to be looked at", func() bool { return h.needs("s1") == "" && h.marks() == 0 })
 }
 
@@ -3663,7 +3688,7 @@ func TestASessionThatRingsMarksItsSandbox(t *testing.T) {
 	// user looks at it again.
 	h.click("Scraper")
 	say("\a")
-	if why := h.needs("s1"); why != "A session asks for you" || h.marks() != 1 || !h.markedAfter("Research") {
+	if why := h.needs("s1"); why != "Session needs attention" || h.marks() != 1 || !h.markedAfter("Research") {
 		t.Fatalf("a session rang while another sandbox was shown: its sandbox needs its user for %q, with %d marks", why, h.marks())
 	}
 	if why := h.needs("s2"); why != "" {
@@ -3679,7 +3704,7 @@ func TestASessionThatRingsMarksItsSandbox(t *testing.T) {
 	for _, notification := range []string{"\x1b]9;PWNED-BY-OSC9\x07", "\x1b]777;notify;PWNED-TITLE;PWNED-BODY\x07"} {
 		h.click("Scraper")
 		say(notification)
-		if why := h.needs("s1"); why != "A session asks for you" {
+		if why := h.needs("s1"); why != "Session needs attention" {
 			t.Fatalf("a session sent %q while another sandbox was shown: its sandbox needs its user for %q", notification, why)
 		}
 		if shown := strings.Join(h.tt.Texts(), "|"); strings.Contains(shown, "PWNED") {
@@ -3701,9 +3726,9 @@ func TestASessionThatRingsMarksItsSandbox(t *testing.T) {
 
 	// Behind the Setup, nothing of the Sandbox Terminal is in sight.
 	h.click("Setup")
-	h.settle("the Setup", func() bool { return h.tt.HasText("Leaves by") })
+	h.settle("the Setup", func() bool { return h.tt.HasText("Interfaces") })
 	say("\a")
-	if why := h.needs("s1"); why != "A session asks for you" || h.marks() != 1 {
+	if why := h.needs("s1"); why != "Session needs attention" || h.marks() != 1 {
 		t.Errorf("a session rang behind the Setup: %q, %d marks", why, h.marks())
 	}
 	h.click("Setup")
@@ -3735,19 +3760,19 @@ func TestASessionThatRingsMarksItsSandbox(t *testing.T) {
 func TestNamesTellSandboxesApart(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research"), gated("s2", "Writer")})
 	h.click("Writer")
-	saves := len(h.backend.saved)
+	saves := h.backend.saveCount()
 	h.replace("Name", "research")
 	h.click("Save")
 	h.tt.Frame()
-	if !strings.Contains(strings.Join(h.tt.Texts(), "|"), "another sandbox has this name") {
+	if !strings.Contains(strings.Join(h.tt.Texts(), "|"), "Another sandbox has this name") {
 		t.Errorf("the form does not say that another sandbox has the name: %q", h.tt.Texts())
 	}
-	if len(h.backend.saved) != saves || h.d.configs[1].Name != "Writer" {
+	if h.backend.saveCount() != saves || h.d.configs[1].Name != "Writer" {
 		t.Fatalf("a name somebody has was saved: %+v", h.d.configs[1])
 	}
 	h.replace("Name", "Second Writer")
 	h.click("Save")
-	h.settle("the name to be saved", func() bool { return len(h.backend.saved) == saves+1 && h.d.configs[1].Name == "Second Writer" })
+	h.settle("the name to be saved", func() bool { return h.backend.saveCount() == saves+1 && h.d.configs[1].Name == "Second Writer" })
 
 	// A new sandbox and a clone take names nobody has.
 	h.d.configs[0].Name = "Sandbox 3"
@@ -3799,7 +3824,7 @@ func TestASessionThatEndsMarksItsSandbox(t *testing.T) {
 	h.click("Scraper")
 	shell.shell.Close()
 	h.settle("the session to go", func() bool { return v.panes[1].session == nil })
-	if why := h.needs("s1"); why != "A session ended" {
+	if why := h.needs("s1"); why != "Session exited" {
 		t.Fatalf("a session ended while another sandbox was shown: %q", why)
 	}
 	if why := h.needs("s2"); why != "" {
@@ -4054,7 +4079,7 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	h.backend.mu.Unlock()
 	prints(0, link)
 	click(ui.Super, 0)
-	h.settle("the failure to be said", func() bool { return h.tt.HasText("The Browser Tab was not opened: the browser does not answer") })
+	h.settle("the failure to be said", func() bool { return h.tt.HasText("Could not open Browser Tab: the browser does not answer") })
 	h.click("Try Again")
 	h.settle("the browser again", func() bool { _, ok := h.tt.Find("Viewport of Pane 2"); return ok })
 	h.backend.mu.Lock()
@@ -4212,10 +4237,10 @@ func TestCardsThatNeedYouComeFirst(t *testing.T) {
 	if !stated || !marked || h.marks() != 1 || !level(mark) || !level(state) || name.X+name.W > mark.X || mark.X+mark.W > state.X || state.X+state.W > h.d.sidebarWidth {
 		t.Fatalf("Charlie's Card: its name at %+v, the mark at %+v, its state at %+v, the next Card at %+v: %q", name, mark, state, next, h.tt.Texts())
 	}
-	if facts := h.facts("Charlie"); !strings.Contains(facts, "State|GATE LOCKED [Exit Address Mismatch]|Needs you|Gate locked: Exit Address Mismatch") {
+	if facts := h.facts("Charlie"); !strings.Contains(facts, "State|GATE LOCKED [Exit Address Mismatch]") || strings.Contains(facts, "Needs attention|Gate locked") {
 		t.Errorf("Charlie's Card says %s", facts)
 	}
-	if facts := h.facts("Bravo"); strings.Contains(facts, "Needs you") {
+	if facts := h.facts("Bravo"); strings.Contains(facts, "Needs attention") {
 		t.Errorf("the Card of a sandbox that does not need its user says %s", facts)
 	}
 	// The page still shows the sandbox it showed.
@@ -4234,7 +4259,7 @@ func TestCardsThatNeedYouComeFirst(t *testing.T) {
 		t.Fatalf("with Bravo ringing and Charlie locked the Cards are %q, with %d marks: %q", got, h.marks(), h.tt.Texts())
 	}
 	// Resting the pointer on a Card is not looking at its sandbox.
-	if facts := h.facts("Bravo"); !strings.Contains(facts, "Needs you|A session asks for you") || h.needs("s2") == "" {
+	if facts := h.facts("Bravo"); !strings.Contains(facts, "Needs attention|Session needs attention") || h.needs("s2") == "" {
 		t.Fatalf("Bravo's Card says %s", facts)
 	}
 
@@ -4249,11 +4274,11 @@ func TestCardsThatNeedYouComeFirst(t *testing.T) {
 
 	// A session of Alpha's ends while Bravo is shown.
 	h.connOf("s1", 0).shell.Close()
-	h.settle("the end to be told", func() bool { return h.needs("s1") == "A session ended" })
+	h.settle("the end to be told", func() bool { return h.needs("s1") == "Session exited" })
 	if got := h.order("Alpha", "Bravo", "Charlie"); got != "Alpha Charlie Bravo" {
 		t.Errorf("with Alpha's session ended and Charlie locked the Cards are %q: %q", got, h.tt.Texts())
 	}
-	if facts := h.facts("Alpha"); !strings.Contains(facts, "Needs you|A session ended") {
+	if facts := h.facts("Alpha"); !strings.Contains(facts, "Needs attention|Session exited") {
 		t.Errorf("Alpha's Card says %s", facts)
 	}
 
@@ -4289,10 +4314,10 @@ func TestTheSidebarListsTheSandboxesAndThenTheSharedFolders(t *testing.T) {
 	// A folder no sandbox is given has its row, to show its page; and
 	// each row says to whoever rests the pointer on it who is given it.
 	h.click("old")
-	if !h.tt.HasText("No sandbox is given this folder: name it in a sandbox's Setup.") {
+	if !h.tt.HasText("No sandbox uses this Shared Folder. Select it in a sandbox's Setup.") {
 		t.Errorf("the page of a folder no sandbox is given shows %q", h.tt.Texts())
 	}
-	if said := h.told("research") + h.told("old"); !strings.Contains(said, "The Shared Folder research: given to Bravo, Charlie") || !strings.Contains(said, "The Shared Folder old: no sandbox is given it") {
+	if said := h.told("research") + h.told("old"); !strings.Contains(said, "Shared Folder research — used by Bravo, Charlie") || !strings.Contains(said, "Shared Folder old — unused") {
 		t.Errorf("the folders' rows say %s", said)
 	}
 	// A folder's page names the sandboxes given it, with their states.
@@ -4478,27 +4503,30 @@ func TestAHoldInTheSetup(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{cfg})
 	texts := h.told("About Hold")
 	for _, want := range []string{
-		"locked 5 seconds after the last probe", "With one it is locked sooner, about two seconds after that probe with three probe URLs, and cuts nothing",
-		"are kept for 30 seconds from that probe", "What they receive still arrives",
-		"What the sandbox sends on them waits on this Mac until a probe is answered again", "makes no new connection and asks no name",
-		"which shows a new exit address if it changed meanwhile", "ends the Hold at once",
+		"locks 5 seconds after the last probe with an expected answer was sent and cuts connections",
+		"about two seconds after an answer with three probe URLs",
+		"survive up to 30 seconds from that probe",
+		"Incoming data arrives, outbound sends wait",
+		"new connections and DNS lookups are blocked",
+		"TCP acknowledgments can expose a changed exit address",
+		"An unexpected exit address or any other lock reason ends Hold immediately",
 	} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("what is said of a Hold lacks %q: %s", want, texts)
 		}
 	}
 	h.park()
-	h.click("Keep its connections while no probe answers")
-	saves := len(h.backend.saved)
+	h.click("Hold open connections when probes time out")
+	saves := h.backend.saveCount()
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return len(h.backend.saved) == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	if got := h.backend.lastSaved()[0]; !got.Gate.Hold {
 		t.Errorf("saved %+v", got.Gate)
 	}
 	// And off again.
-	h.click("Keep its connections while no probe answers")
+	h.click("Hold open connections when probes time out")
 	h.click("Save")
-	h.settle("the config to be saved again", func() bool { return len(h.backend.saved) == saves+2 })
+	h.settle("the config to be saved again", func() bool { return h.backend.saveCount() == saves+2 })
 	if got := h.backend.lastSaved()[0]; got.Gate.Hold {
 		t.Errorf("with the Hold switched off again, saved %+v", got.Gate)
 	}
@@ -4506,7 +4534,7 @@ func TestAHoldInTheSetup(t *testing.T) {
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockProbeUnanswered}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{LockReason: sandbox.LockProbeUnanswered, Held: true, Interface: "en0", InterfaceChange: 1}})
 	h.tt.Frame()
-	if facts := h.facts("Research"); !strings.Contains(facts, "State|GATE LOCKED [Probe Unanswered]|") || !strings.Contains(facts, "Hold|its connections are kept, what it sends waits, and it makes no new one|Leaves by|en0") {
+	if facts := h.facts("Research"); !strings.Contains(facts, "State|GATE LOCKED [Probe Unanswered]|") || !strings.Contains(facts, "Hold|holding existing connections · outbound sends waiting · new connections blocked|Interface|en0") {
 		t.Errorf("with its Hold lasting the Card says %s", facts)
 	}
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{LockReason: sandbox.LockProbeUnanswered, Interface: "en0", InterfaceChange: 1}})
@@ -4753,7 +4781,7 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	fails(&h.backend.closeErr, true)
 	h.click(closeTab1)
 	h.settle("the failure to be said", func() bool {
-		return h.tt.HasText("The Browser Tab was not closed: the browser does not answer")
+		return h.tt.HasText("Could not close Browser Tab: the browser does not answer")
 	})
 	h.click("Try Again")
 	fails(&h.backend.closeErr, false)
@@ -4781,7 +4809,7 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	fails(&h.backend.tabErr, true)
 	h.click(closeTab1)
 	h.settle("the failure to be said", func() bool {
-		return h.tt.HasText("The Browser Tab was not opened: the browser does not answer")
+		return h.tt.HasText("Could not open Browser Tab: the browser does not answer")
 	})
 	if last.sawInput("close tab") {
 		t.Error("the browser's last Browser Tab was closed though the browser opened no other")
@@ -4979,7 +5007,7 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 
 	// Out of sight, nothing is listed.
 	h.click("Setup")
-	h.settle("the Setup", func() bool { return h.tt.HasText("Leaves by") })
+	h.settle("the Setup", func() bool { return h.tt.HasText("Interfaces") })
 	time.Sleep(50 * time.Millisecond)
 	listed = h.backend.timesListed()
 	for i := 0; i < 20; i++ {
@@ -5007,7 +5035,7 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	// The last one's stream ends too: that is said, and trying again
 	// opens the browser's first.
 	h.backend.opens()[2].Close()
-	h.settle("the end of the stream to be said", func() bool { return h.tt.HasText("Try Again") })
+	h.settle("the end of the stream to be said", func() bool { return h.tt.HasText("Try Again") && h.tt.HasText("Viewport stream ended: closed") })
 	h.click("Try Again")
 	h.settle("a stream of the browser's first Browser Tab", func() bool {
 		opens := h.backend.opens()
@@ -5018,7 +5046,7 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 // A way out may be said to answer names with stand-in addresses: each
 // row has a switch of its own for it, which the form keeps with the row
 // and saves with it, whatever the row expects of the exit address. What
-// it means is said by the glyph beside it, and speaks of no interface.
+// it means is explained by the glyph beside it.
 func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{
@@ -5041,7 +5069,7 @@ func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 
 	h := newHarness(t, []sandbox.Config{cfg})
 	v := h.d.view("s1")
-	const first, second = standInsAbout + " at way out 1", standInsAbout + " at way out 2"
+	const first, second = standInsAbout + " for Interface 1", standInsAbout + " for Interface 2"
 	if h.count(standInsLabel) != 2 {
 		t.Fatalf("two ways out show %d switches for stand-in addresses: %q", h.count(standInsLabel), h.tt.Texts())
 	}
@@ -5055,8 +5083,8 @@ func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 		t.Fatalf("after the first row's switch was clicked the rows say %v and %v", v.draft.interfaces[0].standIns, v.draft.interfaces[1].standIns)
 	}
 	// A row keeps it when it is moved, and when what it expects changes.
-	h.click("Move way out 2 up")
-	h.choose("Expected at way out 1", expectations, expectAny)
+	h.click("Move Interface 2 up")
+	h.choose("Expected exit address for Interface 1", expectations, expectAny)
 	h.click("Save")
 	h.settle("the save", func() bool { return len(h.backend.lastSaved()) == 1 })
 	got := h.backend.lastSaved()[0].AllowedInterfaces
@@ -5065,13 +5093,17 @@ func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 	}
 
 	help := h.told("About " + first)
-	for _, want := range []string{"198.18.0.0/15", "its names resolve and nothing connects", "while it leaves by this way out and by no other", "decided where the way out leads, by the name it stands for", "reaches it", "This Mac's own address in the range stays out of reach"} {
+	for _, want := range []string{
+		"198.18.0.0/15",
+		"normally reach only public addresses",
+		"only while using this Interface",
+		"tunnel routes by hostname",
+		"names mapped to this Mac or your LAN can reach them",
+		"This Mac’s own address in the range stays blocked",
+	} {
 		if !strings.Contains(help, want) {
 			t.Errorf("what is said of stand-in addresses lacks %q: %s", want, help)
 		}
-	}
-	if strings.Contains(strings.ToLower(standInsHelp+standInsLabel), "interface") {
-		t.Error("what the form says of stand-in addresses speaks of interfaces")
 	}
 }
 

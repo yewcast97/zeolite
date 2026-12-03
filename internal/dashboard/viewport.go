@@ -193,7 +193,7 @@ func (vp *viewportView) open() {
 						vp.chosen = vp.shownIndex()
 						return
 					}
-					vp.err = "The stream ended: " + err.Error()
+					vp.err = "Viewport stream ended: " + err.Error()
 				})
 				return
 			}
@@ -306,7 +306,7 @@ func (vp *viewportView) openTab(address string, typing bool, then func(shown boo
 				return
 			}
 			if err != nil {
-				vp.err = "The Browser Tab was not opened: " + err.Error()
+				vp.err = "Could not open Browser Tab: " + err.Error()
 			} else {
 				vp.err = ""
 				vp.switchTo(tab)
@@ -449,7 +449,7 @@ func (vp *viewportView) closeTabOf(stream ViewportStream) {
 			}
 			vp.closing = nil
 			if err != nil {
-				vp.err = "The Browser Tab was not closed: " + err.Error()
+				vp.err = "Could not close Browser Tab: " + err.Error()
 			}
 		})
 	})
@@ -465,7 +465,7 @@ func (vp *viewportView) tabTitles() []string {
 			title = tab.Address
 		}
 		if title == "" {
-			title = newTabLabel
+			title = "Untitled"
 		}
 		if runes := []rune(title); len(runes) > tabTitle {
 			title = string(runes[:tabTitle]) + "…"
@@ -624,7 +624,7 @@ func (vp *viewportView) handle(ev ui.InputEvent) bool {
 
 // behindSays is what a Viewport says while its Browser Tab stands
 // behind another in the browser's window, where it draws nothing.
-const behindSays = "Behind another Browser Tab: click to bring it forward"
+const behindSays = "Browser Tab is inactive — click to bring to front"
 
 // view is the Viewport of the Pane called name, under the Pane's strip.
 func (vp *viewportView) view(c *ui.Context, name string) {

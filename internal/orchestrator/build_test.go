@@ -72,6 +72,9 @@ func newFakeDocker(t *testing.T) (*fakeDocker, *Orchestrator) {
 		path := apiVersion.ReplaceAllString(r.URL.Path, "")
 		switch {
 		case path == "/_ping":
+		case path == "/volumes/zeolite-s1-home" && r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusConflict)
+			io.WriteString(w, `{"message":"volume in use"}`)
 		case path == "/info":
 			json.NewEncoder(w).Encode(map[string]string{"Architecture": "aarch64"})
 		case path == "/build":

@@ -105,7 +105,7 @@ func newBackend(dir, sharedFolderRoot, hostToolRoot string, catalog *pack.Catalo
 		folders:        folders,
 		tell:           tell,
 		runtime:        dashboard.Runtime{SharedFolderRoot: sharedFolderRoot},
-		noSharedFolder: "The VM has not been asked yet whether it mounts the Shared Folders' root.",
+		noSharedFolder: "Checking VM mount setup. Try again in a moment.",
 		mounting:       map[string]int{},
 	}
 	// A physical exit address that was not known before goes to the
@@ -124,7 +124,7 @@ func (b *backend) connect(ctx context.Context) {
 	orch, err := orchestrator.New(ctx, orchestrator.ColimaEndpoint(), b.tell)
 	switch {
 	case err != nil:
-		problem = "Sandboxes run in the Colima profile “zeolite”, which does not answer. Start it with: " + b.howToStartColima()
+		problem = "Colima profile “zeolite” is not responding. Start it with: " + b.howToStartColima()
 	default:
 		// A root that could not be prepared has no marker, and no mount
 		// is taken for it.
@@ -145,7 +145,7 @@ func (b *backend) connect(ctx context.Context) {
 			}
 			switch {
 			case prepareErr != nil:
-				noSharedFolder = "The Shared Folders' root could not be prepared: " + prepareErr.Error()
+				noSharedFolder = "Could not prepare Shared Folders root: " + prepareErr.Error()
 			case !mounted:
 				noSharedFolder = "The VM does not mount the Shared Folders' root, " + b.folders.Root() + ". Recreate the Colima profile: " + b.howToStartColima()
 			default:
@@ -376,7 +376,7 @@ func (b *backend) RemoveSharedFolder(name string) error {
 		mounted = true
 	}
 	if mounted {
-		return errors.New("a running sandbox mounts it: stop the sandboxes given this Shared Folder first")
+		return errors.New("Shared Folder is in use by a running sandbox. Stop those sandboxes first.")
 	}
 	return b.folders.Remove(name)
 }

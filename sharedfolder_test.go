@@ -269,7 +269,7 @@ func TestASharedFolderIsNotDeletedWhileItIsMounted(t *testing.T) {
 
 	// A sandbox given research is starting.
 	b.mounting["research"]++
-	if err := b.RemoveSharedFolder("research"); err == nil || !strings.Contains(err.Error(), "a running sandbox mounts it") {
+	if err := b.RemoveSharedFolder("research"); err == nil || !strings.Contains(err.Error(), "Shared Folder is in use by a running sandbox") {
 		t.Errorf("deleting a Shared Folder that a start is about to mount: %v", err)
 	}
 	if err := b.RemoveSharedFolder("notes"); err != nil {

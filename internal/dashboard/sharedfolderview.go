@@ -95,13 +95,13 @@ func (d *Dashboard) givenFolder(name string) []sandbox.Config {
 func (d *Dashboard) givenLine(name string) string {
 	given := d.givenFolder(name)
 	if len(given) == 0 {
-		return "no sandbox is given it"
+		return "unused"
 	}
 	names := make([]string, len(given))
 	for i, cfg := range given {
 		names[i] = cfg.Name
 	}
-	return "given to " + strings.Join(names, ", ")
+	return "used by " + strings.Join(names, ", ")
 }
 
 // delete deletes the folder from this Mac's disk. The backend refuses
@@ -161,9 +161,9 @@ func (v *sharedFolderView) view(c *ui.Context) {
 				if glyphButton(c, "show-in-finder", glyphFolder, "Show in Finder").Disabled(!onDisk).Clicked() {
 					go d.backend.ShowSharedFolder(v.name)
 				}
-				about := "Each sandbox given this folder mounts it at " + sandbox.SharedFolderPath + " and reads and writes all of it. What is in it is the agents': treat it on this Mac as you would a download."
+				about := "Each sandbox using this Shared Folder mounts it at " + sandbox.SharedFolderPath + " and reads and writes all of it. Treat files written by agents as downloads."
 				if !onDisk {
-					about = "Not on this Mac's disk yet: the app makes it when a sandbox given it starts. " + about
+					about = "This folder will be created when a sandbox using it starts. " + about
 				}
 				info(c, "this Shared Folder", about)
 			})
@@ -181,15 +181,15 @@ func (v *sharedFolderView) view(c *ui.Context) {
 				}
 			})
 			if len(given) == 0 {
-				ui.Text(c, "No sandbox is given this folder: name it in a sandbox's Setup.").FontSize(textSmall).TextColor(t.TextMuted)
+				ui.Text(c, "No sandbox uses this Shared Folder. Select it in a sandbox's Setup.").FontSize(textSmall).TextColor(t.TextMuted)
 			}
 		})
 	})
 
 	question := fmt.Sprintf("Delete the Shared Folder “%s”?", v.name)
-	consequence := "Everything in it is deleted from this Mac."
+	consequence := "Permanently deletes all files in this Shared Folder."
 	if len(given) > 0 {
-		consequence += " The sandboxes given it get an empty one at their next start."
+		consequence += " Sandboxes using it will get a fresh empty folder on next start."
 	}
 	if ui.AlertDialog(c, &v.confirmDelete, question, consequence, "Cancel", "Delete") == 1 {
 		v.delete()

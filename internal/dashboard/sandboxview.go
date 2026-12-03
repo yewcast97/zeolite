@@ -104,13 +104,17 @@ func (v *sandboxView) needsUser() (bool, string) {
 		}
 		return true, "Gate locked: " + string(v.status.LockReason)
 	}
+	return v.sessionAttention()
+}
+
+func (v *sandboxView) sessionAttention() (bool, string) {
 	switch rang, agentEnded := v.asks(); {
 	case rang:
-		return true, "A session asks for you"
+		return true, "Session needs attention"
 	case agentEnded:
-		return true, "An agent ended"
+		return true, "Agent exited"
 	case v.ended:
-		return true, "A session ended"
+		return true, "Session exited"
 	}
 	return false, ""
 }

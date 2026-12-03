@@ -22,7 +22,7 @@ func TestGateStatus(t *testing.T) {
 		{sandbox.GateTelemetry{Open: true, ExitAddress: "203.0.113.7"}, "GATE OPEN [203.0.113.7]"},
 		{sandbox.GateTelemetry{LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "198.51.100.9"}, "GATE LOCKED [Exit Address Mismatch]"},
 		{sandbox.GateTelemetry{LockReason: sandbox.LockProbeUnanswered}, "GATE LOCKED [Probe Unanswered]"},
-		{sandbox.GateTelemetry{LockReason: sandbox.LockHostCondition}, "GATE LOCKED [Host Condition]"},
+		{sandbox.GateTelemetry{LockReason: sandbox.LockHostCondition}, "GATE LOCKED [Host Condition Unmet]"},
 	}
 	for _, tt := range tests {
 		if got := gateStatus(tt.tel).String(); got != tt.want {
@@ -219,6 +219,14 @@ func TestAHomeIsNotDeletedWhileItsSandboxRuns(t *testing.T) {
 		if err := o.RemoveHome(context.Background(), id); err == nil || !strings.Contains(err.Error(), "not a sandbox's ID") {
 			t.Errorf("deleting the Home of %q: %v", id, err)
 		}
+	}
+}
+
+func TestRemoveHomeReturnsTheDockerFailure(t *testing.T) {
+	_, orch := newFakeDocker(t)
+	err := orch.RemoveHome(context.Background(), "s1")
+	if err == nil || !strings.Contains(err.Error(), "volume in use") || strings.Contains(err.Error(), "deleting the sandbox's Home") {
+		t.Errorf("deleting Home returned %v", err)
 	}
 }
 

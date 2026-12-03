@@ -96,8 +96,8 @@ func TestPrepareRefusesARootThatIsNotTheUsersDirectory(t *testing.T) {
 	if err := os.Symlink(elsewhere, root); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(root).Prepare(); err == nil {
-		t.Error("a link where the root should be was taken for the root")
+	if _, err := New(root).Prepare(); err == nil || err.Error() != root+" is not a directory" {
+		t.Errorf("preparing a root that is a link: %v", err)
 	}
 	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
 		t.Errorf("a marker was written where the link led: %v", entries)

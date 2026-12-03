@@ -413,7 +413,7 @@ Not checked:
 - A Home or a `/tmp` that fills the VM's disk, which nothing stops, and what the other sandboxes do then.
 - "Physical" on a network that leaves from an address that changes from one connection to the next, where the gate is expected to lock now and then.
 - Whether a given agent raises its hand unasked. Agents are told of `raise_hand` by the server `sandbox`; opencode called it when it was told to in so many words.
-- A screen reader on the Cards and the Attention mark, whose name for it is "Needs you".
+- A screen reader on the Cards and the Attention mark, whose name for it is "Needs attention".
 - A Shared Folder's name in the built app against the VM. The form, the folder's page and its Delete are view tests; the folders themselves were tested through the orchestrator, as above.
 - An agent filling this Mac's disk through a Shared Folder, which nothing stops.
 - Waking on another network than the Mac went to sleep on, and a sleep of hours. The Mac slept for three minutes and woke where it was; see above.

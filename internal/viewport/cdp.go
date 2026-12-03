@@ -189,10 +189,7 @@ func (s *Stream) Navigate(address string) error {
 // CloseTab closes the Browser Tab the stream shows, which ends the
 // stream. Its ID is one the browser listed when the stream was opened.
 func (s *Stream) CloseTab(ctx context.Context) error {
-	if err := askBrowser(ctx, s.dial, s.host, http.MethodGet, "/json/close/"+s.tab, nil); err != nil {
-		return fmt.Errorf("closing the Browser Tab: %w", err)
-	}
-	return nil
+	return askBrowser(ctx, s.dial, s.host, http.MethodGet, "/json/close/"+s.tab, nil)
 }
 
 // Back sends the Browser Tab the stream shows to the address before the
@@ -273,10 +270,10 @@ func NewTab(ctx context.Context, dial Dial, port int, address string) (string, e
 		"height":     tabWindowHeight,
 	}, &opened)
 	if err != nil {
-		return "", fmt.Errorf("opening a Browser Tab: %w", err)
+		return "", err
 	}
 	if opened.TargetID == "" {
-		return "", errors.New("opening a Browser Tab: the browser opened none")
+		return "", errors.New("the browser returned no tab")
 	}
 	return opened.TargetID, nil
 }
@@ -530,7 +527,7 @@ func (s *Stream) Next(ctx context.Context) (Frame, error) {
 			}
 			return frame, nil
 		case <-s.done:
-			return Frame{}, fmt.Errorf("the stream ended: %w", s.err)
+			return Frame{}, s.err
 		case <-ctx.Done():
 			return Frame{}, ctx.Err()
 		}

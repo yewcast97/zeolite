@@ -101,7 +101,7 @@ func TestAPaneShowsABrowserInTheSessionsPlace(t *testing.T) {
 
 	// A plain shell: the control says that it ends, and it does.
 	shell := h.connOf("s1", 0)
-	if told := h.told(showBrowser1); !strings.Contains(told, "Show Web Test Browser in this Pane: its shell ends, with what runs in it") {
+	if told := h.told(showBrowser1); !strings.Contains(told, "Show Web Test Browser here (ends plain shell and its programs)") {
 		t.Errorf("over a plain shell the control says %s", told)
 	}
 	vp := h.showBrowser(0)
@@ -142,19 +142,19 @@ func TestAPaneShowsABrowserInTheSessionsPlace(t *testing.T) {
 	// Hidden. The next Viewport takes the same Browser Tab up.
 	agent := h.connOf("s1", 0)
 	h.agentIn("s1", "claude")
-	if told := h.told(showBrowser1); !strings.Contains(told, "Show Web Test Browser in this Pane: its session goes on, behind its glyph in the Header") {
+	if told := h.told(showBrowser1); !strings.Contains(told, "Show Web Test Browser here (hides running Agent Session)") {
 		t.Errorf("over an Agent Session the control says %s", told)
 	}
 	vp = h.showBrowser(0)
 	h.settle("the Browser Tab that stayed, in the Pane again", func() bool { return vp.bitmap != nil && vp.tab == "t1" && vp.stream != nil })
-	if _, over := agent.state(); over || len(v.sessions) != 1 || !h.says("Claude Code, hidden") {
+	if _, over := agent.state(); over || len(v.sessions) != 1 || !h.says("Claude Code, Hidden") {
 		t.Fatalf("the Agent Session of a Pane that shows a browser is closed: %v: %q", over, h.tt.Texts())
 	}
 	second := h.backend.opens()[1]
 
 	// Its glyph dropped on the Pane shows the session there again: the
 	// Viewport is closed, and its Browser Tab stays.
-	h.drag("Claude Code, hidden", "Pane 1 of Research")
+	h.drag("Claude Code, Hidden", "Pane 1 of Research")
 	h.settle("the session in its Pane again", func() bool { return v.panes[0].session != nil && v.panes[0].viewport == nil })
 	if _, over := agent.state(); over || !closed(second) || h.says(viewport1) || !h.says("Claude Code, in Pane 1") {
 		t.Fatalf("after its glyph was dropped on the browser's Pane the session is closed: %v, the stream: %v", over, closed(second))
@@ -314,7 +314,7 @@ func TestTheBrowsersControlIsDimmedAndSaysWhy(t *testing.T) {
 		if why := v.cannotShow(v.panes[pane], browser); why != "" {
 			t.Fatalf("the control of %s is dimmed: %q", paneName(pane), why)
 		}
-		if told := h.told(label); !strings.Contains(told, "Show Web Test Browser in this Pane") {
+		if told := h.told(label); !strings.Contains(told, "Show Web Test Browser here") {
 			t.Errorf("the control of %s says %s", paneName(pane), told)
 		}
 		h.park()
@@ -371,7 +371,7 @@ func TestTheBrowsersControlIsDimmedAndSaysWhy(t *testing.T) {
 		t.Fatalf("the first Pane is %v by %v", low.W, low.H)
 	}
 	refused(0, paneTooSmall)
-	if !strings.Contains(paneTooSmall, "480 by 340") {
+	if !strings.Contains(paneTooSmall, "480×340") {
 		t.Errorf("a Pane that is too small is told %q", paneTooSmall)
 	}
 }

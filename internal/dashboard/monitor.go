@@ -23,7 +23,7 @@ func (v *sandboxView) terminalView(c *ui.Context) {
 			stateGlyphs[sandbox.StateStarting].view(c, stateColor(t, sandbox.StateStarting), stateCell)
 			ui.Row(c).Gap(t.Space(1)).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "Starting…").TextColor(t.TextMuted)
-				info(c, "starting", "The first start of a set of Capability Packs builds their image, which takes minutes.")
+				info(c, "starting", "Building the image for a new set of Capability Packs can take several minutes.")
 			})
 		})
 		return
@@ -76,8 +76,8 @@ func (v *sandboxView) facts() []fact {
 		}
 		facts = append(facts, fact{"Agents", strings.Join(titles, ", ")})
 	}
-	if needs, why := v.needsUser(); needs {
-		facts = append(facts, fact{"Needs you", why})
+	if needs, why := v.sessionAttention(); needs {
+		facts = append(facts, fact{"Needs attention", why})
 	}
 	if v.status.State == sandbox.StateError && v.status.Error != "" {
 		facts = append(facts, fact{"Error", v.status.Error})
@@ -93,7 +93,7 @@ func (v *sandboxView) facts() []fact {
 	// and what is expected there.
 	inUse, expected := v.gate.Interface, "nothing"
 	if inUse == "" {
-		inUse = "nothing: none of its ways out is up"
+		inUse = "None (no Allowed Interface is up)"
 	}
 	for _, ifc := range v.running.AllowedInterfaces {
 		if ifc.Name == v.gate.Interface {
@@ -104,7 +104,7 @@ func (v *sandboxView) facts() []fact {
 		facts = append(facts, fact{"Hold", heldSays})
 	}
 	facts = append(facts,
-		fact{"Leaves by", inUse},
+		fact{"Interface", inUse},
 		fact{"Exit address", exit},
 		fact{"Expected", expected},
 		fact{"Probe latency", latency(v.gate.ProbeLatency)},
@@ -133,15 +133,15 @@ func expectedAt(ifc sandbox.AllowedInterface, gate sandbox.GateTelemetry) string
 	case ifc.PhysicalExitAddress && !gate.PhysicalExitKnown:
 		return "physical (not known)"
 	case ifc.PhysicalExitAddress && len(gate.PhysicalExitAddresses) == 0:
-		return "physical (there is none)"
+		return "physical (none detected)"
 	case ifc.PhysicalExitAddress:
 		return "physical (" + strings.Join(gate.PhysicalExitAddresses, ", ") + ")"
 	case ifc.AnyExitAddressButPhysical && !gate.PhysicalExitKnown:
-		return "any but physical (not known)"
+		return "any non-physical (not known)"
 	case ifc.AnyExitAddressButPhysical && len(gate.PhysicalExitAddresses) == 0:
-		return "any but physical (this Mac has no other way out)"
+		return "any non-physical (no physical exit address detected)"
 	case ifc.AnyExitAddressButPhysical:
-		return "any but physical (" + strings.Join(gate.PhysicalExitAddresses, ", ") + ")"
+		return "any non-physical (" + strings.Join(gate.PhysicalExitAddresses, ", ") + ")"
 	case ifc.AnyExitAddress:
 		return "any exit address"
 	}

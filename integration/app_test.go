@@ -262,7 +262,9 @@ func TestBuiltApp(t *testing.T) {
 	// it.
 	a.start("check")
 	a.waitNode("the gate to be locked on a mismatch", 3*time.Minute, labelled("GATE LOCKED [Exit Address Mismatch]"))
-	a.waitNode("the Setup to say so", 10*time.Second, labelled("Gate locked: Exit Address Mismatch"))
+	a.waitNode("the Setup to say so", 10*time.Second, func(n node) bool {
+		return n.Key == "gate-status" && n.Label == "GATE LOCKED [Exit Address Mismatch]"
+	})
 	a.capture("app-3-locked.png")
 	if out, code := inSandbox(sandboxID, fetch(publicProbeURL)); code == 0 {
 		t.Errorf("a request succeeded through the locked gate: %q", out)
@@ -428,7 +430,7 @@ func agentAtWorkInTheBuiltApp(t *testing.T, a *automation, sandboxID, key string
 	// hand is seen.
 	a.act("setup", "press", "")
 	a.waitNode("the Attention mark on the Card, once the agent raised its hand", 2*time.Minute, func(n node) bool {
-		return n.Role == "treeItem" && strings.Contains(n.Label, "Needs you")
+		return n.Role == "treeItem" && strings.Contains(n.Label, "Needs attention")
 	})
 	a.act("setup", "press", "")
 	// Back on its session, which is looked at again: the mark is gone,

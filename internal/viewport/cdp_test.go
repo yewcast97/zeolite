@@ -512,6 +512,23 @@ func TestBackAndForward(t *testing.T) {
 	}
 }
 
+// The Dashboard supplies the operation when it displays these errors.
+func TestViewportOperationsReturnTheirCause(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	s := &Stream{done: done, err: io.EOF, dial: func(context.Context) (io.ReadWriteCloser, error) { return nil, io.EOF }}
+	ctx := context.Background()
+	if _, err := s.Next(ctx); err != io.EOF {
+		t.Errorf("ended stream returned %v", err)
+	}
+	if err := s.CloseTab(ctx); err != io.EOF {
+		t.Errorf("closing a tab returned %v", err)
+	}
+	if _, err := NewTab(ctx, s.dial, 9222, "about:blank"); err != io.EOF {
+		t.Errorf("opening a tab returned %v", err)
+	}
+}
+
 func TestStreamEnds(t *testing.T) {
 	b := newFakeBrowser(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -671,7 +688,7 @@ func TestNewTab(t *testing.T) {
 	b.mu.Lock()
 	b.opensNothing = true
 	b.mu.Unlock()
-	if tab, err := NewTab(ctx, b.dial, 9222, "https://example.com/"); err == nil || !strings.Contains(err.Error(), "Could not create new page") {
+	if tab, err := NewTab(ctx, b.dial, 9222, "https://example.com/"); err == nil || err.Error() != "Target.createTarget: Could not create new page" {
 		t.Errorf("a browser that opens nothing gave %q (%v)", tab, err)
 	}
 

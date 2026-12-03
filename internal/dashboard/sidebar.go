@@ -87,7 +87,7 @@ func (d *Dashboard) sidebarView(c *ui.Context, folders []string) {
 				ui.SidebarSection(c, sidebarSharedFolders, nil, func() {
 					for _, folder := range folders {
 						folderRow(c, sharedFolderKey(folder), folder).
-							Tooltip("The Shared Folder " + folder + ": " + d.givenLine(folder))
+							Tooltip("Shared Folder " + folder + " — " + d.givenLine(folder))
 					}
 				})
 			}
@@ -179,7 +179,7 @@ func factsTip(c *ui.Context, anchor ui.Element, facts []fact) {
 
 // attentionLabel is what the Attention mark is called for whoever does
 // not see it.
-const attentionLabel = "Needs you"
+const attentionLabel = "Needs attention"
 
 // attentionMark is the Attention mark: a raised hand in the palette's
 // Attention color, beside what needs the user.

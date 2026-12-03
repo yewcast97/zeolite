@@ -210,7 +210,7 @@ func (d *Dashboard) freeName(name func(n int) string) string {
 // another sandbox has it.
 func (d *Dashboard) nameErrors(cfg sandbox.Config) []sandbox.FieldError {
 	if d.named(cfg.Name, cfg.ID) {
-		return []sandbox.FieldError{{Field: sandbox.FieldName, Message: "another sandbox has this name"}}
+		return []sandbox.FieldError{{Field: sandbox.FieldName, Message: "Another sandbox has this name"}}
 	}
 	return nil
 }
@@ -274,7 +274,7 @@ func (d *Dashboard) destroy(id string) {
 		d.update(func() {
 			v.busy = false
 			if err != nil {
-				v.status = sandbox.Status{State: sandbox.StateError, Error: "Not destroyed: its " + what + " could not be deleted: " + err.Error()}
+				v.status = sandbox.Status{State: sandbox.StateError, Error: "Could not destroy sandbox: failed to delete " + what + ": " + err.Error()}
 				return
 			}
 			delete(d.views, id)
@@ -333,7 +333,7 @@ func (d *Dashboard) run(id string) {
 		return
 	}
 	if errs := d.backend.Validate(*cfg); len(errs) > 0 {
-		v.status = sandbox.Status{State: sandbox.StateError, Error: "The Setup needs attention: " + errs[0].Message}
+		v.status = sandbox.Status{State: sandbox.StateError, Error: "Setup has errors: " + errs[0].Message}
 		v.errs = errs
 		return
 	}
@@ -420,12 +420,12 @@ func (d *Dashboard) View(c *ui.Context) {
 
 	if cfg := d.config(d.selected); cfg != nil {
 		question := fmt.Sprintf("Destroy “%s”?", cfg.Name)
-		consequence := "Its Setup and its Home are deleted: everything in /workspace, the agents you installed there and their logins among it."
+		consequence := "Deletes this sandbox’s Setup and Home (/workspace), including installed agents and logins."
 		if cfg.HostTools.Enabled {
-			consequence += " So is its Host Tool Scratch, on this Mac."
+			consequence += " Host Tool Scratch will also be deleted."
 		}
 		if cfg.SharedFolder != "" {
-			consequence += fmt.Sprintf(" Its Shared Folder, “%s”, stays on this Mac.", cfg.SharedFolder)
+			consequence += fmt.Sprintf(" Shared Folder “%s” will be kept.", cfg.SharedFolder)
 		}
 		if ui.AlertDialog(c, &d.destroying, question, consequence, "Cancel", "Destroy") == 1 {
 			d.destroy(cfg.ID)
@@ -505,7 +505,7 @@ func (d *Dashboard) emptyView(c *ui.Context) {
 	t := c.Theme()
 	ui.Column(c).Fill().Center().Gap(t.Space(2.5)).DragWindow().Children(func() {
 		ui.Text(c, "No sandboxes yet").FontSize(textNotice).Bold().Font(chromeFont)
-		ui.Text(c, "A sandbox is a workstation container for an agent, behind a gate you configure.").
+		ui.Text(c, "Create a sandbox to run agents in an isolated workstation behind a gate you configure.").
 			TextColor(t.TextMuted)
 		d.runtimeBanner(c)
 		if ui.PrimaryButton(c.Key("new-sandbox"), "New Sandbox").Clicked() {

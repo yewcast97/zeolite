@@ -21,7 +21,7 @@ var conditionLabels = map[sandbox.HostConditionKind]string{
 
 // timezoneOfExit is what the form calls the timezone that is taken from
 // the exit address, the first of the timezones it offers.
-const timezoneOfExit = "That of the exit address"
+const timezoneOfExit = "Match exit address"
 
 // timezoneChoices are the timezones the form offers a sandbox that holds
 // this one: that of the exit address, the core's, and the one held where
@@ -37,10 +37,10 @@ func timezoneChoices(held string) []string {
 // What a row of the Allowed Interfaces offers to expect of the exit
 // address there, in the order it offers them.
 const (
-	expectListed         = "these addresses"
-	expectAny            = "any"
-	expectAnyButPhysical = "any but physical"
-	expectPhysical       = "physical"
+	expectListed         = "Listed addresses"
+	expectAny            = "Any exit address"
+	expectAnyButPhysical = "Any non-physical"
+	expectPhysical       = "Physical only"
 )
 
 var expectations = []string{expectListed, expectAny, expectAnyButPhysical, expectPhysical}
@@ -281,7 +281,7 @@ func (d *draft) config(base sandbox.Config) (sandbox.Config, []sandbox.FieldErro
 	}
 	cfg.SharedFolder = d.sharedFolder()
 	if d.folderChoice == sharedFolderNew && cfg.SharedFolder == "" {
-		errs = append(errs, sandbox.FieldError{Field: sandbox.FieldSharedFolder, Message: "name the new Shared Folder, or choose " + sharedFolderNone})
+		errs = append(errs, sandbox.FieldError{Field: sandbox.FieldSharedFolder, Message: "Name the new Shared Folder, or choose " + sharedFolderNone})
 	}
 	// Host Tools run in the Shared Folder: a sandbox that is given none
 	// has no Host Tools, and what is added to their Wall is added only
@@ -347,16 +347,12 @@ func wayLabel(ifc Interface) string {
 	return ifc.Title + " · " + ifc.Name
 }
 
-// leavesByField is the rows of the Allowed Interfaces, which the form
-// calls what the sandbox leaves by: for each, a choice among the ways
-// out this Mac has now, what is expected of the exit address there,
-// where it stands among the others and, where addresses are expected,
-// those addresses under it.
-func (v *sandboxView) leavesByField(c *ui.Context, row func(about, help string, align ui.Align, build func())) {
+// interfacesField edits the Allowed Interfaces in priority order.
+func (v *sandboxView) interfacesField(c *ui.Context, row func(about, help string, align ui.Align, build func())) {
 	t := c.Theme()
 	d := v.draft
 	offered := v.d.backend.Interfaces()
-	ui.Field(c, "Leaves by", func() {
+	ui.Field(c, "Interfaces", func() {
 		ui.Column(c).Gap(t.Space(2)).Children(func() {
 			for i, way := range d.interfaces {
 				id, n := fmt.Sprint(way.id), fmt.Sprint(i+1)
@@ -372,7 +368,7 @@ func (v *sandboxView) leavesByField(c *ui.Context, row func(about, help string, 
 					}
 				}
 				if held == "" && way.name != "" {
-					held = way.name + " · not up now"
+					held = way.name + " (offline)"
 					names[held], labels = way.name, append(labels, held)
 				}
 				// What was chosen is the row's; before anything is, and
@@ -386,11 +382,11 @@ func (v *sandboxView) leavesByField(c *ui.Context, row func(about, help string, 
 				ui.Column(c.Key("interface-" + id)).Gap(t.Space(1.5)).Children(func() {
 					row("", "", ui.Center, func() {
 						c.Key("interface-name-" + id)
-						ui.Select(c, &way.choice, labels).Label("Way out " + n).Grow(1).Shrink(1)
-						if glyphButton(c, "interface-up-"+id, glyphUp, "Move way out "+n+" up").Disabled(i == 0).Clicked() {
+						ui.Select(c, &way.choice, labels).Label("Interface " + n).Grow(1).Shrink(1)
+						if glyphButton(c, "interface-up-"+id, glyphUp, "Move Interface "+n+" up").Disabled(i == 0).Clicked() {
 							d.interfaces[i-1], d.interfaces[i] = d.interfaces[i], d.interfaces[i-1]
 						}
-						if glyphButton(c, "interface-remove-"+id, glyphRemove, "Remove way out "+n).Clicked() {
+						if glyphButton(c, "interface-remove-"+id, glyphRemove, "Remove Interface "+n).Clicked() {
 							d.interfaces = append(d.interfaces[:i:i], d.interfaces[i+1:]...)
 						}
 					})
@@ -400,25 +396,25 @@ func (v *sandboxView) leavesByField(c *ui.Context, row func(about, help string, 
 					// shown then.
 					row("", "", ui.Center, func() {
 						c.Key("interface-expect-" + id)
-						expect := ui.Select(c, &way.expect, expectations).Label("Expected at way out " + n)
+						expect := ui.Select(c, &way.expect, expectations).Label("Expected exit address for Interface " + n)
 						if way.expect != expectListed {
 							expect.Grow(1)
 							return
 						}
 						expect.Width(fieldChoice).Shrink(0)
 						c.Key("interface-exits-" + id)
-						v.exitsField(c, way, "Expected exit addresses of way out "+n)
+						v.exitsField(c, way, "Expected exit addresses for Interface "+n)
 					})
 					// Whether names are answered with stand-in addresses
 					// there: what it means is behind the row's glyph.
-					row(standInsAbout+" at way out "+n, standInsHelp, ui.Center, func() {
+					row(standInsAbout+" for Interface "+n, standInsHelp, ui.Center, func() {
 						c.Key("interface-stand-ins-" + id)
-						ui.Checkbox(c, &way.standIns, standInsLabel).Label(standInsAbout + " at way out " + n)
+						ui.Checkbox(c, &way.standIns, standInsLabel).Label(standInsAbout + " for Interface " + n)
 					})
 				})
 			}
-			row("Leaves by", leavesByHelp, ui.Center, func() {
-				if glyphButton(c, "interface-add", glyphAdd, "Add a way out").Clicked() {
+			row("Interfaces", interfacesHelp, ui.Center, func() {
+				if glyphButton(c, "interface-add", glyphAdd, "Add Interface").Clicked() {
 					d.addInterface(sandbox.AllowedInterface{})
 				}
 			})
@@ -455,7 +451,7 @@ func (v *sandboxView) sawExit(iface, address string) {
 }
 
 // seenByGate is what stands over the exit addresses a row offers.
-const seenByGate = "Seen here by this sandbox's gate"
+const seenByGate = "Recently seen by this gate"
 
 // exitsField is the field of the exit addresses expected at a way out:
 // they are typed there, and the ones the sandbox's own gate saw at that
@@ -517,26 +513,26 @@ func (v *sandboxView) exitsField(c *ui.Context, way *interfaceDraft, label strin
 	way.typingExit = cb.Filtering()
 }
 
-// leavesByHelp is what there is to know of the ways out.
-const leavesByHelp = "What the sandbox may leave this Mac by, most preferred first. The list is what is up now. It leaves by the first that is up and by no other: TCP and name queries, and only while the probe sees an exit address expected there. For each, say what is expected: the public IPv4 addresses you list, among which the field offers those this sandbox's gate has seen there; any; any but physical; or physical and no other. A physical exit address is where Wi-Fi and Ethernet lead with nothing between, and where a tunnel leads once it leads nowhere else. For the last two the app asks the probe URLs by Wi-Fi and Ethernet too, and the gate is locked while it does not know what they answer."
+// interfacesHelp explains priority and exit address matching.
+const interfacesHelp = "List Allowed Interfaces in priority order. The sandbox uses the first Interface that is up with an address. Its gate opens only if the probe matches. Choose listed public IPv4 addresses, any exit address, any non-physical exit address, or physical only. The last two rules also probe Wi-Fi and Ethernet and lock the gate while physical exit addresses are unknown. The menu lists Interfaces that are up."
 
 // What a row of the ways out says of stand-in addresses: the words
 // beside its switch, what the switch and its glyph are called for
 // whoever does not see them, and what there is to know of it.
 const (
-	standInsLabel = "Answers names with stand-in addresses"
+	standInsLabel = "Allow stand-in addresses (198.18.0.0/15)"
 	standInsAbout = "Stand-in addresses"
-	standInsHelp  = "For a tunnel that answers a name with a stand-in address, one of 198.18.0.0/15, in place of the name's own. A sandbox connects to public addresses and no others, so by such a tunnel its names resolve and nothing connects. With this it connects to stand-in addresses too, while it leaves by this way out and by no other. Where one leads is then decided where the way out leads, by the name it stands for: a name that is led to this Mac or to your own network there reaches it. See that what keeps the tunnel up sends all the sandbox sends one way. This Mac's own address in the range stays out of reach."
+	standInsHelp  = "For tunnels that answer DNS with 198.18.0.0/15 stand-in addresses. Sandboxes normally reach only public addresses. This allows stand-ins only while using this Interface. This Mac’s own address in the range stays blocked. The tunnel routes by hostname, so names mapped to this Mac or your LAN can reach them."
 )
 
 // holdHelp is what there is to know of a Hold.
-var holdHelp = fmt.Sprintf("For a way out whose probes are slow at times. Without a Hold the gate is locked %g seconds after the last probe that was answered as expected, and every connection is cut. With one it is locked sooner, about two seconds after that probe with three probe URLs, and cuts nothing: the sandbox's connections are kept for %g seconds from that probe. What they receive still arrives. What the sandbox sends on them waits on this Mac until a probe is answered again, and it makes no new connection and asks no name. This Mac still acknowledges what arrives, which shows a new exit address if it changed meanwhile. An answer that is not expected ends the Hold at once, and so does everything else that locks the gate.", sandbox.LeaseDuration.Seconds(), sandbox.HoldDuration.Seconds())
+var holdHelp = fmt.Sprintf("Without Hold, the gate locks %g seconds after the last probe with an expected answer was sent and cuts connections. With Hold, the lease can expire sooner (about two seconds after an answer with three probe URLs). Connections survive up to %g seconds from that probe. Incoming data arrives, outbound sends wait, and new connections and DNS lookups are blocked. TCP acknowledgments can expose a changed exit address. An unexpected exit address or any other lock reason ends Hold immediately.", sandbox.LeaseDuration.Seconds(), sandbox.HoldDuration.Seconds())
 
 // timezoneHelp is what there is to know of a sandbox's clock.
-const timezoneHelp = "The timezone the sandbox's clock reads in. The clock itself is this Mac's, and nothing shifts it. Type to find one, as Berlin finds Europe/Berlin. That of the exit address is read once, when the sandbox starts, and does not follow a change of way out."
+const timezoneHelp = "The sandbox uses this Mac’s clock. Type a city to find its timezone. Match exit address sets the timezone at startup and keeps it if the Interface changes."
 
 // shmHelp is what there is to know of a workstation's /dev/shm.
-var shmHelp = fmt.Sprintf("Shared memory, which a browser's pages and a 3D engine's frames pass through. Chromium and 3D engines crash with less than %d GB. It counts against the sandbox's memory, which must be at least 512 MB more, and is gone when the sandbox stops.", sandbox.MinShmMB/mbPerGB)
+var shmHelp = fmt.Sprintf("Chromium and 3D engines use shared memory for pages and frames and can crash with less than %d GB. It counts against the sandbox's memory and clears when the sandbox stops. Allow at least 512 MB more memory than /dev/shm.", sandbox.MinShmMB/mbPerGB)
 
 // What the choice of a sandbox's Shared Folder offers besides the
 // folders there are. Neither is a folder's name: a name has no capital
@@ -641,25 +637,25 @@ func (v *sandboxView) allowedApplicationRows(c *ui.Context, row formRow) {
 // sharedFolderHelp says what a Shared Folder is, where it is and who
 // else has it.
 func sharedFolderHelp(root string) string {
-	return "A folder of this Mac, mounted at " + sandbox.SharedFolderPath + ", beside the sandbox's Home, " + sandbox.HomePath + ", which is its own. Choose one there is, or " + sharedFolderNew + " and name it: the app makes " + root + "/<name> when the sandbox starts. Sandboxes given the same folder mount the same one: each reads and writes all of it. Its Host Tools run there. It is kept until you delete it on its own page."
+	return "Select an existing Shared Folder or choose " + sharedFolderNew + " and enter a name. At startup the sandbox mounts " + root + "/<name> at " + sandbox.SharedFolderPath + ", beside its own Home at " + sandbox.HomePath + ". Sandboxes using this folder can read and write all its files. Host Tools run here. The folder stays until you delete it on its page."
 }
 
 // What there is to know of Host Tools, and of what a Setup adds to their
 // Wall.
 const (
-	hostToolsHelp           = "Lets the sandbox's agent run programs of this Mac by the tool run of the MCP server macos. Each runs under the Host Tool Wall: it reads the system's own software, Homebrew's and the sandbox's Allowed Applications, reads and writes this Shared Folder and a folder of its own, and has nothing else of this Mac: none of your files, no network, no other program, no window. So the agent learns which packages of Homebrew's you have installed, this Mac's model and its chip, and what a program writes fills this Mac's disk, which nothing bounds. Its calls show under MCP Calls. Look at what a program made; do not open it as a program."
-	hostGPUHelp             = "Adds this Mac's GPU to the Wall, with the system's shader compiler and its hardware video encoder and decoder: what Metal and VideoToolbox need. Without it a program works on the CPU. Blender needs it even to start."
-	allowedApplicationsHelp = "The folders of /Applications that the sandbox's Host Tools read and run. Of any other the Wall tells them nothing, not even whether it is installed, and it lists none. Xcode is one of them: a sandbox that is not given it compiles with the command line tools, where this Mac has them. A link in /Applications is not offered: where it leads is not the Wall's to open."
-	hostMacNameHelp         = "Adds this Mac's name to the Wall. Without it uname fails, and with it whatever asks the platform's name: Python's platform module, numpy, Blender, the Swift compiler. The name often holds its owner's: give this Mac a plain one in System Settings, under Sharing, if that matters."
+	hostToolsHelp           = "Agents can run Mac programs with the macos MCP server’s run tool. Under the Host Tool Wall, programs read system software, Homebrew and Allowed Applications. They can write only in the Shared Folder and Host Tool Scratch. They have no access to personal files, network, other programs or windows. Agents can see installed Homebrew packages and the Mac model and chip. Writes can fill the disk. Inspect outputs before using them and avoid running them as programs."
+	hostGPUHelp             = "Grants Host Tools access to the GPU, shader compiler and hardware video encoding and decoding through Metal and VideoToolbox. Blender requires this access. Other tools can use the CPU."
+	allowedApplicationsHelp = "Select folders in /Applications that Host Tools may read and run. The Host Tool Wall hides unlisted applications, including whether they are installed. Xcode is optional. The command line tools work without it. Symlinks in /Applications are excluded."
+	hostMacNameHelp         = "Lets Host Tools read this Mac’s hostname. uname, Python’s platform module, numpy, Blender and Swift need it. The hostname often contains your name. You can change it in System Settings → Sharing."
 )
 
 // What the Setup says of a sandbox's ACP Bridge: the words beside its
 // switch, what a control that copies its command is called, before the
 // agent's name, and what there is to know of it.
 const (
-	acpBridgeLabel = "Let an ACP client on this Mac work with an agent here"
+	acpBridgeLabel = "Allow ACP clients to run agents in this sandbox"
 	copyCommandFor = "Copy Command for "
-	acpBridgeHelp  = "Lets an ACP client on this Mac, an editor such as Zed or any other program that speaks the protocol, work with an agent in this sandbox. Each glyph under it copies a command: give it to the client to start in that agent's place, and the app starts the agent in the workstation, in this Shared Folder. Install the agent there first, and log in to it, in a Terminal Session; Claude Code and Codex speak the protocol by a program of their own, claude-agent-acp and codex-acp, to install besides. Open a folder of this Shared Folder in the client, by its path here: a session in any other folder is refused. The agent is given none of the client's files, no terminal of this Mac, none of the client's MCP servers, and no path of this Mac outside this folder. What the client does with what an agent says is the client's: an address it fetches or opens for an agent is reached from this Mac, by none of the sandbox's ways out, and the folder holds what agents wrote, settings an editor reads among it. No Pane shows an agent started so. Switching this starts a running sandbox again."
+	acpBridgeHelp  = "ACP clients such as Zed can run agents in this Shared Folder. Install the agent and log in using a Terminal Session first. Claude Code and Codex also need claude-agent-acp and codex-acp respectively. Copy a command below and use it to start the agent from the client. Sessions outside this folder are refused. Agents cannot access client files, Mac terminals, client MCP servers or Mac paths outside the folder. No Pane shows these agents. Anything the client fetches or opens uses your Mac’s network directly. This folder contains agent-written files, including editor settings."
 )
 
 // packNote says, beside a pack's checkbox, what enabling it means.
