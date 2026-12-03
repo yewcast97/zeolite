@@ -176,15 +176,15 @@ func (v *sandboxView) setupView(c *ui.Context) {
 				ui.Fieldset(c, "Resources", func() {
 					field("CPUs", sandbox.FieldCPUs, "", func() {
 						c.Key("cpus")
-						ui.NumberInput(c, &d.cpus, 0.25, 64, 0.25).Width(fieldNarrow)
+						ui.NumberInput(c, &d.cpus, 1, 64, 1).Width(fieldNarrow)
 					})
-					field("Memory (MB)", sandbox.FieldMemory, "/dev/shm is memory and counts against it. The sandbox's Home, /workspace, is on the VM's disk: it is kept when the sandbox stops, and has no limit of its own. So is /tmp, which is emptied when the sandbox stops.", func() {
+					field("Memory (GB)", sandbox.FieldMemory, "/dev/shm is memory and counts against it. The sandbox's Home, /workspace, is on the VM's disk: it is kept when the sandbox stops, and has no limit of its own. So is /tmp, which is emptied when the sandbox stops.", func() {
 						c.Key("memory")
-						ui.NumberInput(c, &d.memoryMB, 512, 262144, 256).Width(fieldNarrow)
+						ui.NumberInput(c, &d.memoryGB, 1, 256, 1).Width(fieldNarrow)
 					})
-					field("/dev/shm (MB)", sandbox.FieldShm, shmHelp, func() {
+					field("/dev/shm (GB)", sandbox.FieldShm, shmHelp, func() {
 						c.Key("shm")
-						ui.NumberInput(c, &d.shmMB, sandbox.MinShmMB, 65536, 256).Width(fieldNarrow)
+						ui.NumberInput(c, &d.shmGB, sandbox.MinShmMB/mbPerGB, 64, 1).Width(fieldNarrow)
 					})
 				})
 

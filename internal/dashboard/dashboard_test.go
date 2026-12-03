@@ -1034,12 +1034,47 @@ func TestTheGatesAddressesAreOfferedAmongThoseExpected(t *testing.T) {
 	}
 }
 
+func TestSetupResourceSteps(t *testing.T) {
+	cfg := gated("s1", "Research")
+	h := newHarness(t, []sandbox.Config{cfg})
+	var shown []string
+	for _, field := range []string{"CPUs", "Memory (GB)", "/dev/shm (GB)"} {
+		h.click(field)
+		control, ok := h.tt.AccessByRole(ui.RoleTextField, field)
+		if !ok {
+			t.Fatalf("missing resource field %q", field)
+		}
+		shown = append(shown, control.Value)
+		h.tt.Key(0, ui.KeyUp)
+		h.tt.Frame()
+	}
+	if !slices.Equal(shown, []string{"2", "4", "2"}) {
+		t.Fatalf("initial CPU, memory and shared memory values = %v", shown)
+	}
+	h.click("Save")
+	h.settle("resource changes to be saved", func() bool { return len(h.backend.lastSaved()) > 0 })
+	if got, want := h.backend.lastSaved()[0].Resources, (sandbox.Resources{CPUs: 3, MemoryMB: 5120, ShmMB: 3072}); got != want {
+		t.Errorf("saved resources = %+v, want %+v", got, want)
+	}
+}
+
+func TestSavingSetupPreservesFractionalResources(t *testing.T) {
+	cfg := gated("s1", "Research")
+	cfg.Resources = sandbox.Resources{CPUs: 1.5, MemoryMB: 4608, ShmMB: 2304}
+	h := newHarness(t, []sandbox.Config{cfg})
+	h.click("Save")
+	h.settle("resources to be saved", func() bool { return len(h.backend.lastSaved()) > 0 })
+	if got := h.backend.lastSaved()[0].Resources; got != cfg.Resources {
+		t.Errorf("saved resources = %+v, want %+v", got, cfg.Resources)
+	}
+}
+
 // Every field of a sandbox's resources that has something to know says
 // it behind its glyph: /dev/shm what it is for, and that it is memory.
 func TestSharedMemorySaysWhatItIs(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
-	told := h.told("About /dev/shm (MB)")
-	for _, want := range []string{"Chromium and 3D engines crash with less than 2048 MB", "counts against the sandbox's memory"} {
+	told := h.told("About /dev/shm (GB)")
+	for _, want := range []string{"Chromium and 3D engines crash with less than 2 GB", "counts against the sandbox's memory"} {
 		if !strings.Contains(told, want) {
 			t.Errorf("/dev/shm does not say %q: %s", want, told)
 		}
@@ -1928,7 +1963,7 @@ func TestASharedFolderInTheSetup(t *testing.T) {
 	} else if network, _ := h.tt.Find("Resolver"); at.Y < network.Y {
 		t.Errorf("the Shared Folder's field is at %v, above the network's last field at %v", at.Y, network.Y)
 	}
-	texts := h.told("About "+sharedFolderField) + h.told("About Memory (MB)")
+	texts := h.told("About "+sharedFolderField) + h.told("About Memory (GB)")
 	for _, want := range []string{
 		"mounted at /workspace/shared, beside the sandbox's Home, /workspace, which is its own",
 		"Choose one there is, or New folder… and name it",

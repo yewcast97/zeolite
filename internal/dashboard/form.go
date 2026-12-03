@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -44,6 +45,8 @@ const (
 
 var expectations = []string{expectListed, expectAny, expectAnyButPhysical, expectPhysical}
 
+const mbPerGB = 1024
+
 // draft is a config as the form edits it: the text of each field, kept
 // as typed until Save makes a config of it.
 type draft struct {
@@ -64,7 +67,7 @@ type draft struct {
 	timezone         string
 	timezoneProbeURL string
 
-	cpus, memoryMB, shmMB float64
+	cpus, memoryGB, shmGB float64
 
 	packs []*packDraft
 	// folderChoice is what the choice of the sandbox's Shared Folder
@@ -154,8 +157,8 @@ func newDraft(cfg sandbox.Config, packs []pack.Manifest) *draft {
 		timezone:         cfg.Clock.Timezone,
 		timezoneProbeURL: cfg.Clock.TimezoneProbeURL,
 		cpus:             cfg.Resources.CPUs,
-		memoryMB:         float64(cfg.Resources.MemoryMB),
-		shmMB:            float64(cfg.Resources.ShmMB),
+		memoryGB:         float64(cfg.Resources.MemoryMB) / mbPerGB,
+		shmGB:            float64(cfg.Resources.ShmMB) / mbPerGB,
 		folderChoice:     cfg.SharedFolder,
 		hostTools:        cfg.HostTools.Enabled,
 		hostGPU:          cfg.HostTools.GPU,
@@ -269,7 +272,7 @@ func (d *draft) config(base sandbox.Config) (sandbox.Config, []sandbox.FieldErro
 		cfg.Clock.Timezone = sandbox.TimezoneAuto
 	}
 
-	cfg.Resources = sandbox.Resources{CPUs: d.cpus, MemoryMB: int(d.memoryMB), ShmMB: int(d.shmMB)}
+	cfg.Resources = sandbox.Resources{CPUs: d.cpus, MemoryMB: int(math.Round(d.memoryGB * mbPerGB)), ShmMB: int(math.Round(d.shmGB * mbPerGB))}
 	cfg.Packs = nil
 	for _, p := range d.packs {
 		if p.enabled {
@@ -533,7 +536,7 @@ var holdHelp = fmt.Sprintf("For a way out whose probes are slow at times. Withou
 const timezoneHelp = "The timezone the sandbox's clock reads in. The clock itself is this Mac's, and nothing shifts it. Type to find one, as Berlin finds Europe/Berlin. That of the exit address is read once, when the sandbox starts, and does not follow a change of way out."
 
 // shmHelp is what there is to know of a workstation's /dev/shm.
-var shmHelp = fmt.Sprintf("Shared memory, which a browser's pages and a 3D engine's frames pass through. Chromium and 3D engines crash with less than %d MB. It counts against the sandbox's memory, which must be at least 512 MB more, and is gone when the sandbox stops.", sandbox.MinShmMB)
+var shmHelp = fmt.Sprintf("Shared memory, which a browser's pages and a 3D engine's frames pass through. Chromium and 3D engines crash with less than %d GB. It counts against the sandbox's memory, which must be at least 512 MB more, and is gone when the sandbox stops.", sandbox.MinShmMB/mbPerGB)
 
 // What the choice of a sandbox's Shared Folder offers besides the
 // folders there are. Neither is a folder's name: a name has no capital
