@@ -174,7 +174,7 @@ func (v *sharedFolderView) view(c *ui.Context) {
 					if sv := d.views[cfg.ID]; sv != nil {
 						status = sv.status
 					}
-					ui.Row(c).Key("given-" + cfg.ID).Gap(t.Space(1.5)).AlignItems(ui.Center).Children(func() {
+					ui.Row(c.Key("given-" + cfg.ID)).Gap(t.Space(1.5)).AlignItems(ui.Center).Children(func() {
 						stateGlyph(c, status)
 						ui.Text(c, cfg.Name).MaxLines(1)
 					})

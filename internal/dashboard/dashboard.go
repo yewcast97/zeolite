@@ -508,7 +508,7 @@ func (d *Dashboard) emptyView(c *ui.Context) {
 		ui.Text(c, "A sandbox is a workstation container for an agent, behind a gate you configure.").
 			TextColor(t.TextMuted)
 		d.runtimeBanner(c)
-		if ui.PrimaryButton(c, "New Sandbox").Key("new-sandbox").Clicked() {
+		if ui.PrimaryButton(c.Key("new-sandbox"), "New Sandbox").Clicked() {
 			d.create()
 		}
 	})

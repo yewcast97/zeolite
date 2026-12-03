@@ -463,7 +463,7 @@ func (v *sandboxView) paneView(c *ui.Context, p *pane) func() {
 	}
 	var closing, opening, hiding, beside, below bool
 	var showing *pack.Manifest
-	container := ui.Column(c).Key(fmt.Sprintf("pane-%d", p.key)).Fill().Label(of).Bind(&p.box)
+	container := ui.Column(c.Key(fmt.Sprintf("pane-%d", p.key))).Fill().Label(of).Bind(&p.box)
 	_, over := ui.DragOver[*session](container)
 	dropped, took := ui.Drop[*session](container)
 	container.Children(func() {
@@ -518,7 +518,7 @@ func (v *sandboxView) paneView(c *ui.Context, p *pane) func() {
 		})
 		switch {
 		case p.viewport != nil:
-			ui.Column(c).Key("viewport-of-pane").Grow(1).FillWidth().Children(func() { p.viewport.view(c, name) })
+			ui.Column(c.Key("viewport-of-pane")).Grow(1).FillWidth().Children(func() { p.viewport.view(c, name) })
 		case p.session != nil:
 			c.Key("session-" + p.session.id)
 			terminal.View(c, p.session.term).Grow(1).FillWidth().Bind(&p.focus)

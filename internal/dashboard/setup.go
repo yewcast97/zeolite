@@ -205,7 +205,7 @@ func (v *sandboxView) setupView(c *ui.Context) {
 
 				ui.Field(c, "", func() {
 					ui.Row(c).Gap(t.Space(2.5)).AlignItems(ui.Center).Children(func() {
-						if ui.PrimaryButton(c, "Save").Key("save").Clicked() {
+						if ui.PrimaryButton(c.Key("save"), "Save").Clicked() {
 							v.save()
 						}
 						switch {

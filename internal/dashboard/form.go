@@ -380,7 +380,7 @@ func (v *sandboxView) leavesByField(c *ui.Context, row func(about, help string, 
 				} else if way.choice = held; held == "" {
 					way.choice = chooseWay
 				}
-				ui.Column(c).Key("interface-" + id).Gap(t.Space(1.5)).Children(func() {
+				ui.Column(c.Key("interface-" + id)).Gap(t.Space(1.5)).Children(func() {
 					row("", "", ui.Center, func() {
 						c.Key("interface-name-" + id)
 						ui.Select(c, &way.choice, labels).Label("Way out " + n).Grow(1).Shrink(1)

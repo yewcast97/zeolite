@@ -639,7 +639,7 @@ func (vp *viewportView) view(c *ui.Context, name string) {
 	if vp.err != "" {
 		ui.Column(c).Grow(1).FillWidth().Center().Gap(t.Space(2)).Padding(t.Space(3)).Children(func() {
 			ui.Text(c, vp.err).TextColor(t.Danger)
-			if ui.Button(c, "Try Again").Key("viewport-retry").Clicked() {
+			if ui.Button(c.Key("viewport-retry"), "Try Again").Clicked() {
 				vp.err = ""
 				// A Viewport that was left with no Browser Tab takes
 				// another.
@@ -689,7 +689,7 @@ func (vp *viewportView) view(c *ui.Context, name string) {
 	// The row is the same one whether or not a strip stands over it: the
 	// Address Bar keeps the keyboard when the browser's second Browser
 	// Tab comes.
-	ui.Row(c).Key("viewport-bar").Shrink(0).FillWidth().MinHeight(stripHeight).AlignItems(ui.Center).Gap(t.Space(1)).Padding(t.Space(1), t.Space(2)).Font(chromeFont).
+	ui.Row(c.Key("viewport-bar")).Shrink(0).FillWidth().MinHeight(stripHeight).AlignItems(ui.Center).Gap(t.Space(1)).Padding(t.Space(1), t.Space(2)).Font(chromeFont).
 		Background(panelTheme.Background).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 		if glyphButtonIn(c, "viewport-back", glyphBack, in(backLabel), backLabel, t.Text).Clicked() {
 			vp.along(ViewportStream.Back)
@@ -715,14 +715,14 @@ func (vp *viewportView) view(c *ui.Context, name string) {
 	// it last drew stays, and a line says why it stands still.
 	behind := vp.stream != nil && vp.stream.Behind()
 	if behind {
-		ui.Row(c).Key("viewport-behind").Shrink(0).FillWidth().Padding(t.Space(1), t.Space(2)).Font(chromeFont).Background(panelTheme.Background).
+		ui.Row(c.Key("viewport-behind")).Shrink(0).FillWidth().Padding(t.Space(1), t.Space(2)).Font(chromeFont).Background(panelTheme.Background).
 			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 			ui.Text(c, behindSays).FontSize(textSmall).TextColor(t.Warning).MaxLines(1)
 		})
 	}
 	// The frames take text: the window gives what is typed, and what an
 	// input method composes, only to what says that it does.
-	ui.Box(c).Grow(1).FillWidth().Key("viewport").Label("Viewport of " + name).Focusable().Bind(&vp.frames).
+	ui.Box(c.Key("viewport")).Grow(1).FillWidth().Label("Viewport of " + name).Focusable().Bind(&vp.frames).
 		Background(t.Background).
 		Draw(func(_ *ui.Painter, r ui.Rect) { vp.boxW, vp.boxH = r.W, r.H }).
 		HandleInput(vp.handle).
