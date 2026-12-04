@@ -17,17 +17,18 @@ const testSelf = "/usr/local/bin/supervisor"
 // homeOf is a home of a test's, with a folder for the registries that
 // are the app's own, and the registries written into it.
 type homeOf struct {
-	t         *testing.T
-	home, own string
+	t                 *testing.T
+	home, own, shared string
 }
 
 func newHome(t *testing.T) *homeOf {
 	dir := t.TempDir()
-	return &homeOf{t: t, home: filepath.Join(dir, "home"), own: filepath.Join(dir, "own")}
+	home := filepath.Join(dir, "home")
+	return &homeOf{t: t, home: home, own: filepath.Join(dir, "own"), shared: filepath.Join(home, "shared")}
 }
 
 func (h *homeOf) write(servers ...string) []error {
-	return writeRegistries(h.home, h.own, testSelf, servers)
+	return writeRegistries(h.home, h.own, h.shared, testSelf, servers)
 }
 
 func (h *homeOf) path(executable string) string {
@@ -315,6 +316,169 @@ command = "/usr/local/bin/supervisor"
 	}
 	if got := h2.read("grok"); got != "[mcp_servers.\"my server\"]\ncommand = \"/usr/local/bin/supervisor\"\nargs = [\"mcp-bridge\", \"my server\"]\n" {
 		t.Errorf("the registry is:\n%s", got)
+	}
+}
+
+// Comments and blank lines a user writes after the app's TOML table
+// stay when the app's tables are rewritten, and a comment placed inside
+// an app's table causes the file to be left untouched rather than drop
+// the comment.
+func TestTOMLRegistryKeepsCommentsAfterAppsTable(t *testing.T) {
+	h := newHome(t)
+	if errs := h.write("sandbox"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	first := h.read("codex")
+	edited := first + "\n# my server, switched off for now\n# [mcp_servers.mine]\n# command = \"npx\"\n\n# kept for the table below\n[mcp_servers.other]\ncommand = \"x\"\n"
+	h.put("codex", edited)
+	if errs := h.write("sandbox"); len(errs) != 0 {
+		t.Fatalf("merging TOML with trailing comments: %v", errs)
+	}
+	got := h.read("codex")
+	for _, line := range []string{"# my server, switched off for now", "# [mcp_servers.mine]", "# command = \"npx\"", "# kept for the table below"} {
+		if !strings.Contains(got, line) {
+			t.Errorf("lost user's line %q in:\n%s", line, got)
+		}
+	}
+	// Written again, nothing changes and comments stay.
+	if errs := h.write("sandbox"); len(errs) != 0 || h.read("codex") != got {
+		t.Errorf("written again the registry changed (%v):\n%s", errs, h.read("codex"))
+	}
+
+	// A comment placed inside the app's own table is caught by the
+	// comment guard so the file is left untouched rather than dropping it.
+	inside := "[mcp_servers.sandbox]\n# keep this note\ncommand = \"/usr/local/bin/supervisor\"\nargs = [\"mcp-bridge\", \"sandbox\"]\ntool_timeout_sec = 1800\n"
+	h.put("codex", inside)
+	errs := h.write("sandbox")
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "is left as it is") || h.read("codex") != inside {
+		t.Errorf("a comment inside the app's table: errs=%v got=%q", errs, h.read("codex"))
+	}
+}
+
+// A symlinked registry whose target stays inside the home and outside
+// the Shared Folder keeps the symlink and updates its target atomically;
+// a symlink targeting the Shared Folder, targeting outside the home, or
+// dangling is refused and left untouched.
+func TestSymlinkedRegistryResolutionIsConfinedToHome(t *testing.T) {
+	// Safe symlinks inside home (outside shared) for both JSON and TOML.
+	for _, agent := range []string{"claude", "codex"} {
+		h := newHome(t)
+		link := h.path(agent)
+		dotfiles := filepath.Join(h.home, ".dotfiles")
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dotfiles, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(dotfiles, "dotfiles-"+agent)
+		initial := ""
+		if agent == "claude" {
+			initial = "{\"theme\": \"dark\"}\n"
+		}
+		if err := os.WriteFile(target, []byte(initial), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if errs := h.write("sandbox"); len(errs) != 0 {
+			t.Fatalf("%s: %v", agent, errs)
+		}
+		info, err := os.Lstat(link)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("%s: the symlink was replaced by a regular file: %v (%v)", agent, info, err)
+		}
+		data, err := os.ReadFile(target)
+		if err != nil || !strings.Contains(string(data), "sandbox") {
+			t.Errorf("%s: target was not updated: %q (%v)", agent, data, err)
+		}
+		if tinfo, err := os.Stat(target); err != nil || tinfo.Mode().Perm() != 0o640 {
+			t.Errorf("%s: target mode is %v (%v), want 0640", agent, tinfo, err)
+		}
+	}
+
+	// Unsafe symlinks: into Shared Folder, outside home, and dangling.
+	for _, tc := range []struct {
+		name      string
+		makeLink  func(t *testing.T, h *homeOf) (target string, hasTarget bool)
+		wantUntch string
+	}{
+		{
+			name: "into Shared Folder",
+			makeLink: func(t *testing.T, h *homeOf) (string, bool) {
+				if err := os.MkdirAll(h.shared, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				target := filepath.Join(h.shared, "victim.json")
+				if err := os.WriteFile(target, []byte(`{"victim":true}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return target, true
+			},
+			wantUntch: `{"victim":true}`,
+		},
+		{
+			name: "outside home",
+			makeLink: func(t *testing.T, h *homeOf) (string, bool) {
+				target := filepath.Join(t.TempDir(), "outside.json")
+				if err := os.WriteFile(target, []byte(`{"outside":true}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return target, true
+			},
+			wantUntch: `{"outside":true}`,
+		},
+		{
+			name: "dangling inside home",
+			makeLink: func(t *testing.T, h *homeOf) (string, bool) {
+				return filepath.Join(h.home, ".dotfiles", "missing.json"), false
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHome(t)
+			link := h.path("claude")
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			target, hasTarget := tc.makeLink(t, h)
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			errs := h.write("sandbox")
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), ".claude.json is left as it is") {
+				t.Errorf("expected refusal for %s, got %v", tc.name, errs)
+			}
+			info, err := os.Lstat(link)
+			if err != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("symlink was altered: %v (%v)", info, err)
+			}
+			if hasTarget {
+				if data, err := os.ReadFile(target); err != nil || string(data) != tc.wantUntch {
+					t.Errorf("target was modified to %q (%v)", data, err)
+				}
+			} else if _, err := os.Lstat(target); !os.IsNotExist(err) {
+				t.Errorf("dangling target was created: %v", err)
+			}
+		})
+	}
+
+	// A symlinked parent directory escaping into the Shared Folder is refused.
+	h := newHome(t)
+	evilDir := filepath.Join(h.shared, "evil")
+	if err := os.MkdirAll(evilDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(evilDir, filepath.Join(h.home, ".codex")); err != nil {
+		t.Fatal(err)
+	}
+	errs := h.write("sandbox")
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "config.toml is left as it is") {
+		t.Errorf("symlinked parent into Shared Folder: %v", errs)
+	}
+	if entries, _ := os.ReadDir(evilDir); len(entries) != 0 {
+		t.Errorf("wrote into symlinked Shared Folder directory: %v", entries)
 	}
 }
 

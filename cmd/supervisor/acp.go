@@ -42,27 +42,36 @@ func acpShellArgv(program string, args []string) []string {
 // the agent prints is this command's output. The agent leads a session
 // of its own. When this command's input ends, its client being gone,
 // when its output can no longer be written, or when the agent exits,
-// every process of that session is ended. It returns the status to
-// exit with: the agent's, or the shell's where it found no such
-// program.
+// every process of that session is ended (any process that left to a
+// session of its own is not found). It returns the status to exit with:
+// the agent's, or the shell's where it found no such program.
 //
 // The streams this command was started with are held by it alone. The
 // agent has pipes of this command's, and no standard error: a process
 // that outlives the session keeps nothing open that the app waits on.
 func acp(program string, args []string, in io.Reader, out io.Writer) int {
 	// Writing to a client that is gone is an error here, and no signal:
-	// the agent's session is still to be ended.
-	signal.Ignore(syscall.SIGPIPE)
+	// the agent's session is still to be ended. Handling SIGPIPE rather
+	// than ignoring it lets exec reset it to default for the agent and
+	// its children.
+	sigPipe := make(chan os.Signal, 1)
+	signal.Notify(sigPipe, syscall.SIGPIPE)
+	defer signal.Stop(sigPipe)
+
 	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
 		return acpFailed(err)
 	}
 	fromAgent, agentOut, err := os.Pipe()
 	if err != nil {
+		null.Close()
 		return acpFailed(err)
 	}
 	agentIn, toAgent, err := os.Pipe()
 	if err != nil {
+		null.Close()
+		fromAgent.Close()
+		agentOut.Close()
 		return acpFailed(err)
 	}
 	cmd := &exec.Cmd{
@@ -78,6 +87,11 @@ func acp(program string, args []string, in io.Reader, out io.Writer) int {
 		SysProcAttr: &syscall.SysProcAttr{Setsid: true},
 	}
 	if err := cmd.Start(); err != nil {
+		null.Close()
+		fromAgent.Close()
+		agentOut.Close()
+		agentIn.Close()
+		toAgent.Close()
 		return acpFailed(err)
 	}
 	null.Close()
@@ -85,23 +99,60 @@ func acp(program string, args []string, in io.Reader, out io.Writer) int {
 	agentIn.Close()
 	leader := cmd.Process.Pid
 
-	ended := make(chan struct{}, 3)
+	ended := make(chan struct{}, 4)
+	stop := make(chan struct{})
+	defer close(stop)
+	signalEnd := func() {
+		select {
+		case ended <- struct{}{}:
+		default:
+		}
+	}
 	printed := make(chan struct{})
 	exited := make(chan struct{})
+
+	// Decouple reading in from writing toAgent so input EOF is observed
+	// even if the agent stops reading; watchInputHangup additionally
+	// polls pipe/socket stdin on Linux if buffered data exceeds chunks.
+	chunks := make(chan []byte, 32)
 	go func() {
-		io.Copy(toAgent, in)
-		toAgent.Close()
-		ended <- struct{}{}
+		defer close(chunks)
+		for {
+			buf := make([]byte, 32<<10)
+			n, err := in.Read(buf)
+			if n > 0 {
+				select {
+				case chunks <- buf[:n]:
+				case <-stop:
+					return
+				}
+			}
+			if err != nil {
+				signalEnd()
+				return
+			}
+		}
 	}()
 	go func() {
+		defer toAgent.Close()
+		for chunk := range chunks {
+			if _, err := toAgent.Write(chunk); err != nil {
+				return
+			}
+		}
+	}()
+	watchInputHangup(in, stop, signalEnd)
+
+	go func() {
 		io.Copy(out, fromAgent)
+		fromAgent.Close()
 		close(printed)
-		ended <- struct{}{}
+		signalEnd()
 	}()
 	go func() {
 		cmd.Wait()
 		close(exited)
-		ended <- struct{}{}
+		signalEnd()
 	}()
 	<-ended
 	endSession(leader)

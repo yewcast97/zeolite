@@ -98,12 +98,12 @@ var hostToolRunSchema = json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "properties": {
     "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "The program and its arguments. The program is a name the Mac's PATH finds, or a path. No shell reads this: to use one, run it, as in [\"bash\", \"-c\", \"...\"]."},
-    "dir": {"type": "string", "description": "The folder the program starts in, named from /workspace/shared, such as build/out. Empty for /workspace/shared itself."},
+    "dir": {"type": "string", "description": "The folder the program starts in, named from %s, such as build/out. Empty for %s itself."},
     "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Variables added to the program's environment."},
     "seconds": {"type": "integer", "minimum": 1, "maximum": %d, "description": "How long the run may take. %d where it is not given."}
   },
   "required": ["argv"]
-}`, sandbox.HostToolMaxSeconds, sandbox.HostToolDefaultSeconds))
+}`, sandbox.SharedFolderPath, sandbox.SharedFolderPath, sandbox.HostToolMaxSeconds, sandbox.HostToolDefaultSeconds))
 
 // hostToolServer is the MCP server macos: one tool, run, which hands a
 // call to the Link at socket. notice is what the sandbox's Host Tool
@@ -134,7 +134,7 @@ func callHostTool(socket string, arguments json.RawMessage, stop <-chan struct{}
 	}
 	if len(arguments) > 0 {
 		if err := json.Unmarshal(arguments, &p); err != nil {
-			return "", false, &rpcError{Code: -32602, Message: "the call's arguments: " + err.Error()}
+			return "", false, &rpcError{Code: -32602, Message: "the call's arguments must be an object with argv (list of strings), optional dir (string), env (object of strings), and seconds (integer)"}
 		}
 	}
 	request := sandbox.HostToolRequest{Argv: p.Argv, Dir: p.Dir, Env: p.Env, Seconds: p.Seconds}

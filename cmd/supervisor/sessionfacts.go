@@ -25,6 +25,40 @@ var interpreters = map[string]bool{"node": true, "bun": true, "deno": true}
 // own name.
 var scriptEndings = []string{".js", ".mjs", ".cjs", ".py"}
 
+// Interpreter options that consume the following argument as their value.
+var (
+	nodeValueFlags = map[string]bool{
+		"-r": true, "--require": true, "--import": true, "--loader": true, "--experimental-loader": true,
+		"-C": true, "--conditions": true, "--env-file": true, "--env-file-if-exists": true,
+		"--input-type": true, "--redirect-warnings": true, "--title": true,
+		"--inspect-port": true, "--max-old-space-size": true,
+	}
+	nodeEvalFlags = map[string]bool{"-e": true, "--eval": true, "-p": true, "--print": true}
+	bunValueFlags = map[string]bool{
+		"-r": true, "--preload": true, "--env-file": true, "--cwd": true,
+		"--config": true, "--conditions": true, "--define": true,
+	}
+	denoValueFlags = map[string]bool{
+		"--config": true, "--import-map": true, "--lock": true, "--env-file": true,
+		"--preload": true, "--v8-flags": true, "--location": true, "--cert": true,
+		"--seed": true, "--ext": true,
+	}
+	pythonValueFlags = map[string]bool{"-W": true, "-X": true, "--check-hash-based-pycs": true}
+)
+
+func isShortC(arg string) bool { return len(arg) == 2 && arg[0] == '-' && arg[1] == 'c' }
+
+func scriptAgent(arg string) string {
+	script := path.Base(arg)
+	for _, ending := range scriptEndings {
+		script = strings.TrimSuffix(script, ending)
+	}
+	if _, known := sandbox.KnownAgent(script); known {
+		return script
+	}
+	return ""
+}
+
 // agentOf is the Agent Executable of the agent a command line is, or
 // empty: the name of the program it was started under, or, under an
 // interpreter, the name of the script it was given. A shell is no
@@ -38,22 +72,51 @@ func agentOf(argv []string) string {
 	if _, known := sandbox.KnownAgent(name); known {
 		return name
 	}
-	if !interpreters[name] && !strings.HasPrefix(name, "python") {
+	isPython := strings.HasPrefix(name, "python")
+	if !interpreters[name] && !isPython {
 		return ""
 	}
-	for _, arg := range argv[1:] {
-		// What the interpreter itself is told comes before its script.
-		if arg == "" || strings.HasPrefix(arg, "-") {
+	isNode, isBun, isDeno := name == "node", name == "bun", name == "deno"
+	sawRun := false
+	for i := 1; i < len(argv); {
+		arg := argv[i]
+		if arg == "" {
+			i++
 			continue
 		}
-		script := path.Base(arg)
-		for _, ending := range scriptEndings {
-			script = strings.TrimSuffix(script, ending)
+		if arg == "--" {
+			if i+1 < len(argv) {
+				return scriptAgent(argv[i+1])
+			}
+			return ""
 		}
-		if _, known := sandbox.KnownAgent(script); known {
-			return script
+		// What the interpreter itself is told comes before its script.
+		if strings.HasPrefix(arg, "-") {
+			if (isNode && nodeEvalFlags[arg]) || (isBun && (arg == "-e" || arg == "--eval")) || (isPython && isShortC(arg)) {
+				return ""
+			}
+			if isPython && arg == "-m" {
+				if i+1 < len(argv) {
+					return scriptAgent(argv[i+1])
+				}
+				return ""
+			}
+			if (isNode && nodeValueFlags[arg]) ||
+				(isBun && (bunValueFlags[arg] || isShortC(arg))) ||
+				(isDeno && (denoValueFlags[arg] || isShortC(arg))) ||
+				(isPython && pythonValueFlags[arg]) {
+				i += 2
+				continue
+			}
+			i++
+			continue
 		}
-		return ""
+		if (isBun || isDeno) && !sawRun && arg == "run" {
+			sawRun = true
+			i++
+			continue
+		}
+		return scriptAgent(arg)
 	}
 	return ""
 }
@@ -74,28 +137,79 @@ func commandLine(pid int) []string {
 
 // sessionStates says, for each Terminal Session that is recorded and
 // has a process left, which agent runs in it: the agent among its
-// processes, the lowest process ID first where there are several.
+// processes, the lowest process ID first where there are several. It
+// scans /proc once per report and removes session files whose shell has
+// exited or whose leader PID has been reused.
 func sessionStates() []sandbox.SessionState {
 	entries, err := os.ReadDir(sessionDir)
 	if err != nil {
 		return nil
 	}
-	var states []sandbox.SessionState
+	type recorded struct {
+		id   string
+		path string
+		rec  sessionRecord
+	}
+	var sessions []recorded
 	for _, e := range entries {
-		data, err := os.ReadFile(filepath.Join(sessionDir, e.Name()))
+		if !sessionIDPattern.MatchString(e.Name()) {
+			continue
+		}
+		p := filepath.Join(sessionDir, e.Name())
+		data, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
-		leader, err := strconv.Atoi(strings.TrimSpace(string(data)))
-		if err != nil || leader <= 1 {
+		rec, ok := parseSessionRecord(data)
+		if !ok {
 			continue
 		}
-		members := sessionMembers(leader)
+		sessions = append(sessions, recorded{id: e.Name(), path: p, rec: rec})
+	}
+	if len(sessions) == 0 {
+		return nil
+	}
+
+	bySession := map[int][]int{}
+	startTimes := map[int]uint64{}
+	if procEntries, err := os.ReadDir(procDir); err == nil {
+		for _, e := range procEntries {
+			pid, err := strconv.Atoi(e.Name())
+			if err != nil {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(procDir, e.Name(), "stat"))
+			if err != nil {
+				continue
+			}
+			stat := string(raw)
+			if st, ok := statState(stat); ok && (st == 'Z' || st == 'X') {
+				continue
+			}
+			if start, ok := statStartTime(stat); ok {
+				startTimes[pid] = start
+			}
+			if session, ok := statSession(stat); ok {
+				bySession[session] = append(bySession[session], pid)
+			}
+		}
+	}
+
+	var states []sandbox.SessionState
+	for _, s := range sessions {
+		if s.rec.hasStart {
+			if curStart, alive := startTimes[s.rec.pid]; alive && curStart != s.rec.startTime {
+				os.Remove(s.path)
+				continue
+			}
+		}
+		members := bySession[s.rec.pid]
 		if len(members) == 0 {
+			os.Remove(s.path)
 			continue
 		}
 		sort.Ints(members)
-		state := sandbox.SessionState{ID: e.Name()}
+		state := sandbox.SessionState{ID: s.id}
 		for _, pid := range members {
 			if agent := agentOf(commandLine(pid)); agent != "" {
 				state.Agent = agent

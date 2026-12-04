@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -24,10 +25,23 @@ import (
 // linkSocket is where the link listens.
 var linkSocket = filepath.Join(sandbox.SupervisorDir, "link.sock")
 
+func encodeLinkLine(r sandbox.LinkRequest) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // link carries the asks that arrive on the socket to the app, on out,
 // and each answer that comes back on in to whoever asked. It returns
 // when in ends: the sandbox is stopping.
 func link(socket string, in io.Reader, out io.Writer) error {
+	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+		return err
+	}
 	os.Remove(socket)
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
@@ -42,13 +56,16 @@ func link(socket string, in io.Reader, out io.Writer) error {
 		mu      sync.Mutex
 		next    uint64
 		waiting = map[uint64]chan sandbox.LinkAnswer{}
-		enc     = json.NewEncoder(out)
+		outMu   sync.Mutex
 	)
-	send := func(r sandbox.LinkRequest) {
-		mu.Lock()
-		defer mu.Unlock()
-		enc.Encode(r)
+	writeLine := func(line []byte) error {
+		outMu.Lock()
+		defer outMu.Unlock()
+		_, err := out.Write(line)
+		return err
 	}
+	done := make(chan struct{})
+	defer close(done)
 
 	go func() {
 		for {
@@ -62,13 +79,34 @@ func link(socket string, in io.Reader, out io.Writer) error {
 				if err := json.NewDecoder(io.LimitReader(conn, sandbox.LinkMaxLine)).Decode(&r); err != nil {
 					return
 				}
-				answer := make(chan sandbox.LinkAnswer, 1)
 				mu.Lock()
 				next++
 				r.ID, r.Cancel = next, false
-				waiting[r.ID] = answer
-				enc.Encode(r)
 				mu.Unlock()
+
+				line, err := encodeLinkLine(r)
+				if err != nil {
+					return
+				}
+				if len(line) > sandbox.LinkMaxLine {
+					json.NewEncoder(conn).Encode(sandbox.LinkAnswer{
+						ID:      r.ID,
+						Refused: "the call is larger than may be sent: pass fewer or shorter arguments",
+					})
+					return
+				}
+
+				answer := make(chan sandbox.LinkAnswer, 1)
+				mu.Lock()
+				waiting[r.ID] = answer
+				mu.Unlock()
+
+				if err := writeLine(line); err != nil {
+					mu.Lock()
+					delete(waiting, r.ID)
+					mu.Unlock()
+					return
+				}
 
 				// Whoever asked says nothing more: when its end of the
 				// connection closes, it has stopped waiting.
@@ -84,7 +122,13 @@ func link(socket string, in io.Reader, out io.Writer) error {
 					mu.Lock()
 					delete(waiting, r.ID)
 					mu.Unlock()
-					send(sandbox.LinkRequest{ID: r.ID, Cancel: true})
+					if cancelLine, err := encodeLinkLine(sandbox.LinkRequest{ID: r.ID, Cancel: true}); err == nil {
+						writeLine(cancelLine)
+					}
+				case <-done:
+					mu.Lock()
+					delete(waiting, r.ID)
+					mu.Unlock()
 				}
 			}()
 		}
@@ -116,7 +160,7 @@ func link(socket string, in io.Reader, out io.Writer) error {
 func ask(socket string, r sandbox.LinkRequest, stop <-chan struct{}) (sandbox.LinkAnswer, error) {
 	conn, err := net.Dial("unix", socket)
 	if err != nil {
-		return sandbox.LinkAnswer{}, errors.New("what answers this tool is not connected now: try again later")
+		return sandbox.LinkAnswer{}, errors.New("what answers this tool is not connected now")
 	}
 	defer conn.Close()
 	done := make(chan struct{})
@@ -128,7 +172,9 @@ func ask(socket string, r sandbox.LinkRequest, stop <-chan struct{}) (sandbox.Li
 		case <-done:
 		}
 	}()
-	if err := json.NewEncoder(conn).Encode(r); err != nil {
+	enc := json.NewEncoder(conn)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r); err != nil {
 		return sandbox.LinkAnswer{}, err
 	}
 	var a sandbox.LinkAnswer

@@ -38,6 +38,9 @@ type daemon struct {
 }
 
 func run() error {
+	if err := disableDumpable(); err != nil {
+		fmt.Fprintln(os.Stderr, "supervisor:", err)
+	}
 	var cfg sandbox.SupervisorConfig
 	if raw := os.Getenv(sandbox.SupervisorConfigEnv); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
@@ -105,8 +108,6 @@ func run() error {
 		go daemons[i].keepRunning(exits)
 	}
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
 	ticker := time.NewTicker(reportInterval)
 	defer ticker.Stop()
 	for {
@@ -117,14 +118,7 @@ func run() error {
 		status.Sessions = sessionStates()
 		status.MemoryUsed, status.MemoryLimit = memoryIn(controlGroup)
 		report(sandbox.SupervisorReport{Status: &status})
-		select {
-		case <-ticker.C:
-		case <-stop:
-			for _, d := range daemons {
-				d.terminate()
-			}
-			return nil
-		}
+		<-ticker.C
 	}
 }
 
@@ -134,18 +128,40 @@ func (d *daemon) keepRunning(exits *exitTable) {
 		cmd := exec.Command(d.Command[0], d.Command[1:]...)
 		cmd.Dir = sandbox.HomePath
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-		// Its own process group, so that terminate reaches its children.
+		// Its own process group, so leftover children are ended before restart.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		done := exits.start(cmd)
-		if done == nil {
+		done, err := exits.start(cmd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "supervisor: starting %s: %v\n", d.Pack, err)
 			d.set(nil, "it did not start")
 		} else {
-			d.set(cmd.Process, "")
+			proc := cmd.Process
+			pid := proc.Pid
+			d.set(proc, "")
 			status := <-done
-			d.set(nil, "it exited: "+status)
+			d.set(nil, "it exited")
+			fmt.Fprintf(os.Stderr, "supervisor: %s exited (%s)\n", d.Pack, status)
+			endProcessGroup(pid)
+			proc.Release()
 		}
 		time.Sleep(restartDelay)
 	}
+}
+
+// endProcessGroup ends any surviving processes in pid's process group
+// so a leftover child cannot keep the daemon's readiness port busy.
+func endProcessGroup(pid int) {
+	if err := syscall.Kill(-pid, syscall.SIGTERM); errors.Is(err, syscall.ESRCH) {
+		return
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(-pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	syscall.Kill(-pid, syscall.SIGKILL)
 }
 
 func (d *daemon) set(p *os.Process, err string) {
@@ -174,61 +190,61 @@ func (d *daemon) state() sandbox.DaemonState {
 	return s
 }
 
-func (d *daemon) terminate() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.process != nil {
-		syscall.Kill(-d.process.Pid, syscall.SIGTERM)
-	}
-}
-
 // exitTable tells whoever started a child when it exits. Children are
 // reaped in one place because wait4(-1) takes any child, including the
 // ones a goroutine is waiting for.
 type exitTable struct {
 	mu      sync.Mutex
 	waiting map[int]chan string
+	sig     chan os.Signal
 }
 
-func newExitTable() *exitTable { return &exitTable{waiting: map[int]chan string{}} }
+func newExitTable() *exitTable {
+	sig := make(chan os.Signal, 16)
+	signal.Notify(sig, syscall.SIGCHLD)
+	return &exitTable{waiting: map[int]chan string{}, sig: sig}
+}
 
 // start starts cmd and returns a channel that gets its exit status, or
-// nil when it did not start.
-func (t *exitTable) start(cmd *exec.Cmd) <-chan string {
+// the start error.
+func (t *exitTable) start(cmd *exec.Cmd) (<-chan string, error) {
 	// Held across Start so that the reaper cannot see the exit before
 	// the process is registered.
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := cmd.Start(); err != nil {
-		return nil
+		return nil, err
 	}
 	done := make(chan string, 1)
 	t.waiting[cmd.Process.Pid] = done
-	return done
+	return done, nil
+}
+
+func (t *exitTable) drain() {
+	for {
+		var status syscall.WaitStatus
+		pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
+		if err != nil || pid <= 0 {
+			break
+		}
+		t.mu.Lock()
+		done := t.waiting[pid]
+		delete(t.waiting, pid)
+		t.mu.Unlock()
+		if done != nil {
+			if status.Signaled() {
+				done <- "signal " + status.Signal().String()
+			} else {
+				done <- "status " + strconv.Itoa(status.ExitStatus())
+			}
+		}
+	}
 }
 
 func (t *exitTable) reap() {
-	sig := make(chan os.Signal, 16)
-	signal.Notify(sig, syscall.SIGCHLD)
-	for range sig {
-		for {
-			var status syscall.WaitStatus
-			pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
-			if err != nil || pid <= 0 {
-				break
-			}
-			t.mu.Lock()
-			done := t.waiting[pid]
-			delete(t.waiting, pid)
-			t.mu.Unlock()
-			if done != nil {
-				if status.Signaled() {
-					done <- "signal " + status.Signal().String()
-				} else {
-					done <- "status " + strconv.Itoa(status.ExitStatus())
-				}
-			}
-		}
+	t.drain()
+	for range t.sig {
+		t.drain()
 	}
 }
 
@@ -271,7 +287,7 @@ func serverNames(cfg sandbox.SupervisorConfig) []string {
 // it there, where it would look like a Shared Folder. A folder that
 // holds anything is somebody's, and stays.
 func prepareHome(f homeFiles, self string, cfg sandbox.SupervisorConfig) []error {
-	errs := writeRegistries(f.home, f.ownRegistries, self, serverNames(cfg))
+	errs := writeRegistries(f.home, f.ownRegistries, f.sharedFolder, self, serverNames(cfg))
 	if !cfg.SharedFolder {
 		// Rmdir removes an empty directory and nothing else.
 		if err := syscall.Rmdir(f.sharedFolder); err != nil && !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) && !errors.Is(err, syscall.ENOTDIR) {
@@ -300,6 +316,9 @@ func writeConfig(file string, cfg sandbox.SupervisorConfig) error {
 
 // readConfig reads what the supervisor was told.
 func readConfig(file string) (sandbox.SupervisorConfig, error) {
+	if err := disableDumpable(); err != nil {
+		fmt.Fprintln(os.Stderr, "supervisor:", err)
+	}
 	var cfg sandbox.SupervisorConfig
 	data, err := os.ReadFile(file)
 	if err != nil {

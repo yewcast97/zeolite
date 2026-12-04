@@ -75,8 +75,8 @@ func (b *bridge) requestToAgent(method string, p object) (object, *refusal) {
 		// The value of an option that is chosen among several. One
 		// that is switched on and off is a client's to ask for, and the
 		// bridge asks for none.
-		_, typed := p["type"]
-		ok = needText(out, p, "sessionId", "configId", "value") && !typed
+		v, typed := p["type"]
+		ok = needText(out, p, "sessionId", "configId", "value") && (!typed || v == nil)
 	case methodPrompt:
 		prompt, listed := items(p, "prompt")
 		blocks, taken := b.blocksToAgent(prompt)
@@ -108,7 +108,7 @@ func (b *bridge) sessionFolders(out object, method string, p object) *refusal {
 		return b.outsideTheFolder(cwd)
 	}
 	out["cwd"] = mapped
-	if _, named := p["additionalDirectories"]; named {
+	if v, named := p["additionalDirectories"]; named && v != nil {
 		list, ok := items(p, "additionalDirectories")
 		if !ok {
 			return notAsTheProtocolHasIt(method)

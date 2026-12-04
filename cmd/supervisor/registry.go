@@ -44,7 +44,7 @@ func registryError(file string, why any) error {
 // agent's own registry under home, and one that is the app's own file
 // in own. There is always a server to write: every sandbox has the one
 // by which an agent raises its hand.
-func writeRegistries(home, own, self string, servers []string) []error {
+func writeRegistries(home, own, shared, self string, servers []string) []error {
 	var errs []error
 	for _, a := range sandbox.KnownAgents {
 		r := a.Registry
@@ -55,11 +55,11 @@ func writeRegistries(home, own, self string, servers []string) []error {
 		var err error
 		switch {
 		case r.Variable != "":
-			err = writeOwnRegistry(file, self, r, servers)
+			err = writeOwnRegistry(file, own, self, r, servers)
 		case r.Format == sandbox.RegistryTOML:
-			err = mergeTOMLRegistry(file, self, r, servers)
+			err = mergeTOMLRegistry(file, home, shared, self, r, servers)
 		default:
-			err = mergeJSONRegistry(file, self, r, servers)
+			err = mergeJSONRegistry(file, home, shared, self, r, servers)
 		}
 		if err != nil {
 			errs = append(errs, err)
@@ -183,8 +183,12 @@ func object(ms []member, indent string) []byte {
 // the entries the app wrote before go, the ones of now come, and every
 // other key and server keeps its place and its text. A file that is not
 // strict JSON is left as it is, and said.
-func mergeJSONRegistry(file, self string, r sandbox.Registry, servers []string) error {
-	data, err := os.ReadFile(file)
+func mergeJSONRegistry(file, home, shared, self string, r sandbox.Registry, servers []string) error {
+	target, err := resolveRegistryPath(file, home, shared)
+	if err != nil {
+		return registryError(file, err)
+	}
+	data, err := os.ReadFile(target)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
 		return registryError(file, err)
@@ -233,7 +237,7 @@ func mergeJSONRegistry(file, self string, r sandbox.Registry, servers []string) 
 	}
 	next := append(object(top, ""), '\n')
 	if !bytes.Equal(next, data) {
-		if err := replaceFile(file, next); err != nil {
+		if err := replaceFile(target, next); err != nil {
 			return registryError(file, err)
 		}
 	}
@@ -245,41 +249,159 @@ func mergeJSONRegistry(file, self string, r sandbox.Registry, servers []string) 
 
 // writeOwnRegistry writes a registry that is the app's own file, whole:
 // the sandbox's servers and nothing else.
-func writeOwnRegistry(file, self string, r sandbox.Registry, servers []string) error {
+func writeOwnRegistry(file, own, self string, r sandbox.Registry, servers []string) error {
+	target, err := resolveRegistryPath(file, own, "")
+	if err != nil {
+		return registryError(file, err)
+	}
 	var held []member
 	for _, name := range servers {
 		held = append(held, member{name, jsonEntry(self, r, name)})
 	}
 	next := append(object([]member{{r.Servers, object(held, "  ")}}, ""), '\n')
-	if err := replaceFile(file, next); err != nil {
+	if err := replaceFile(target, next); err != nil {
 		return registryError(file, err)
 	}
 	return nil
 }
 
-// replaceFile writes a file beside its place and moves it there, so that
-// it is never read half written. It keeps the mode of the file that was
-// there; a new one is its user's alone, as an agent's own files are.
+// canonicalPath resolves symlinks on the deepest existing prefix of p
+// and joins any non-existent trailing components.
+func canonicalPath(p string) (string, error) {
+	p = filepath.Clean(p)
+	var tail []string
+	cur := p
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func strictlyInside(p, dir string) bool {
+	return dir != "" && p != dir && strings.HasPrefix(p, dir+string(filepath.Separator))
+}
+
+func withinDir(p, dir string) bool {
+	return dir != "" && (p == dir || strings.HasPrefix(p, dir+string(filepath.Separator)))
+}
+
+// resolveRegistryPath resolves symlinks in file only when the final
+// target stays strictly inside root and outside forbid (when set).
+// Dangling symlinks, non-regular targets, and symlinks escaping root
+// or entering forbid are refused so the link and target stay untouched.
+func resolveRegistryPath(file, root, forbid string) (string, error) {
+	canonRoot, err := canonicalPath(root)
+	if err != nil {
+		return "", err
+	}
+	var canonForbid string
+	if forbid != "" {
+		if canonForbid, err = canonicalPath(forbid); err != nil {
+			return "", err
+		}
+	}
+	var tail []string
+	cur := filepath.Clean(file)
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			resolved, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if len(tail) == 0 && !info.Mode().IsRegular() {
+				if info.Mode()&os.ModeSymlink != 0 {
+					tinfo, terr := os.Lstat(resolved)
+					if terr != nil {
+						return "", terr
+					}
+					if !tinfo.Mode().IsRegular() {
+						return "", errors.New("symlink target is not a regular file")
+					}
+				} else {
+					return "", errors.New("not a regular file")
+				}
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			if !strictlyInside(resolved, canonRoot) {
+				return "", errors.New("resolves outside the home directory")
+			}
+			if withinDir(resolved, canonForbid) {
+				return "", errors.New("resolves inside the Shared Folder")
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// replaceFile writes a file beside its place, syncs it, and moves it
+// there atomically so it is never read half written. It keeps the mode
+// of the file that was there; a new one is its user's alone, as an
+// agent's own files are.
 func replaceFile(file string, data []byte) error {
 	mode := os.FileMode(0o600)
-	if info, err := os.Stat(file); err == nil {
+	if info, err := os.Lstat(file); err == nil {
 		mode = info.Mode().Perm()
 	}
-	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+	dir := filepath.Dir(file)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := file + ".zeolite-tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	tmp, err := os.CreateTemp(dir, ".zeolite-tmp-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
-		os.Remove(tmp)
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
 		return err
 	}
-	if err := os.Rename(tmp, file); err != nil {
-		os.Remove(tmp)
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, file); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
@@ -342,6 +464,42 @@ func withoutServers(r sandbox.Registry, parsed map[string]any, names map[string]
 	return out
 }
 
+// tomlCommentLines returns every full-line comment in text, trimmed, so
+// the equality guard catches any dropped user comment.
+func tomlCommentLines(text string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "#") {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// trailingTOMLLines returns the comment and blank lines that follow the
+// last key/header line of an app-owned TOML piece. At most one leading
+// separator blank line is dropped when preceding text is empty or
+// already ends with a blank line.
+func trailingTOMLLines(piece string, dropLeadingBlank bool) string {
+	lines := strings.SplitAfter(piece, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	last := len(lines) - 1
+	for last >= 0 {
+		trimmed := strings.TrimSpace(lines[last])
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			break
+		}
+		last--
+	}
+	tail := lines[last+1:]
+	if dropLeadingBlank && len(tail) > 0 && strings.TrimSpace(tail[0]) == "" {
+		tail = tail[1:]
+	}
+	return strings.Join(tail, "")
+}
+
 // mergeTOMLRegistry makes a TOML registry hold the sandbox's servers.
 // The file's text is cut where its tables begin; the tables the app
 // wrote before are dropped, and the ones of now are put at its end:
@@ -349,8 +507,12 @@ func withoutServers(r sandbox.Registry, parsed map[string]any, names map[string]
 // written only if it reads, as TOML, as the file did but for the app's
 // own servers: a file that does not read, or that a cut would change,
 // is left as it is, and said.
-func mergeTOMLRegistry(file, self string, r sandbox.Registry, servers []string) error {
-	data, err := os.ReadFile(file)
+func mergeTOMLRegistry(file, home, shared, self string, r sandbox.Registry, servers []string) error {
+	target, err := resolveRegistryPath(file, home, shared)
+	if err != nil {
+		return registryError(file, err)
+	}
+	data, err := os.ReadFile(target)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
 		return registryError(file, err)
@@ -377,10 +539,14 @@ func mergeTOMLRegistry(file, self string, r sandbox.Registry, servers []string) 
 	}
 	var next strings.Builder
 	for _, piece := range pieces {
-		// A piece that is one of the app's servers, and nothing else.
+		// A piece that is one of the app's servers, and nothing else:
+		// drop only its header and key lines, carrying trailing user
+		// comments and blank lines over.
 		parsed := map[string]any{}
 		if _, err := toml.Decode(piece, &parsed); err == nil && len(parsed) == 1 {
 			if mine := appsTOMLServers(self, r, parsed); len(mine) == 1 && len(withoutServers(r, parsed, mine)) == 0 {
+				dropBlank := next.Len() == 0 || strings.HasSuffix(next.String(), "\n\n")
+				next.WriteString(trailingTOMLLines(piece, dropBlank))
 				continue
 			}
 		}
@@ -399,19 +565,22 @@ func mergeTOMLRegistry(file, self string, r sandbox.Registry, servers []string) 
 		text += tomlTable(self, r, name)
 	}
 
-	// It must read as the file did, but for the app's own servers.
+	// It must read as the file did, and keep every comment line, but
+	// for the app's own servers.
 	after := map[string]any{}
 	if _, err := toml.Decode(text, &after); err != nil {
 		return registryError(file, fmt.Sprintf("with the sandbox's servers it would not read: %v", err))
 	}
 	wrote := appsTOMLServers(self, r, after)
-	if !reflect.DeepEqual(withoutServers(r, before, stale), withoutServers(r, after, wrote)) || len(wrote) != len(servers) {
+	if !reflect.DeepEqual(withoutServers(r, before, stale), withoutServers(r, after, wrote)) ||
+		len(wrote) != len(servers) ||
+		!reflect.DeepEqual(tomlCommentLines(string(data)), tomlCommentLines(text)) {
 		return registryError(file, "writing the sandbox's servers would change what else it says")
 	}
 	if text == string(data) {
 		return nil
 	}
-	if err := replaceFile(file, []byte(text)); err != nil {
+	if err := replaceFile(target, []byte(text)); err != nil {
 		return registryError(file, err)
 	}
 	return nil

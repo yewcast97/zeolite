@@ -16,6 +16,10 @@ type object = map[string]any
 // deeper than any message of the protocol goes.
 const maxDepth = 128
 
+// maxValues bounds the total JSON values decoded from one line, so a
+// large line packed with tiny elements cannot expand memory unboundedly.
+const maxValues = 100_000
+
 // maxIDBytes bounds a request's id that is a string.
 const maxIDBytes = 256
 
@@ -30,7 +34,8 @@ func decode(line []byte) (object, bool) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.UseNumber()
-	v, err := decodeValue(dec, 0)
+	remaining := maxValues
+	v, err := decodeValue(dec, 0, &remaining)
 	if err != nil {
 		return nil, false
 	}
@@ -43,7 +48,11 @@ func decode(line []byte) (object, bool) {
 
 var errNotTaken = errors.New("a value that is not taken")
 
-func decodeValue(dec *json.Decoder, depth int) (any, error) {
+func decodeValue(dec *json.Decoder, depth int, remaining *int) (any, error) {
+	*remaining--
+	if *remaining < 0 {
+		return nil, errNotTaken
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -70,7 +79,7 @@ func decodeValue(dec *json.Decoder, depth int) (any, error) {
 			if _, twice := o[name]; twice {
 				return nil, errNotTaken
 			}
-			if o[name], err = decodeValue(dec, depth+1); err != nil {
+			if o[name], err = decodeValue(dec, depth+1, remaining); err != nil {
 				return nil, err
 			}
 		}
@@ -79,7 +88,7 @@ func decodeValue(dec *json.Decoder, depth int) (any, error) {
 	case '[':
 		list := []any{}
 		for dec.More() {
-			v, err := decodeValue(dec, depth+1)
+			v, err := decodeValue(dec, depth+1, remaining)
 			if err != nil {
 				return nil, err
 			}
@@ -141,14 +150,15 @@ func read(line []byte) (message, bool) {
 	var m message
 	rawID, hasID := o["id"]
 	_, hasResult := o["result"]
-	_, hasFailure := o["error"]
+	rawErr, hasErrKey := o["error"]
+	hasFailure := hasErrKey && rawErr != nil
 	if hasID {
 		if m.id, m.key, ok = requestID(rawID); !ok {
 			return message{}, false
 		}
 	}
 	if rawMethod, called := o["method"]; called {
-		if hasResult || hasFailure {
+		if hasResult || hasErrKey {
 			return message{}, false
 		}
 		if m.method, ok = rawMethod.(string); !ok {
@@ -173,7 +183,7 @@ func read(line []byte) (message, bool) {
 	case hasResult:
 		m.kind, m.result = isResult, o["result"]
 	default:
-		if m.failure, ok = o["error"].(object); !ok {
+		if m.failure, ok = rawErr.(object); !ok {
 			return message{}, false
 		}
 		m.kind = isFailure

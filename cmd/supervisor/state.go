@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"zeolite/internal/sandbox"
 )
@@ -24,34 +23,47 @@ import (
 // procDir is where the kernel shows the workstation's processes.
 var procDir = "/proc"
 
+type sessionEntry struct {
+	id  string
+	rec sessionRecord
+}
+
 // sessionLeaders are the processes recorded as Terminal Sessions, each
-// with its session's ID.
-func sessionLeaders() (map[int]string, error) {
+// with its session's ID and start time.
+func sessionLeaders() (map[int]sessionEntry, error) {
 	entries, err := os.ReadDir(sessionDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	leaders := map[int]string{}
+	leaders := map[int]sessionEntry{}
 	for _, e := range entries {
+		if !sessionIDPattern.MatchString(e.Name()) {
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(sessionDir, e.Name()))
 		if err != nil {
 			continue
 		}
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 1 {
-			leaders[pid] = e.Name()
+		if rec, ok := parseSessionRecord(data); ok {
+			leaders[rec.pid] = sessionEntry{id: e.Name(), rec: rec}
 		}
 	}
 	return leaders, nil
 }
 
-// processParent is the process that started a process, or that it was
-// left to.
-func processParent(pid int) (int, bool) {
-	stat, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "stat"))
+// processInfo reads a process's parent PID and start time from /proc.
+func processInfo(pid int) (parent int, startTime uint64, hasStart bool, ok bool) {
+	raw, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "stat"))
 	if err != nil {
-		return 0, false
+		return 0, 0, false, false
 	}
-	return statField(string(stat), 1)
+	stat := string(raw)
+	parent, ok = statField(stat, 1)
+	if !ok {
+		return 0, 0, false, false
+	}
+	startTime, hasStart = statStartTime(stat)
+	return parent, startTime, hasStart, true
 }
 
 // errNoSession is why a tool of the server cannot say anything of its
@@ -65,12 +77,16 @@ func ownSession() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for pid := os.Getpid(); pid > 1; {
-		if id, leads := leaders[pid]; leads {
-			return id, nil
+	seen := map[int]bool{}
+	for pid := os.Getpid(); pid > 1 && !seen[pid]; {
+		seen[pid] = true
+		parent, start, hasStart, ok := processInfo(pid)
+		if entry, leads := leaders[pid]; leads {
+			if !entry.rec.hasStart || (ok && hasStart && start == entry.rec.startTime) {
+				return entry.id, nil
+			}
 		}
-		parent, ok := processParent(pid)
-		if !ok {
+		if !ok || parent == pid {
 			break
 		}
 		pid = parent

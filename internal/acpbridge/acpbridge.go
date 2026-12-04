@@ -40,6 +40,18 @@ import (
 // number of them.
 const maxAgentRequests = 64
 
+// maxAgentQueue and maxAgentQueueBytes bound the messages waiting to be
+// written to the workstation, so reading from the client or agent is
+// decoupled from a blocked write without unbounded memory.
+const (
+	maxAgentQueue      = 64
+	maxAgentQueueBytes = 2 * sandbox.ACPMaxLine
+)
+
+// errAgentWrite marks that writing to the workstation ended, so Serve
+// defers to readAgent to report why the workstation's stream ended.
+var errAgentWrite = errors.New("writing to the workstation ended")
+
 // The protocol's methods that cross, by who asks.
 const (
 	methodInitialize      = "initialize"
@@ -84,7 +96,7 @@ type refusal struct {
 type bridge struct {
 	folder   folder
 	toClient *lineWriter
-	toAgent  *lineWriter
+	toAgent  *agentWriter
 
 	mu          sync.Mutex
 	clientAsked map[string]string
@@ -99,7 +111,7 @@ func newBridge(clientOut, workstation io.Writer, sharedFolder string) (*bridge, 
 	return &bridge{
 		folder:      f,
 		toClient:    &lineWriter{w: clientOut},
-		toAgent:     &lineWriter{w: workstation},
+		toAgent:     &agentWriter{direct: &lineWriter{w: workstation}},
 		clientAsked: map[string]string{},
 		agentAsked:  map[string]string{},
 	}, nil
@@ -121,11 +133,34 @@ func Serve(client io.Reader, clientOut io.Writer, workstation io.ReadWriteCloser
 		workstation.Close()
 		return err
 	}
-	ended := make(chan error, 2)
-	go func() { ended <- b.readClient(client) }()
-	go func() { ended <- b.readAgent(workstation) }()
-	err = <-ended
-	workstation.Close()
+	queue := newAgentQueue()
+	b.toAgent = &agentWriter{queue: queue}
+
+	closeWorkstation := sync.OnceFunc(func() { workstation.Close() })
+	clientEnded := make(chan error, 1)
+	agentEnded := make(chan error, 1)
+	writeEnded := make(chan error, 1)
+	go func() { clientEnded <- b.readClient(client) }()
+	go func() { agentEnded <- b.readAgent(workstation) }()
+	go func() { writeEnded <- queue.drain(workstation) }()
+
+	select {
+	case err = <-agentEnded:
+	case err = <-clientEnded:
+		if errors.Is(err, errAgentWrite) {
+			closeWorkstation()
+			err = <-agentEnded
+		}
+	case <-writeEnded:
+		// Writing to the workstation failed (for example, the agent
+		// exited 127 because it is not installed). Defer to readAgent
+		// so a clean EOF lets the caller inspect the exit status rather
+		// than masking it behind a broken-pipe write error.
+		closeWorkstation()
+		err = <-agentEnded
+	}
+	queue.close(errAgentWrite)
+	closeWorkstation()
 	return err
 }
 
@@ -250,13 +285,14 @@ func (b *bridge) agentLine(line []byte) error {
 			return nil
 		}
 		// What an agent asks of its client is a permission, or is
-		// answered here: the client never sees it.
+		// answered here: the client never sees it. Refusals are sent
+		// without blocking on a non-reading agent.
 		if m.method != methodRequestPermission {
-			return b.toAgent.send(failure(m.id, notOffered(m.method)))
+			return b.toAgent.trySend(failure(m.id, notOffered(m.method)))
 		}
 		params, ok := b.permissionRequest(m.params)
 		if !ok {
-			return b.toAgent.send(failure(m.id, refusal{code: codeInvalidParams, message: "the request is not as version 1 of the protocol has it"}))
+			return b.toAgent.trySend(failure(m.id, refusal{code: codeInvalidParams, message: "the request is not as version 1 of the protocol has it"}))
 		}
 		if b.waiting(b.agentAsked) >= maxAgentRequests {
 			return fmt.Errorf("the agent keeps more than %d requests waiting for an answer", maxAgentRequests)
@@ -345,8 +381,126 @@ func (l *lineWriter) send(m object) error {
 	if err != nil {
 		return err
 	}
+	return l.writeLine(line)
+}
+
+func (l *lineWriter) writeLine(line []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, err = l.w.Write(line)
+	_, err := l.w.Write(line)
 	return err
+}
+
+// agentWriter sends lines to the agent: through a bounded queue when
+// served, or directly in synchronous unit tests.
+type agentWriter struct {
+	direct *lineWriter
+	queue  *agentQueue
+}
+
+func (a *agentWriter) send(m object) error {
+	line, err := write(m)
+	if err != nil {
+		return err
+	}
+	if a.queue != nil {
+		return a.queue.enqueue(line, true)
+	}
+	return a.direct.writeLine(line)
+}
+
+func (a *agentWriter) trySend(m object) error {
+	line, err := write(m)
+	if err != nil {
+		return err
+	}
+	if a.queue != nil {
+		return a.queue.enqueue(line, false)
+	}
+	return a.direct.writeLine(line)
+}
+
+// agentQueue decouples readers from writes to the workstation, bounded
+// in both message count and bytes.
+type agentQueue struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	pending  [][]byte
+	bytes    int
+	closed   bool
+	closeErr error
+}
+
+func newAgentQueue() *agentQueue {
+	q := &agentQueue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *agentQueue) hasRoom(n int) bool {
+	return len(q.pending) == 0 || (len(q.pending) < maxAgentQueue && q.bytes+n <= maxAgentQueueBytes)
+}
+
+func (q *agentQueue) enqueue(line []byte, block bool) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for !q.closed && !q.hasRoom(len(line)) {
+		if !block {
+			return errors.New("the agent is not reading its input")
+		}
+		q.cond.Wait()
+	}
+	if q.closed {
+		if q.closeErr != nil {
+			return q.closeErr
+		}
+		return io.ErrClosedPipe
+	}
+	q.pending = append(q.pending, line)
+	q.bytes += len(line)
+	q.cond.Broadcast()
+	return nil
+}
+
+func (q *agentQueue) next() ([]byte, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.pending) == 0 && !q.closed {
+		q.cond.Wait()
+	}
+	if len(q.pending) == 0 {
+		return nil, false
+	}
+	line := q.pending[0]
+	q.pending[0] = nil
+	q.pending = q.pending[1:]
+	if len(q.pending) == 0 {
+		q.pending = q.pending[:0]
+	}
+	q.bytes -= len(line)
+	q.cond.Broadcast()
+	return line, true
+}
+
+func (q *agentQueue) close(err error) {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		q.closeErr = err
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
+}
+
+func (q *agentQueue) drain(w io.Writer) error {
+	for {
+		line, ok := q.next()
+		if !ok {
+			return nil
+		}
+		if _, err := w.Write(line); err != nil {
+			q.close(errAgentWrite)
+			return err
+		}
+	}
 }

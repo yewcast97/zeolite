@@ -75,14 +75,27 @@ func webAddress(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath, RawQuery: u.RawQuery, Fragment: u.Fragment}).String()
 }
 
-// uriToAgent is a URI of the client's as the agent is given it. A file
-// in the Shared Folder is named by the workstation's path. Any other
-// file is named by its own name alone, and what is written as a bare
-// path is taken for a file: no path of this Mac outside the Shared
-// Folder reaches the workstation. A web address stays one. Of a URI of
-// any other kind, which is the client's own and may hold a path, the
-// kind alone is left.
+// uriToAgent is a URI of the client's as the agent is given it. A bare
+// absolute path (beginning with a single "/") is taken as a file path
+// directly, not parsed as a URI; a file in the Shared Folder is named
+// by the workstation's path, and any other file by its own name alone:
+// no path of this Mac outside the Shared Folder reaches the
+// workstation. A web address with a host stays one. Of a URI of any
+// other kind, which is the client's own and may hold a path, the kind
+// alone is left.
 func (f folder) uriToAgent(raw string) (string, bool) {
+	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
+		if mapped, ok := f.toWorkstation(raw); ok {
+			return mapped, true
+		}
+		if strings.ContainsRune(raw, 0) {
+			return "", true
+		}
+		if named := path.Base(path.Clean(raw)); named != "/" {
+			return url.PathEscape(named), true
+		}
+		return "", true
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "", true
@@ -106,15 +119,18 @@ func (f folder) uriToAgent(raw string) (string, bool) {
 		}
 		return url.PathEscape(named), true
 	case "http", "https":
-		return webAddress(u), true
+		if u.Host != "" && u.Hostname() != "" && u.Opaque == "" {
+			return webAddress(u), true
+		}
 	}
 	return u.Scheme + ":", true
 }
 
 // uriToClient is a URI of the agent's as the client is given it, or
 // that it is given none: a file in the Shared Folder is named by this
-// Mac's path, a web address stays one, and nothing else crosses, which
-// a client might open as a file of this Mac's or by a program of it.
+// Mac's path, a web address with a host stays one, and nothing else
+// crosses, which a client might open as a file of this Mac's or by a
+// program of it.
 func (f folder) uriToClient(raw string) (string, bool) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -128,7 +144,9 @@ func (f folder) uriToClient(raw string) (string, bool) {
 			}
 		}
 	case "http", "https":
-		return webAddress(u), true
+		if u.Host != "" && u.Hostname() != "" && u.Opaque == "" {
+			return webAddress(u), true
+		}
 	}
 	return "", false
 }

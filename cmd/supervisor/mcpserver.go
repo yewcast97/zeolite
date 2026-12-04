@@ -10,7 +10,7 @@ import (
 )
 
 // The supervisor is two MCP servers to an agent, each on standard
-// streams: host, by which an agent runs Host Tools, and sandbox, by
+// streams: macos, by which an agent runs Host Tools, and sandbox, by
 // which it tells its user of its state. Both are an mcpServer: a name,
 // what an agent is told when it meets the server, and its tools.
 //
@@ -68,13 +68,14 @@ var noArguments = json.RawMessage(`{"type": "object", "properties": {}}`)
 func (s mcpServer) serve(in io.Reader, out io.Writer) error {
 	var (
 		mu      sync.Mutex
+		outMu   sync.Mutex
 		enc     = json.NewEncoder(out)
 		calls   sync.WaitGroup
 		running = map[string]chan struct{}{}
 	)
 	reply := func(id json.RawMessage, result any, rpcErr *rpcError) {
-		mu.Lock()
-		defer mu.Unlock()
+		outMu.Lock()
+		defer outMu.Unlock()
 		enc.Encode(rpcMessage{JSONRPC: "2.0", ID: id, Result: result, Error: rpcErr})
 	}
 	defer calls.Wait()
@@ -85,7 +86,7 @@ func (s mcpServer) serve(in io.Reader, out io.Writer) error {
 		if len(strings.TrimSpace(string(line))) > 0 {
 			var msg rpcMessage
 			if json.Unmarshal(line, &msg) != nil {
-				reply(nil, nil, &rpcError{Code: -32700, Message: "not JSON"})
+				reply(json.RawMessage("null"), nil, &rpcError{Code: -32700, Message: "not JSON"})
 			} else {
 				switch {
 				case msg.Method == "notifications/cancelled":
@@ -129,7 +130,7 @@ func (s mcpServer) serve(in io.Reader, out io.Writer) error {
 						Arguments json.RawMessage `json:"arguments"`
 					}
 					if err := json.Unmarshal(msg.Params, &p); err != nil {
-						reply(msg.ID, nil, &rpcError{Code: -32602, Message: "the call's arguments: " + err.Error()})
+						reply(msg.ID, nil, &rpcError{Code: -32602, Message: "the call's parameters must be an object with name (string) and optional arguments"})
 						break
 					}
 					var tool *mcpTool
@@ -142,17 +143,25 @@ func (s mcpServer) serve(in io.Reader, out io.Writer) error {
 						reply(msg.ID, nil, &rpcError{Code: -32602, Message: "the server has no tool " + p.Name})
 						break
 					}
-					stop := make(chan struct{})
+					idKey := string(msg.ID)
 					mu.Lock()
-					running[string(msg.ID)] = stop
+					if _, dup := running[idKey]; dup {
+						mu.Unlock()
+						reply(msg.ID, nil, &rpcError{Code: -32600, Message: "a call with this id is already running"})
+						break
+					}
+					stop := make(chan struct{})
+					running[idKey] = stop
 					mu.Unlock()
 					calls.Add(1)
 					go func() {
 						defer calls.Done()
 						said, failed, rpcErr := tool.call(p.Arguments, stop)
 						mu.Lock()
-						_, wanted := running[string(msg.ID)]
-						delete(running, string(msg.ID))
+						wanted := running[idKey] == stop
+						if wanted {
+							delete(running, idKey)
+						}
 						mu.Unlock()
 						// A call the client cancelled is not answered.
 						switch {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -947,5 +948,144 @@ func TestTheSharedFolderIsKnownByItsPath(t *testing.T) {
 	}
 	if f, err := newFolder("/Users/Shared/zeolite/shared.noindex/research/"); err != nil || f.mac != mac || f.workstation != "/workspace/shared" {
 		t.Errorf("the folder of a path with a slash after it is %+v (%v)", f, err)
+	}
+}
+
+type blockedWriter struct{ release chan struct{} }
+
+func (b blockedWriter) Write(p []byte) (int, error) { <-b.release; return 0, io.ErrClosedPipe }
+
+// When the client leaves while a write to a non-reading agent waits,
+// Serve still sees the client's end and closes the workstation's stream.
+func TestClientLeavesWhileAWriteToTheAgentWaits(t *testing.T) {
+	clientIn, clientSends := io.Pipe()
+	agentIn, _ := io.Pipe()
+	release := make(chan struct{})
+	defer close(release)
+	ended := make(chan error, 1)
+	go func() {
+		ended <- Serve(clientIn, io.Discard, workstationEnd{agentIn, blockedWriter{release}, func() { agentIn.Close() }}, mac)
+	}()
+	fmt.Fprintln(clientSends, `{"jsonrpc":"2.0","id":1,"method":"logout"}`)
+	clientSends.Close()
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Errorf("Serve returned %v after the client left", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("the client left and Serve has not ended: the workstation's stream stays open")
+	}
+}
+
+// A non-reading agent that floods disallowed requests cannot deadlock
+// the bridge: once the write queue fills, Serve ends with an error.
+func TestAgentRefusalFloodEndsTheBridge(t *testing.T) {
+	clientIn, clientSends := io.Pipe()
+	defer clientSends.Close()
+	agentIn, agentSends := io.Pipe()
+	release := make(chan struct{})
+	defer close(release)
+	ended := make(chan error, 1)
+	go func() {
+		ended <- Serve(clientIn, io.Discard, workstationEnd{agentIn, blockedWriter{release}, func() { agentIn.Close() }}, mac)
+	}()
+	go func() {
+		for i := range maxAgentQueue + 16 {
+			if _, err := fmt.Fprintf(agentSends, `{"jsonrpc":"2.0","id":%d,"method":"fs/read_text_file","params":{}}`+"\n", i); err != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-ended:
+		if err == nil {
+			t.Error("a flooding non-reading agent ended Serve with nil, want an error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a flooding non-reading agent deadlocked Serve")
+	}
+}
+
+type brokenPipeWriter struct{}
+
+func (brokenPipeWriter) Write([]byte) (int, error) { return 0, errors.New("write unix: broken pipe") }
+
+// When the workstation's stream ends while the client sends its first
+// request (as when an agent is not installed and exits 127), Serve
+// returns nil rather than masking the exit status behind a write error.
+func TestWorkstationExitWhileClientWritesReturnsNil(t *testing.T) {
+	clientIn, clientSends := io.Pipe()
+	defer clientSends.Close()
+	agentIn, agentSends := io.Pipe()
+	// Agent exits immediately (EOF on read, broken pipe on write).
+	agentSends.Close()
+	ended := make(chan error, 1)
+	go func() {
+		ended <- Serve(clientIn, io.Discard, workstationEnd{agentIn, brokenPipeWriter{}, func() { agentIn.Close() }}, mac)
+	}()
+	go func() {
+		fmt.Fprintln(clientSends, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+		fmt.Fprintln(clientSends, `{"jsonrpc":"2.0","id":2,"method":"logout"}`)
+	}()
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Errorf("Serve returned %v when the workstation exited while the client wrote, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not end when the workstation exited")
+	}
+}
+
+// Optional members written as null are treated as omitted, while wrong
+// non-null types are still refused.
+func TestOptionalNullMembersAreOmitted(t *testing.T) {
+	c := newCrossing(t)
+	toAgent, toClient := c.client(inFolder(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"MAC","additionalDirectories":null,"mcpServers":[]}}`))
+	only(t, "session/new with null additionalDirectories", toAgent, `{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/workspace/shared","mcpServers":[]}}`)
+	only(t, "session/new to client", toClient, "")
+
+	toAgent, toClient = c.client(`{"jsonrpc":"2.0","id":2,"method":"session/set_config_option","params":{"sessionId":"s1","configId":"model","value":"small","type":null}}`)
+	only(t, "set_config_option with null type", toAgent, `{"jsonrpc":"2.0","id":2,"method":"session/set_config_option","params":{"sessionId":"s1","configId":"model","value":"small"}}`)
+	only(t, "set_config_option to client", toClient, "")
+}
+
+// An answer carrying "error": null alongside "result" is taken as a
+// result (including "result": null), while "error": null alone and dual
+// non-null result+error are refused.
+func TestNullErrorBesideResultIsAccepted(t *testing.T) {
+	c := newCrossing(t)
+	c.client(`{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s1","prompt":[]}}`)
+	_, toClient := c.agent(`{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"},"error":null}`)
+	only(t, "result with null error", toClient, `{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}`)
+
+	c.client(`{"jsonrpc":"2.0","id":2,"method":"logout"}`)
+	_, toClient = c.agent(`{"jsonrpc":"2.0","id":2,"result":null,"error":null}`)
+	only(t, "null result with null error", toClient, `{"jsonrpc":"2.0","id":2,"result":{}}`)
+
+	c.client(`{"jsonrpc":"2.0","id":3,"method":"logout"}`)
+	if toAgent, toClient := c.agent(`{"jsonrpc":"2.0","id":3,"error":null}`); len(toAgent)+len(toClient) != 0 {
+		t.Errorf("null error alone crossed: %s %s", toAgent, toClient)
+	}
+	if toAgent, toClient := c.agent(`{"jsonrpc":"2.0","id":3,"result":null,"error":{"code":-32000,"message":"x"}}`); len(toAgent)+len(toClient) != 0 {
+		t.Errorf("result with non-null error crossed: %s %s", toAgent, toClient)
+	}
+}
+
+// A line packed with more JSON values than maxValues is refused before
+// expanding memory unboundedly.
+func TestTooManyJSONValuesAreRefused(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"jsonrpc":"2.0","id":1,"method":"logout","params":{"x":[`)
+	for i := range maxValues + 1 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('0')
+	}
+	b.WriteString(`]}}`)
+	if _, ok := decode([]byte(b.String())); ok {
+		t.Errorf("a line with more than %d JSON values was decoded", maxValues)
 	}
 }

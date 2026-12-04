@@ -207,7 +207,7 @@ func TestWhatASandboxIsNotGivenIsRefused(t *testing.T) {
 // saysTheAppsWords reports whether what an agent is answered names
 // something as the app does: a refusal is said as an agent works.
 func saysTheAppsWords(refusal string) bool {
-	return regexp.MustCompile(`(?i)\b(sandbox|host tools?|link|setup|app|terminal session|shared folder|wall|scratch)\b`).MatchString(refusal)
+	return regexp.MustCompile(`(?i)(?:\b(sandbox|card|hosts|hosted|container|docker|vm|shared folder|host tools?|wall|scratch|link|setup|terminal session)\b|(?:^|[^.])\bapp\b)`).MatchString(refusal)
 }
 
 // What is no ask ends the Link: the workstation's end of it is the
@@ -224,6 +224,46 @@ func TestWhatIsNoAskEndsTheLink(t *testing.T) {
 		if len(tools.started) != 0 {
 			t.Errorf("%.20q started %v", bad, tools.started)
 		}
+	}
+}
+
+// stuckStream is a stream whose reader gives lines and whose writes
+// block until it is closed, as a pipe that nobody reads does.
+type stuckStream struct {
+	io.Reader
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (s *stuckStream) Write(p []byte) (int, error) { <-s.closed; return 0, io.ErrClosedPipe }
+func (s *stuckStream) Close() error                { s.once.Do(func() { close(s.closed) }); return nil }
+
+// When the stream ends while an answer's write is blocked, Serve closes
+// the stream before waiting for asks so the blocked write unblocks.
+func TestServeClosesTheStreamBeforeWaitingForAsks(t *testing.T) {
+	pr, pw := io.Pipe()
+	s := &stuckStream{Reader: pr, closed: make(chan struct{})}
+	ran := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(s, Handlers{HostTool: func(ctx context.Context, r sandbox.HostToolRequest) sandbox.HostToolResult {
+			close(ran)
+			return sandbox.HostToolResult{Stdout: "x"}
+		}})
+	}()
+	t.Cleanup(func() { pw.Close(); s.Close() })
+	io.WriteString(pw, `{"id":1,"hostTool":{"argv":["ls"]}}`+"\n")
+	<-ran
+	time.Sleep(50 * time.Millisecond)
+	io.WriteString(pw, "not json\n")
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("Serve returned nil after what is no ask")
+		}
+	case <-time.After(2 * time.Second):
+		s.Close()
+		t.Fatal("Serve waited behind a blocked answer write instead of closing the stream first")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"go/parser"
 	"go/token"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -100,6 +101,10 @@ func TestAnAgentsURIAsTheClientIsGivenIt(t *testing.T) {
 		"http://127.0.0.1:8080/x":                       "http://127.0.0.1:8080/x",
 		"https://user:pw@example.com/":                  "https://example.com/",
 		"HTTPS://example.com":                           "https://example.com",
+		"http:///Users/someone/secret.txt":              "",
+		"https:///etc/passwd":                           "",
+		"http:foo":                                      "",
+		"http://:80/Users/someone/secret.txt":           "",
 		"javascript:alert(1)":                           "",
 		"data:text/html,<script>":                       "",
 		"zed://settings":                                "",
@@ -124,28 +129,41 @@ func TestAnAgentsURIAsTheClientIsGivenIt(t *testing.T) {
 func TestAClientsURIAsTheAgentIsGivenIt(t *testing.T) {
 	f, _ := newFolder(mac)
 	for uri, want := range map[string]string{
-		"file://" + mac + "/a.txt":                                   "file:///workspace/shared/a.txt",
-		"file://" + mac + "/dir/a%20b.txt#L1:9":                      "file:///workspace/shared/dir/a%20b.txt#L1:9",
-		"file://localhost" + mac:                                     "file:///workspace/shared",
-		"file://" + mac + "/a.txt?secret=/Users/someone":             "file:///workspace/shared/a.txt",
-		mac + "/a.txt":                                               "/workspace/shared/a.txt",
-		"file:///Users/someone/Documents/taxes%202026.pdf":           "taxes%202026.pdf",
-		"file:///Users/someone/Documents/taxes.pdf#/Users/someone":   "taxes.pdf",
-		"file://" + mac + "/../other/notes.md":                       "notes.md",
-		"file://" + mac + "%2F..%2F..%2Fsecret.md":                   "secret.md",
-		"file://" + mac + "-2/notes.md":                              "notes.md",
-		"file://server/Users/someone/notes.md":                       "notes.md",
-		"file:Users/someone/notes.md":                                "notes.md",
-		"/Users/someone/notes.md":                                    "notes.md",
-		"../someone/notes.md":                                        "notes.md",
-		"notes.md":                                                   "notes.md",
-		"file:///Users/someone/a%2Fb":                                "b",
-		"file:///":                                                   "",
-		"file:///Users/someone/..":                                   "Users",
-		"":                                                           "",
-		"file:///Users/someone/%zz":                                  "",
-		"https://example.com/a?b=c#d":                                "https://example.com/a?b=c#d",
-		"https://user:pw@example.com/":                               "https://example.com/",
+		"file://" + mac + "/a.txt":                         "file:///workspace/shared/a.txt",
+		"file://" + mac + "/dir/a%20b.txt#L1:9":            "file:///workspace/shared/dir/a%20b.txt#L1:9",
+		"file://localhost" + mac:                           "file:///workspace/shared",
+		"file://" + mac + "/a.txt?secret=/Users/someone":   "file:///workspace/shared/a.txt",
+		mac + "/a.txt":                                     "/workspace/shared/a.txt",
+		mac + "/c#/main.cs":                                there + "/c#/main.cs",
+		mac + "/what?.txt":                                 there + "/what?.txt",
+		mac + "/a%20b.txt":                                 there + "/a%20b.txt",
+		mac + "/100%.txt":                                  there + "/100%.txt",
+		"/Users/someone/c#/main.cs":                        "main.cs",
+		"/Users/someone/what?.txt":                         "what%3F.txt",
+		"/Users/someone/100%.txt":                          "100%25.txt",
+		"//server/Users/someone/notes.md":                  "notes.md",
+		"//":                                               "",
+		"file:///Users/someone/Documents/taxes%202026.pdf": "taxes%202026.pdf",
+		"file:///Users/someone/Documents/taxes.pdf#/Users/someone": "taxes.pdf",
+		"file://" + mac + "/../other/notes.md":                     "notes.md",
+		"file://" + mac + "%2F..%2F..%2Fsecret.md":                 "secret.md",
+		"file://" + mac + "-2/notes.md":                            "notes.md",
+		"file://server/Users/someone/notes.md":                     "notes.md",
+		"file:Users/someone/notes.md":                              "notes.md",
+		"/Users/someone/notes.md":                                  "notes.md",
+		"../someone/notes.md":                                      "notes.md",
+		"notes.md":                                                 "notes.md",
+		"file:///Users/someone/a%2Fb":                              "b",
+		"file:///":                                                 "",
+		"file:///Users/someone/..":                                 "Users",
+		"":                                                         "",
+		"file:///Users/someone/%zz":                                "",
+		"https://example.com/a?b=c#d":                              "https://example.com/a?b=c#d",
+		"https://user:pw@example.com/":                             "https://example.com/",
+		"http:///Users/someone/secret.txt":                         "http:",
+		"https:///Users/someone/secret.txt":                        "https:",
+		"http:foo":                                                 "http:",
+		"http://:80/Users/someone/secret.txt":                      "http:",
 		"zed:///agent/selection?path=/Users/someone/secret.txt#L1:2": "zed:",
 		"zed://agent/thread/7?name=/Users/someone":                   "zed:",
 		"untitled:Untitled-1":                                        "untitled:",
@@ -250,6 +268,9 @@ func FuzzOnlyTheSharedFolderCrosses(f *testing.F) {
 		`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"s","cwd":"` + mac + `/../x","mcpServers":[]}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"session/list","params":{"cwd":"` + mac + `"}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///Users/someone/a.txt","name":"a"},{"type":"resource","resource":{"uri":"file://` + mac + `/b.txt","text":"b"}},{"type":"image","data":"aGk=","mimeType":"image/png","uri":"/Users/someone/c.png"}]}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"resource_link","uri":"http:///Users/someone/secret.txt","name":"a"},{"type":"resource_link","uri":"http:foo","name":"b"},{"type":"resource_link","uri":"` + mac + `/c#/main.cs","name":"c"},{"type":"resource_link","uri":"` + mac + `/what?.txt","name":"d"},{"type":"resource_link","uri":"` + mac + `/100%.txt","name":"e"}]}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"resource_link","uri":"http:///Users/someone/secret.txt","name":"a"}}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"resource_link","uri":"http:foo","name":"b"}}}}`,
 		`{"jsonrpc":"2.0","id":1,"result":{"sessions":[{"sessionId":"s","cwd":"/workspace/shared/a","additionalDirectories":["/etc"]},{"sessionId":"t","cwd":"/workspace"}]}}`,
 		`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"type":"terminal","id":"t","name":"T"}],"_meta":{"x":1}}}`,
 		`{"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"selected","optionId":"yes"}}}`,
@@ -305,8 +326,9 @@ func FuzzOnlyTheSharedFolderCrosses(f *testing.F) {
 					}
 					for _, u := range uris {
 						lower := strings.ToLower(u)
+						beforeFragment, _, _ := strings.Cut(lower, "#")
 						inside := strings.HasPrefix(u, "file://"+side.folder+"/") || u == "file://"+side.folder || strings.HasPrefix(u, "file://"+side.folder+"#")
-						if strings.HasPrefix(lower, "file:") && (!inside || strings.Contains(lower, "/../") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%2e%2e")) {
+						if strings.HasPrefix(lower, "file:") && (!inside || strings.Contains(beforeFragment, "/../") || strings.Contains(beforeFragment, "%2f") || strings.Contains(beforeFragment, "%2e%2e")) {
 							t.Errorf("%s is given the URI %q, which names no file in %s: %s", side.name, u, side.folder, line)
 						}
 						// What is written as a bare path is one in the
@@ -314,9 +336,20 @@ func FuzzOnlyTheSharedFolderCrosses(f *testing.F) {
 						if strings.HasPrefix(u, "/") && u != side.folder && !strings.HasPrefix(u, side.folder+"/") {
 							t.Errorf("%s is given the path %q as a URI: %s", side.name, u, line)
 						}
+						// Any web address with more than its scheme alone
+						// must have a host and non-opaque path.
+						isWeb := false
+						if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+							parsed, err := url.Parse(u)
+							if err != nil || parsed.Host == "" || parsed.Hostname() == "" || parsed.Opaque != "" {
+								t.Errorf("%s is given a web address with no host %q: %s", side.name, u, line)
+							} else {
+								isWeb = true
+							}
+						}
 						// The client is given a file in the Shared Folder
-						// or a web address, and nothing else.
-						if side.folder == mac && !inside && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+						// or a web address with a host, and nothing else.
+						if side.folder == mac && !inside && !isWeb {
 							t.Errorf("the client is given the URI %q: %s", u, line)
 						}
 					}

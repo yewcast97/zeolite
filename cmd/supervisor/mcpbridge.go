@@ -138,7 +138,7 @@ func describeMCPMessage(line []byte) sandbox.MCPCall {
 	if err := json.Unmarshal(line, &msg); err != nil {
 		return sandbox.MCPCall{Summary: "not JSON-RPC: " + truncate(string(line))}
 	}
-	call := sandbox.MCPCall{Method: msg.Method}
+	call := sandbox.MCPCall{Method: truncate(msg.Method)}
 	switch {
 	case msg.Error != nil:
 		call.Summary = "error " + truncate(string(msg.Error))

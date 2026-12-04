@@ -35,6 +35,10 @@ func TestDescribeMCPMessage(t *testing.T) {
 	if n := len([]rune(long.Summary)); n != summaryLimit+1 {
 		t.Errorf("a long result is summarized in %d characters", n)
 	}
+	longMethod := describeMCPMessage([]byte(`{"id":1,"method":"` + strings.Repeat("m", 500) + `"}`))
+	if n := len([]rune(longMethod.Method)); n != summaryLimit+1 {
+		t.Errorf("a long method is summarized in %d characters", n)
+	}
 	if got := describeMCPMessage([]byte("plain text\n")); !strings.HasPrefix(got.Summary, "not JSON-RPC") {
 		t.Errorf("a line that is not JSON is described as %+v", got)
 	}
@@ -283,11 +287,15 @@ func TestAgentOf(t *testing.T) {
 		"claude": {
 			{"claude"}, {"/workspace/.local/bin/claude"}, {"claude", "--resume"},
 			{"node", "/workspace/.npm-global/bin/claude"}, {"/usr/local/bin/node", "--no-warnings", "/workspace/.npm-global/bin/claude", "-p", "codex"},
+			{"node", "--require", "./x.js", "/workspace/.npm-global/bin/claude"},
+			{"node", "-r", "./x.js", "/workspace/.npm-global/bin/claude"},
+			{"deno", "run", "-A", "/workspace/bin/claude"},
+			{"deno", "run", "--config", "deno.json", "/workspace/bin/claude"},
 		},
 		"codex":    {{"codex"}, {"node", "/workspace/.npm-global/lib/node_modules/codex/bin/codex.js"}, {"node", "codex.mjs"}, {"deno", "--allow-all", "/workspace/bin/codex.js"}},
 		"opencode": {{"/workspace/.opencode/bin/opencode"}, {"bun", "/workspace/.bun/bin/opencode"}},
 		"kimi":     {{"python3", "/workspace/.kimi-code/bin/kimi"}, {"/usr/bin/python3.12", "-u", "kimi.py"}, {"python", "kimi"}},
-		"omp":      {{"bun", "/workspace/.bun/bin/omp"}, {"omp"}},
+		"omp":      {{"bun", "/workspace/.bun/bin/omp"}, {"bun", "run", "/workspace/.bun/bin/omp"}, {"bun", "run", "--preload", "./init.ts", "/workspace/.bun/bin/omp"}, {"omp"}},
 		"agy":      {{"/workspace/.local/bin/agy"}},
 		"grok":     {{"grok"}, {"node", "grok.cjs"}},
 		"": {
@@ -295,7 +303,9 @@ func TestAgentOf(t *testing.T) {
 			// A shell script named like an agent, and a shell told its name.
 			{"/bin/sh", "/workspace/.local/bin/claude"}, {"bash", "/workspace/bin/codex"}, {"sh", "-c", "claude"}, {"bash", "claude"},
 			// An interpreter whose script is something else, or that has none.
-			{"node"}, {"node", "/workspace/app/server.js", "claude"}, {"python3", "-m", "http.server", "claude"}, {"node", "--version"},
+			{"node"}, {"node", "/workspace/app/server.js", "claude"}, {"node", "-e", "console.log(1)", "claude"},
+			{"python3", "-m", "http.server", "claude"}, {"python3", "-c", "print('claude')"}, {"node", "--version"},
+			{"bun", "run", "server.js", "omp"}, {"deno", "run", "-A", "server.ts", "claude"},
 			{"node", "/workspace/claude/index.js"}, {"python3", "/workspace/tools/claude.txt"},
 			// What is only named like one.
 			{"claude-code"}, {"Claude"}, {"/workspace/claude/bin/run"}, {"notclaude"}, {"ruby", "claude"},
@@ -397,5 +407,148 @@ func TestSessionStates(t *testing.T) {
 		if strings.Contains(string(source), never) {
 			t.Errorf("sessionfacts.go names %s: what a session is said to run comes from its processes' names alone", never)
 		}
+	}
+}
+
+// fakeFullProcStat writes a /proc/<pid>/stat line with all 22 fields
+// through starttime (index 19 after ')') and the given single-letter state.
+func fakeFullProcStat(t *testing.T, pid, ppid, session int, state byte, startTime uint64, argv ...string) {
+	t.Helper()
+	at := filepath.Join(procDir, strconv.Itoa(pid))
+	if err := os.MkdirAll(at, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stat := fmt.Sprintf("%d (proc) %c %d %d %d 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 %d", pid, state, ppid, pid, session, startTime)
+	if err := os.WriteFile(filepath.Join(at, "stat"), []byte(stat), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if len(argv) > 0 {
+		cmdline := strings.Join(argv, "\x00") + "\x00"
+		if err := os.WriteFile(filepath.Join(at, "cmdline"), []byte(cmdline), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A hangup that arrives before shell writes its PID leaves a tombstone
+// so shell sees it and exits without starting bash.
+func TestHangupBeforeShellPreventsShellViaTombstone(t *testing.T) {
+	dir := t.TempDir()
+	oldProc, oldSessions := procDir, sessionDir
+	procDir, sessionDir = filepath.Join(dir, "proc"), filepath.Join(dir, "sessions")
+	defer func() { procDir, sessionDir = oldProc, oldSessions }()
+
+	if err := hangup("early-1"); err != nil {
+		t.Fatalf("hangup before shell: %v", err)
+	}
+	file, hungUp, err := registerSession("early-1", 1234)
+	if err != nil {
+		t.Fatalf("registerSession after early hangup: %v", err)
+	}
+	if !hungUp || file != "" {
+		t.Errorf("expected hungUp=true after early hangup, got hungUp=%v file=%q", hungUp, file)
+	}
+	if entries, _ := os.ReadDir(sessionDir); len(entries) != 0 {
+		t.Errorf("leftover files in sessionDir after tombstone handshake: %v", entries)
+	}
+}
+
+// Session files record <pid> <starttime>; under PID reuse, hangup,
+// ownSession, and sessionStates do not confuse a new process with a
+// dead session, dead session files are removed, zombies are skipped,
+// and a parent==pid loop in /proc cannot hang ownSession.
+func TestSessionStartTimeGuardsAgainstPIDReuseAndLoops(t *testing.T) {
+	dir := t.TempDir()
+	oldProc, oldSessions := procDir, sessionDir
+	procDir, sessionDir = filepath.Join(dir, "proc"), filepath.Join(dir, "sessions")
+	defer func() { procDir, sessionDir = oldProc, oldSessions }()
+
+	// Register a session with starttime from /proc.
+	fakeFullProcStat(t, 500, 1, 500, 'S', 1111, "-bash")
+	file, hungUp, err := registerSession("sess-1", 500)
+	if err != nil || hungUp {
+		t.Fatalf("registerSession: %v (hungUp=%v)", err, hungUp)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil || string(data) != "500 1111" {
+		t.Fatalf("session file holds %q (%v), want %q", data, err, "500 1111")
+	}
+
+	// Zombies and dead processes are skipped by sessionMembers.
+	fakeFullProcStat(t, 501, 500, 500, 'Z', 1112, "defunct")
+	fakeFullProcStat(t, 502, 500, 500, 'X', 1113, "dead")
+	if got := sessionMembers(500); !reflect.DeepEqual(got, []int{500}) {
+		t.Errorf("sessionMembers included zombies/dead: %v", got)
+	}
+
+	// PID 500 is reused with a different starttime (2222) and runs claude.
+	fakeFullProcStat(t, 500, 1, 500, 'S', 2222, "claude")
+	self := os.Getpid()
+	fakeFullProcStat(t, self, 500, 500, 'S', 2223, "supervisor")
+
+	// ownSession must NOT match sess-1 because starttime changed.
+	if id, err := ownSession(); err == nil || id != "" {
+		t.Errorf("ownSession matched reused PID: %q (%v)", id, err)
+	}
+	// leaderReused must detect the reuse so hangup does not kill the new process.
+	if !leaderReused(sessionRecord{pid: 500, startTime: 1111, hasStart: true}) {
+		t.Error("leaderReused did not detect PID reuse")
+	}
+	// sessionStates must drop and remove the stale session file on PID reuse.
+	if got := sessionStates(); len(got) != 0 {
+		t.Errorf("sessionStates reported reused session: %+v", got)
+	}
+	if _, err := os.Lstat(file); !os.IsNotExist(err) {
+		t.Errorf("stale session file was not removed on PID reuse: %v", err)
+	}
+
+	// Normal shell exit: session file is removed when no processes remain.
+	fakeFullProcStat(t, 600, 1, 600, 'S', 3333, "-bash")
+	file2, _, err := registerSession("sess-2", 600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionStates(); len(got) != 1 || got[0].ID != "sess-2" {
+		t.Fatalf("expected live sess-2, got %+v", got)
+	}
+	os.RemoveAll(filepath.Join(procDir, "600"))
+	if got := sessionStates(); len(got) != 0 {
+		t.Errorf("expected empty sessions after shell exit, got %+v", got)
+	}
+	if _, err := os.Lstat(file2); !os.IsNotExist(err) {
+		t.Errorf("session file was not removed after shell exit: %v", err)
+	}
+
+	// parent == pid loop in /proc must terminate ownSession cleanly.
+	fakeFullProcStat(t, self, self, self, 'S', 4444, "supervisor")
+	if id, err := ownSession(); err == nil || id != "" {
+		t.Errorf("ownSession with self-parent loop returned %q (%v)", id, err)
+	}
+}
+
+// PID 1 does not install a SIGTERM or SIGINT handler (so a UID-1000
+// process cannot kill PID 1 with kill -TERM 1), and daemon errors on
+// the report stream use fixed canonical tokens.
+func TestRunDoesNotTrapSIGTERMAndUsesCanonicalDaemonErrors(t *testing.T) {
+	source, err := os.ReadFile("run.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	if strings.Contains(text, "SIGINT") || strings.Contains(text, "signal.Notify(stop") {
+		t.Error("run.go installs a SIGTERM/SIGINT exit handler on PID 1")
+	}
+	if strings.Contains(text, `"it exited: "`) {
+		t.Error("run.go emits non-canonical exit status text on the report stream")
+	}
+
+	d := &daemon{Daemon: sandbox.Daemon{Pack: "browser", ReadinessPort: 1}}
+	d.set(nil, "it did not start")
+	if got := d.state(); got.Ready || got.Error != "it did not start" {
+		t.Errorf("failed start state = %+v", got)
+	}
+	d.set(nil, "it exited")
+	if got := d.state(); got.Ready || got.Error != "it exited" {
+		t.Errorf("exited state = %+v", got)
 	}
 }

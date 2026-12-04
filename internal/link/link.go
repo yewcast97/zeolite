@@ -36,7 +36,6 @@ type Handlers struct {
 // stream ends: then everything an ask started is ended, and it returns
 // why the stream ended. A sandbox's asks are worked on side by side.
 func Serve(stream io.ReadWriteCloser, h Handlers) error {
-	defer stream.Close()
 	ctx, cancelAll := context.WithCancel(context.Background())
 	var (
 		asks    sync.WaitGroup
@@ -46,8 +45,10 @@ func Serve(stream io.ReadWriteCloser, h Handlers) error {
 		working = make(chan struct{}, sandbox.LinkMaxAsks)
 	)
 	// When the stream ends, so does every ask: nobody is left to hear
-	// its answer.
+	// its answer. Close the stream before waiting for asks so any
+	// goroutine blocked writing an answer unblocks first.
 	defer asks.Wait()
+	defer stream.Close()
 	defer cancelAll()
 	answer := func(a sandbox.LinkAnswer) {
 		mu.Lock()

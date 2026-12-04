@@ -2,12 +2,15 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -504,7 +507,283 @@ var describesWhereAnAgentWorks = regexp.MustCompile(`(?i)\b(mac|macos|darwin|app
 // notAnAgentsWords finds what no tool's description says: the app's own
 // names for things, how the app shows something to its user, and what
 // hosts the agent.
-var notAnAgentsWords = regexp.MustCompile(`(?i)\b(sandbox|card|hosts|hosted|container|docker|vm|shared folder|host tools?|wall|scratch|link)\b`)
+var notAnAgentsWords = regexp.MustCompile(`(?i)(?:\b(sandbox|card|hosts|hosted|container|docker|vm|shared folder|host tools?|wall|scratch|link|setup|terminal session)\b|(?:^|[^.])\bapp\b)`)
 
 // howAHandIsShown finds how the app shows a raised hand to its user.
 var howAHandIsShown = regexp.MustCompile(`(?i)\b(window|mark|lights?|glyph)\b`)
+
+// link creates its socket's parent directory if PID 1 has not created
+// it yet, avoiding a startup race.
+func TestLinkCreatesMissingSocketDirectory(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "zeolite-link-dir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "missing", "link.sock")
+	fromApp, answers := io.Pipe()
+	requests, toApp := io.Pipe()
+	ended := make(chan error, 1)
+	go func() { ended <- link(socket, fromApp, toApp) }()
+	t.Cleanup(func() { answers.Close(); requests.Close() })
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(socket); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("link did not create missing directory and listen")
+		}
+	}
+	done := make(chan sandbox.LinkAnswer, 1)
+	go func() {
+		a, err := ask(socket, sandbox.LinkRequest{Hand: &sandbox.HandRequest{Session: "s1"}}, nil)
+		if err == nil {
+			done <- a
+		}
+	}()
+	var req sandbox.LinkRequest
+	if err := json.NewDecoder(requests).Decode(&req); err != nil {
+		t.Fatal(err)
+	}
+	json.NewEncoder(answers).Encode(sandbox.LinkAnswer{ID: req.ID})
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ask did not receive answer")
+	}
+	answers.Close()
+	if err := <-ended; err != nil {
+		t.Errorf("link returned %v", err)
+	}
+}
+
+type blockAfterFirstWriter struct {
+	mu      sync.Mutex
+	count   int
+	first   chan []byte
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (w *blockAfterFirstWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.count++
+	n := w.count
+	w.mu.Unlock()
+	if n == 1 {
+		cp := append([]byte(nil), p...)
+		w.first <- cp
+		return len(p), nil
+	}
+	if n == 2 {
+		close(w.blocked)
+		<-w.release
+	}
+	return len(p), nil
+}
+
+// A blocked write to the Link's stdout does not hold the lock needed
+// to deliver incoming answers, avoiding full-duplex deadlock.
+func TestLinkDoesNotDeadlockWhenOutputBlocks(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "zeolite-link-dl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "link.sock")
+	fromApp, answers := io.Pipe()
+	w := &blockAfterFirstWriter{
+		first:   make(chan []byte, 1),
+		blocked: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- link(socket, fromApp, w) }()
+	t.Cleanup(func() {
+		select {
+		case <-w.release:
+		default:
+			close(w.release)
+		}
+		answers.Close()
+	})
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(socket); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("link did not listen")
+		}
+	}
+
+	// Send first ask and wait until it was written to out.
+	firstAns := make(chan sandbox.LinkAnswer, 1)
+	go func() {
+		a, err := ask(socket, sandbox.LinkRequest{Hand: &sandbox.HandRequest{Session: "one"}}, nil)
+		if err == nil {
+			firstAns <- a
+		}
+	}()
+	raw := <-w.first
+	var req1 sandbox.LinkRequest
+	if err := json.Unmarshal(raw, &req1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send second ask so its write to out blocks.
+	go func() {
+		ask(socket, sandbox.LinkRequest{Hand: &sandbox.HandRequest{Session: "two"}}, nil)
+	}()
+	select {
+	case <-w.blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second write did not reach blocked writer")
+	}
+
+	// Answer the first ask while the second write is blocked in out.Write.
+	if err := json.NewEncoder(answers).Encode(sandbox.LinkAnswer{ID: req1.ID}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstAns:
+	case <-time.After(2 * time.Second):
+		t.Fatal("answer delivery deadlocked behind a blocked stdout write")
+	}
+	close(w.release)
+	answers.Close()
+	<-ended
+}
+
+// link encodes asks without HTML escaping so angle brackets do not
+// expand past LinkMaxLine, and refuses an ask whose encoded line still
+// exceeds LinkMaxLine directly on the client connection without writing
+// an overlong line to the Link stream.
+func TestLinkAvoidsHTMLEscapingAndRefusesOverlongLine(t *testing.T) {
+	a := startLink(t)
+
+	// 60 KiB of '<' would expand to ~360 KiB (> 256 KiB LinkMaxLine) with
+	// HTML escaping enabled; without HTML escaping it fits comfortably.
+	angles := strings.Repeat("<", 60<<10)
+	resCh := make(chan sandbox.HostToolResult, 1)
+	go func() {
+		res, err := askHostTool(a.socket, sandbox.HostToolRequest{Argv: []string{"bash", "-c", angles}}, nil)
+		if err == nil {
+			resCh <- res
+		}
+	}()
+	id, req := a.request()
+	if len(req.Argv) != 3 || req.Argv[2] != angles {
+		t.Fatalf("received %d bytes of angle brackets, want %d", len(req.Argv[2]), len(angles))
+	}
+	a.answer(id, sandbox.HostToolResult{Stdout: "ok"})
+	select {
+	case res := <-resCh:
+		if res.Stdout != "ok" {
+			t.Errorf("got %+v, want Stdout=ok", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("angle-bracket ask did not complete")
+	}
+
+	// A request whose re-encoded line (with "id" added) exceeds LinkMaxLine
+	// is refused directly on conn, writes nothing to the Link stream, and
+	// leaves the Link alive for subsequent asks.
+	conn, err := net.Dial("unix", a.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := `{"hand":{"session":"`
+	suffix := `"}}`
+	fill := sandbox.LinkMaxLine - len(prefix) - len(suffix) - 2
+	if _, err := io.WriteString(conn, prefix+strings.Repeat("a", fill)+suffix+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	var refused sandbox.LinkAnswer
+	if err := json.NewDecoder(conn).Decode(&refused); err != nil {
+		t.Fatalf("reading direct refusal for overlong line: %v", err)
+	}
+	conn.Close()
+	if refused.Refused == "" || notAnAgentsWords.MatchString(refused.Refused) {
+		t.Errorf("overlong ask refusal was %+v", refused)
+	}
+
+	// The next normal ask still arrives on the Link stream.
+	okCh := make(chan sandbox.HostToolResult, 1)
+	go func() {
+		res, err := askHostTool(a.socket, sandbox.HostToolRequest{Argv: []string{"after"}}, nil)
+		if err == nil {
+			okCh <- res
+		}
+	}()
+	id, req = a.request()
+	if len(req.Argv) != 1 || req.Argv[0] != "after" {
+		t.Fatalf("after overlong ask, next request was %+v", req)
+	}
+	a.answer(id, sandbox.HostToolResult{Stdout: "alive"})
+	if res := <-okCh; res.Stdout != "alive" {
+		t.Errorf("got %+v, want alive", res)
+	}
+}
+
+// Parse errors carry "id": null, bad parameters or arguments produce
+// agent-friendly errors with no Go json unmarshal text, and duplicate
+// in-flight request IDs are refused without leaking the running call's
+// cancel channel.
+func TestMCPServerErrorsAndDuplicateInFlightID(t *testing.T) {
+	// Parse error carries "id": null.
+	var out bytes.Buffer
+	hostToolServer("/nowhere", sandbox.HostToolsNotice{}).serve(strings.NewReader("[1,2]\n"), &out)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
+		t.Fatalf("parse-error reply is not JSON: %q (%v)", out.String(), err)
+	}
+	if string(raw["id"]) != "null" {
+		t.Errorf("parse-error reply id is %s, want null: %s", raw["id"], out.String())
+	}
+
+	// Bad params and bad arguments return friendly messages with no Go json text.
+	c := serveClient(t, hostToolServer("/nowhere", sandbox.HostToolsNotice{}))
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":123}}`)
+	_, _, rpcErr := c.reply()
+	msg, _ := rpcErr["message"].(string)
+	if rpcErr == nil || rpcErr["code"].(float64) != -32602 || strings.Contains(msg, "json:") || strings.Contains(msg, "Go struct") || notAnAgentsWords.MatchString(msg) {
+		t.Errorf("bad tools/call params error: %v", rpcErr)
+	}
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"argv":"ls"}}}`)
+	_, _, rpcErr = c.reply()
+	msg, _ = rpcErr["message"].(string)
+	if rpcErr == nil || rpcErr["code"].(float64) != -32602 || strings.Contains(msg, "json:") || strings.Contains(msg, "Go struct") || notAnAgentsWords.MatchString(msg) {
+		t.Errorf("bad run arguments error: %v", rpcErr)
+	}
+
+	// Duplicate in-flight id is rejected without overwriting or leaking cancel.
+	started := make(chan struct{}, 2)
+	cancelled := make(chan struct{}, 2)
+	srv := mcpServer{
+		name: "test",
+		tools: []mcpTool{{
+			name:   "wait",
+			schema: noArguments,
+			call: func(_ json.RawMessage, stop <-chan struct{}) (string, bool, *rpcError) {
+				started <- struct{}{}
+				<-stop
+				cancelled <- struct{}{}
+				return "stopped", false, nil
+			},
+		}},
+	}
+	c2 := serveClient(t, srv)
+	c2.send(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
+	<-started
+	c2.send(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
+	id, _, rpcErr := c2.reply()
+	if id != "42" || rpcErr == nil || rpcErr["code"].(float64) != -32600 {
+		t.Errorf("duplicate in-flight id replied id=%s err=%v, want -32600", id, rpcErr)
+	}
+	c2.send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}}`)
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first call's cancel channel was leaked after duplicate id")
+	}
+}
