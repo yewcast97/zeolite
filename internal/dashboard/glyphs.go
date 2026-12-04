@@ -27,8 +27,8 @@ var (
 		".######.",
 		"........",
 	}
-	// glyphConfigure is two sliders.
-	glyphConfigure = glyph{
+	// glyphSetup is two sliders.
+	glyphSetup = glyph{
 		"..##....",
 		"########",
 		"..##....",
@@ -38,8 +38,8 @@ var (
 		".....##.",
 		"........",
 	}
-	// glyphClone is one sheet over another.
-	glyphClone = glyph{
+	// glyphCopy is one sheet over another: Clone and Copy Path.
+	glyphCopy = glyph{
 		"#####...",
 		"#...#...",
 		"#.######",
@@ -49,8 +49,8 @@ var (
 		"..######",
 		"........",
 	}
-	// glyphDestroy is a bin.
-	glyphDestroy = glyph{
+	// glyphTrash is a bin: Destroy and Delete.
+	glyphTrash = glyph{
 		"...##...",
 		"########",
 		".#....#.",
@@ -200,6 +200,17 @@ var (
 		"#......#",
 		"########",
 		"........",
+	}
+	// glyphReveal is a box with an arrow pointing out: Show in Finder.
+	glyphReveal = glyph{
+		"....####",
+		".....###",
+		"###.##.#",
+		"#..##...",
+		"#.##....",
+		"#......#",
+		"#......#",
+		"########",
 	}
 	glyphInfo = glyph{
 		"..####..",

@@ -73,8 +73,8 @@ const (
 	// sandbox shows large while it starts.
 	glyphCell = 2
 	stateCell = 6
-	// cardGlyph is the side of the glyph a Shared Folder's row leads
-	// with, and what the height of a row of the sidebar is measured by:
+	// cardGlyph is the side of the box for a Shared Folder row's leading
+	// glyph, and what the height of a row of the sidebar is measured by:
 	// twelve cells of glyphCell.
 	cardGlyph = 12 * glyphCell
 	// glyphButtonSize is the side of a control that shows a glyph.

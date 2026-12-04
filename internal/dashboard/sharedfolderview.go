@@ -122,6 +122,9 @@ func (v *sharedFolderView) delete() {
 				v.problem = "The Shared Folder was not deleted: " + err.Error()
 				return
 			}
+			if listErr != nil {
+				d.folders = slices.DeleteFunc(d.folders, func(other string) bool { return other == v.name })
+			}
 			// A folder no sandbox is given is gone from the sidebar too.
 			if !slices.Contains(d.sharedFolderNames(), v.name) {
 				delete(d.folderViews, v.name)
@@ -136,14 +139,14 @@ func (v *sharedFolderView) view(c *ui.Context) {
 	path := d.backend.Runtime().SharedFolderRoot + "/" + v.name
 	onDisk := slices.Contains(d.folders, v.name)
 	given := v.given()
-	ui.Column(c).Fill().Children(func() {
+	ui.Column(c.Key(sharedFolderKey(v.name))).Fill().Children(func() {
 		// The header is the window's title bar here: it drags the window.
 		ui.Row(c).Height(headerHeight).Shrink(0).Gap(t.Space(2.5)).Padding(0, t.Space(3), 0, t.Space(4)).AlignItems(ui.Center).
 			Font(chromeFont).Background(panelTheme.Background).DragWindow().Children(func() {
 			glyphFolder.view(c, t.TextMuted, glyphCell).Label("Shared Folder")
 			ui.Text(c, v.name).FontSize(textTitle).Bold().MaxLines(1).Shrink(1)
 			ui.Spacer(c)
-			if glyphButton(c, "delete-shared-folder", glyphDestroy, "Delete").Disabled(v.deleting || !onDisk).Clicked() {
+			if glyphButton(c, "delete-shared-folder", glyphTrash, "Delete").Disabled(v.deleting || !onDisk).Clicked() {
 				v.confirmDelete = true
 			}
 		})
@@ -156,10 +159,10 @@ func (v *sharedFolderView) view(c *ui.Context) {
 			// Where it is on this Mac, and who works in it.
 			ui.Row(c).Gap(t.Space(1.5)).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, path).MaxLines(1).Shrink(1)
-				if glyphButton(c, "copy-path", glyphClone, "Copy Path").Clicked() {
+				if glyphButton(c, "copy-path", glyphCopy, "Copy Path").Clicked() {
 					c.Services().WriteClipboard(path)
 				}
-				if glyphButton(c, "show-in-finder", glyphFolder, "Show in Finder").Disabled(!onDisk).Clicked() {
+				if glyphButton(c, "show-in-finder", glyphReveal, "Show in Finder").Disabled(!onDisk).Clicked() {
 					go d.backend.ShowSharedFolder(v.name)
 				}
 				about := "Each sandbox using this Shared Folder mounts it at " + sandbox.SharedFolderPath + " and reads and writes all of it. Treat files written by agents as downloads."

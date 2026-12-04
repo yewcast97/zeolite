@@ -11,6 +11,8 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
@@ -54,13 +56,18 @@ type Dashboard struct {
 	// asked once the window builds its first frame, when there is
 	// somewhere for the answer to go.
 	foldersAsked bool
+	// applications are the folders of this Mac's /Applications as last
+	// listed off the main thread.
+	applications     []string
+	applicationsBusy bool
+	applicationsAt   time.Time
 
 	sidebarWidth   float32
 	saveProblem    string
 	foldersProblem string
-	// destroying is whether the alert that asks before a sandbox is
-	// destroyed is open.
-	destroying bool
+	// destroyingID is the ID of the sandbox whose Destroy confirmation
+	// alert is open, empty when none is open.
+	destroyingID string
 	// opening is the Opening while the window shows it, and nil once it
 	// gave way to the page.
 	opening *opening
@@ -122,8 +129,11 @@ func (d *Dashboard) Apply(u sandbox.Update) {
 	case u.Hand != nil:
 		v.raised(u.Hand.Session)
 	case u.MCPCall != nil:
-		if v.mcpCalls = append(v.mcpCalls, *u.MCPCall); len(v.mcpCalls) > maxMCPCalls {
-			v.mcpCalls = v.mcpCalls[len(v.mcpCalls)-maxMCPCalls:]
+		v.mcpCalls = append(v.mcpCalls, *u.MCPCall)
+		if drop := len(v.mcpCalls) - maxMCPCalls; drop > 0 {
+			copy(v.mcpCalls, v.mcpCalls[drop:])
+			clear(v.mcpCalls[maxMCPCalls:])
+			v.mcpCalls = v.mcpCalls[:maxMCPCalls]
 		}
 	}
 }
@@ -266,7 +276,29 @@ func (d *Dashboard) create() {
 	d.save()
 }
 
-// clone adds a copy of a sandbox, stopped, under another name.
+// applicationsEvery is how long the dashboard keeps a listing of this
+// Mac's /Applications before refreshing it off the main thread.
+const applicationsEvery = 5 * time.Second
+
+// listApplications asks the backend for the folders in /Applications
+// off the main thread.
+func (d *Dashboard) listApplications() {
+	if d.applicationsBusy {
+		return
+	}
+	d.applicationsBusy = true
+	go func() {
+		names := d.backend.Applications()
+		d.update(func() {
+			d.applications = names
+			d.applicationsBusy = false
+			d.applicationsAt = time.Now()
+		})
+	}()
+}
+
+// clone adds a copy of a sandbox, stopped, under another name bounded
+// to the sandbox name length limit.
 func (d *Dashboard) clone(id string) {
 	src := d.config(id)
 	if src == nil {
@@ -274,11 +306,23 @@ func (d *Dashboard) clone(id string) {
 	}
 	cfg := copyConfig(*src)
 	cfg.ID = newID()
+	const maxNameRunes = 64
+	base := strings.TrimSpace(src.Name)
 	cfg.Name = d.freeName(func(n int) string {
-		if n == 1 {
-			return src.Name + " copy"
+		suffix := " copy"
+		if n > 1 {
+			suffix = fmt.Sprintf(" copy %d", n)
 		}
-		return fmt.Sprintf("%s copy %d", src.Name, n)
+		keep := max(1, maxNameRunes-utf8.RuneCountInString(suffix))
+		runes := []rune(base)
+		if len(runes) > keep {
+			runes = runes[:keep]
+		}
+		prefix := strings.TrimRight(string(runes), " \t")
+		if prefix == "" {
+			prefix = "Sandbox"
+		}
+		return prefix + suffix
 	})
 	d.configs = append(d.configs, cfg)
 	d.selected = cfg.ID
@@ -379,41 +423,52 @@ func (d *Dashboard) run(id string) {
 		return
 	}
 	v.busy = true
+	v.starting = true
+	v.startSeq++
+	seq := v.startSeq
 	v.closeLive()
 	v.status = sandbox.Status{State: sandbox.StateStarting}
 	v.gate, v.workstation, v.mcpCalls = sandbox.GateTelemetry{}, sandbox.WorkstationStatus{}, nil
-	v.running = *cfg
-	started := *cfg
+	v.running = copyConfig(*cfg)
+	started := copyConfig(*cfg)
 	go func() {
 		if live {
 			d.backend.Stop(id)
 		}
 		err := d.backend.Start(started)
 		d.update(func() {
+			if v.startSeq != seq {
+				return
+			}
+			v.starting = false
 			v.busy = false
 			if err != nil {
 				v.status = sandbox.Status{State: sandbox.StateError, Error: err.Error()}
 				v.showSetup = false
 			}
 		})
-		if started.SharedFolder != "" {
+		if err == nil && started.SharedFolder != "" {
 			// The start made the folder, where it was not there.
 			d.listSharedFolders()
 		}
 	}()
 }
 
-// stop stops a sandbox.
+// stop stops a sandbox, including one whose start is still in flight.
 func (d *Dashboard) stop(id string) {
 	v := d.view(id)
-	if v == nil || v.busy {
+	if v == nil || (v.busy && !v.starting) || v.stopping {
 		return
 	}
 	v.busy = true
+	v.starting = false
+	v.stopping = true
+	v.startSeq++
 	v.closeLive()
 	go func() {
 		d.backend.Stop(id)
 		d.update(func() {
+			v.stopping = false
 			v.busy = false
 			v.showSetup = false
 			v.status = sandbox.Status{State: sandbox.StateStopped}
@@ -439,7 +494,10 @@ func (d *Dashboard) View(c *ui.Context) {
 		return
 	}
 	d.selectSomething(folders)
-	d.see()
+	hidden, active := c.WindowHidden(), c.WindowActive()
+	if !hidden && active {
+		d.see()
+	}
 	selected := d.view(d.selected)
 	// The sidebar keeps its bounds, whatever its edge was dragged to and
 	// however the window was resized since: the width is written back, so
@@ -455,18 +513,27 @@ func (d *Dashboard) View(c *ui.Context) {
 		}
 	}).Fill()
 
-	if cfg := d.config(d.selected); cfg != nil {
-		question := fmt.Sprintf("Destroy “%s”?", cfg.Name)
-		consequence := "Deletes this sandbox’s Setup and Home (/workspace), including installed agents and logins."
-		if cfg.HostTools.Enabled {
-			consequence += " Host Tool Scratch will also be deleted."
-		}
-		if cfg.SharedFolder != "" {
-			consequence += fmt.Sprintf(" Shared Folder “%s” will be kept.", cfg.SharedFolder)
-		}
-		if ui.AlertDialogWith(c, &d.destroying, question, consequence,
-			ui.AlertButton{Label: "Cancel"}, ui.AlertButton{Label: "Destroy", Destructive: true}) == 1 {
-			d.destroy(cfg.ID)
+	if d.destroyingID != "" {
+		if cfg := d.config(d.destroyingID); cfg != nil {
+			open := true
+			question := fmt.Sprintf("Destroy “%s”?", cfg.Name)
+			consequence := "Deletes this sandbox’s Setup and Home (/workspace), including installed agents and logins."
+			if cfg.HostTools.Enabled {
+				consequence += " Host Tool Scratch will also be deleted."
+			}
+			if cfg.SharedFolder != "" {
+				consequence += fmt.Sprintf(" Shared Folder “%s” will be kept.", cfg.SharedFolder)
+			}
+			choice := ui.AlertDialogWith(c, &open, question, consequence,
+				ui.AlertButton{Label: "Cancel"}, ui.AlertButton{Label: "Destroy", Destructive: true})
+			if !open {
+				d.destroyingID = ""
+			}
+			if choice == 1 {
+				d.destroy(cfg.ID)
+			}
+		} else {
+			d.destroyingID = ""
 		}
 	}
 }

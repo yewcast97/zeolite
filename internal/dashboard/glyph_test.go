@@ -16,9 +16,9 @@ import (
 // agents have the same.
 func TestGlyphsAreWellFormed(t *testing.T) {
 	controls := map[string]glyph{
-		"glyphStart": glyphStart, "glyphStop": glyphStop, "glyphConfigure": glyphConfigure, "glyphClone": glyphClone,
-		"glyphDestroy": glyphDestroy, "glyphAdd": glyphAdd, "glyphRemove": glyphRemove, "glyphClose": glyphClose,
-		"glyphUp": glyphUp, "glyphBack": glyphBack, "glyphForward": glyphForward, "glyphAddPaneBeside": glyphAddPaneBeside, "glyphAddPaneBelow": glyphAddPaneBelow, "glyphViewport": glyphViewport, "glyphTerminal": glyphTerminal, "glyphHide": glyphHide, "glyphCalls": glyphCalls, "glyphFolder": glyphFolder,
+		"glyphStart": glyphStart, "glyphStop": glyphStop, "glyphSetup": glyphSetup, "glyphCopy": glyphCopy,
+		"glyphTrash": glyphTrash, "glyphAdd": glyphAdd, "glyphRemove": glyphRemove, "glyphClose": glyphClose,
+		"glyphUp": glyphUp, "glyphBack": glyphBack, "glyphForward": glyphForward, "glyphAddPaneBeside": glyphAddPaneBeside, "glyphAddPaneBelow": glyphAddPaneBelow, "glyphViewport": glyphViewport, "glyphTerminal": glyphTerminal, "glyphHide": glyphHide, "glyphCalls": glyphCalls, "glyphFolder": glyphFolder, "glyphReveal": glyphReveal,
 		"glyphInfo": glyphInfo, "glyphHand": glyphHand, "glyphCheck": glyphCheck,
 	}
 	check := func(name string, g glyph, side int) {

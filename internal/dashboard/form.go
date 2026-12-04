@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
@@ -60,8 +61,9 @@ type draft struct {
 	probePin      string
 	resolver      string
 	// hold is whether the sandbox's gate keeps a Hold.
-	hold       bool
-	conditions []*conditionDraft
+	hold          bool
+	conditions    []*conditionDraft
+	nextCondition int
 
 	// timezone is the timezone chosen, as the form offers it.
 	timezone         string
@@ -80,7 +82,8 @@ type draft struct {
 	hostTools, hostGPU, hostMacName bool
 	// applications are the rows of the sandbox's Allowed Applications,
 	// kept in the same way.
-	applications []*applicationDraft
+	applications    []*applicationDraft
+	nextApplication int
 	// acpBridge is whether the sandbox is given an ACP Bridge, kept in
 	// the same way: its agent works in the Shared Folder.
 	acpBridge bool
@@ -92,7 +95,7 @@ type draft struct {
 type interfaceDraft struct {
 	id   int
 	name string
-	// choice is what the row's choice among this Mac's ways out shows:
+	// choice is what the row's choice among this Mac's Interfaces shows:
 	// the label of the one named, as the form last built it.
 	choice string
 	// expect is which of the expectations the row has.
@@ -132,14 +135,26 @@ func (d *draft) addInterface(ifc sandbox.AllowedInterface) {
 }
 
 type conditionDraft struct {
+	id    int
 	kind  string
 	value string
+}
+
+func (d *draft) addCondition(kind, value string) {
+	d.nextCondition++
+	d.conditions = append(d.conditions, &conditionDraft{id: d.nextCondition, kind: kind, value: value})
 }
 
 // applicationDraft is one row of the Allowed Applications: the name of
 // a folder of /Applications.
 type applicationDraft struct {
+	id   int
 	name string
+}
+
+func (d *draft) addApplication(name string) {
+	d.nextApplication++
+	d.applications = append(d.applications, &applicationDraft{id: d.nextApplication, name: name})
 }
 
 type packDraft struct {
@@ -179,10 +194,10 @@ func newDraft(cfg sandbox.Config, packs []pack.Manifest) *draft {
 		d.addInterface(sandbox.AllowedInterface{})
 	}
 	for _, h := range cfg.HostConditions {
-		d.conditions = append(d.conditions, &conditionDraft{kind: conditionLabels[h.Kind], value: h.Value})
+		d.addCondition(conditionLabels[h.Kind], h.Value)
 	}
 	for _, name := range cfg.HostTools.Applications {
-		d.applications = append(d.applications, &applicationDraft{name: name})
+		d.addApplication(name)
 	}
 	enabled := map[string]bool{}
 	for _, name := range cfg.Packs {
@@ -197,7 +212,7 @@ func newDraft(cfg sandbox.Config, packs []pack.Manifest) *draft {
 // lines splits a field of one value per line.
 func lines(s string) []string {
 	var out []string
-	for _, l := range strings.FieldsFunc(s, func(r rune) bool { return r == '\n' || r == ',' }) {
+	for _, l := range strings.FieldsFunc(s, func(r rune) bool { return r == '\n' || r == '\r' }) {
 		if l = strings.TrimSpace(l); l != "" {
 			out = append(out, l)
 		}
@@ -319,6 +334,13 @@ func (v *sandboxView) save() bool {
 	next, errs := v.draft.config(*cfg)
 	if len(errs) == 0 {
 		errs = append(v.d.backend.Validate(next), v.d.nameErrors(next)...)
+		if v.draft.folderChoice == sharedFolderNew && next.SharedFolder != "" &&
+			slices.ContainsFunc(v.d.sharedFolderNames(), func(name string) bool { return strings.EqualFold(name, next.SharedFolder) }) {
+			errs = append(errs, sandbox.FieldError{
+				Field:   sandbox.FieldSharedFolder,
+				Message: fmt.Sprintf("Shared Folder %q already exists. Select it from the list to share it.", next.SharedFolder),
+			})
+		}
 	}
 	v.errs, v.saved = errs, false
 	if len(errs) > 0 {
@@ -334,13 +356,14 @@ func (v *sandboxView) save() bool {
 	return true
 }
 
-// chooseWay is what a row of the ways out shows before one is chosen.
-const chooseWay = "Choose…"
+// chooseInterface is what an Interface row shows before one is chosen.
+const chooseInterface = "Choose…"
 
-// wayLabel is how the form names one of this Mac's ways out: what the
-// system calls it, where it has a title, then its name. Its address on
-// its own network says nothing of where it leads, and is not shown.
-func wayLabel(ifc Interface) string {
+// interfaceLabel is how the form names one of this Mac's Interfaces:
+// what the system calls it, where it has a title, then its name. Its
+// address on its own network says nothing of where it leads, and is not
+// shown.
+func interfaceLabel(ifc Interface) string {
 	if ifc.Title == "" {
 		return ifc.Name
 	}
@@ -348,41 +371,41 @@ func wayLabel(ifc Interface) string {
 }
 
 // interfacesField edits the Allowed Interfaces in priority order.
-func (v *sandboxView) interfacesField(c *ui.Context, row func(about, help string, align ui.Align, build func())) {
+func (v *sandboxView) interfacesField(c *ui.Context, row formRow) {
 	t := c.Theme()
 	d := v.draft
 	offered := v.d.backend.Interfaces()
 	ui.Field(c, "Interfaces", func() {
 		ui.Column(c).Gap(t.Space(2)).Children(func() {
-			for i, way := range d.interfaces {
-				id, n := fmt.Sprint(way.id), fmt.Sprint(i+1)
-				// What is offered: this Mac's ways out as they are now, and
-				// the one this row holds where it is not among them.
+			for i, ifc := range d.interfaces {
+				id, n := fmt.Sprint(ifc.id), fmt.Sprint(i+1)
+				// What is offered: this Mac's Interfaces as they are now,
+				// and the one this row holds where it is not among them.
 				names, labels := map[string]string{}, make([]string, 0, len(offered)+1)
 				held := ""
-				for _, ifc := range offered {
-					label := wayLabel(ifc)
-					names[label], labels = ifc.Name, append(labels, label)
-					if ifc.Name == way.name {
+				for _, opt := range offered {
+					label := interfaceLabel(opt)
+					names[label], labels = opt.Name, append(labels, label)
+					if opt.Name == ifc.name {
 						held = label
 					}
 				}
-				if held == "" && way.name != "" {
-					held = way.name + " (offline)"
-					names[held], labels = way.name, append(labels, held)
+				if held == "" && ifc.name != "" {
+					held = ifc.name + " (offline)"
+					names[held], labels = ifc.name, append(labels, held)
 				}
 				// What was chosen is the row's; before anything is, and
 				// when its label changed, as when it came up or the system
 				// gave its title, the row says what it holds.
-				if name, chosen := names[way.choice]; chosen {
-					way.name = name
-				} else if way.choice = held; held == "" {
-					way.choice = chooseWay
+				if name, chosen := names[ifc.choice]; chosen {
+					ifc.name = name
+				} else if ifc.choice = held; held == "" {
+					ifc.choice = chooseInterface
 				}
 				ui.Column(c.Key("interface-" + id)).Gap(t.Space(1.5)).Children(func() {
 					row("", "", ui.Center, func() {
 						c.Key("interface-name-" + id)
-						ui.Select(c, &way.choice, labels).Label("Interface " + n).Grow(1).Shrink(1)
+						ui.Select(c, &ifc.choice, labels).Label("Interface " + n).Grow(1).Shrink(1)
 						if glyphButton(c, "interface-up-"+id, glyphUp, "Move Interface "+n+" up").Disabled(i == 0).Clicked() {
 							d.interfaces[i-1], d.interfaces[i] = d.interfaces[i], d.interfaces[i-1]
 						}
@@ -396,20 +419,20 @@ func (v *sandboxView) interfacesField(c *ui.Context, row func(about, help string
 					// shown then.
 					row("", "", ui.Center, func() {
 						c.Key("interface-expect-" + id)
-						expect := ui.Select(c, &way.expect, expectations).Label("Expected exit address for Interface " + n)
-						if way.expect != expectListed {
+						expect := ui.Select(c, &ifc.expect, expectations).Label("Expected exit address for Interface " + n)
+						if ifc.expect != expectListed {
 							expect.Grow(1)
 							return
 						}
 						expect.Width(fieldChoice).Shrink(0)
 						c.Key("interface-exits-" + id)
-						v.exitsField(c, way, "Expected exit addresses for Interface "+n)
+						v.exitsField(c, ifc, "Expected exit addresses for Interface "+n)
 					})
 					// Whether names are answered with stand-in addresses
 					// there: what it means is behind the row's glyph.
 					row(standInsAbout+" for Interface "+n, standInsHelp, ui.Center, func() {
 						c.Key("interface-stand-ins-" + id)
-						ui.Checkbox(c, &way.standIns, standInsLabel).Label(standInsAbout + " for Interface " + n)
+						ui.Checkbox(c, &ifc.standIns, standInsLabel).Label(standInsAbout + " for Interface " + n)
 					})
 				})
 			}
@@ -453,14 +476,14 @@ func (v *sandboxView) sawExit(iface, address string) {
 // seenByGate is what stands over the exit addresses a row offers.
 const seenByGate = "Recently seen by this gate"
 
-// exitsField is the field of the exit addresses expected at a way out:
-// they are typed there, and the ones the sandbox's own gate saw at that
-// way out are offered under it, to take instead. A click in the field
-// shows those not yet listed; while an address is typed, those that
-// begin as it does.
-func (v *sandboxView) exitsField(c *ui.Context, way *interfaceDraft, label string) {
+// exitsField is the field of the exit addresses expected at an
+// Interface: they are typed there, and the ones the sandbox's own gate
+// saw at that Interface are offered under it, to take instead. A click
+// in the field shows those not yet listed; while an address is typed,
+// those that begin as it does.
+func (v *sandboxView) exitsField(c *ui.Context, ifc *interfaceDraft, label string) {
 	t := c.Theme()
-	cb := ui.ComboboxBase(c, &way.exits)
+	cb := ui.ComboboxBase(c, &ifc.exits)
 	in := cb.Input.Padding(t.Space(1.5), t.Space(2.5)).Radius(t.Radius).Background(t.Surface).Border(1, t.Border).
 		Placeholder("e.g. 203.0.113.7").Label(label).Grow(1)
 	if in.Focused() {
@@ -468,23 +491,23 @@ func (v *sandboxView) exitsField(c *ui.Context, way *interfaceDraft, label strin
 	}
 	// What is typed next stands after an address that was taken: the
 	// field has the row's new text only now, a build later.
-	if way.exitTaken {
-		end := utf8.RuneCountInString(way.exits)
+	if ifc.exitTaken {
+		end := utf8.RuneCountInString(ifc.exits)
 		in.SetTextSelection(end, end)
-		way.exitTaken = false
+		ifc.exitTaken = false
 	}
 	// What is listed already, and what is being typed: the last of the
 	// addresses, while nothing stands after it.
 	split := func(typing bool) (listed []string, partial string) {
-		listed = exitsOf(way.exits)
-		if n := len(listed); typing && n > 0 && !exitSeparator(rune(way.exits[len(way.exits)-1])) {
+		listed = exitsOf(ifc.exits)
+		if n := len(listed); typing && n > 0 && !exitSeparator(rune(ifc.exits[len(ifc.exits)-1])) {
 			listed, partial = listed[:n-1], listed[n-1]
 		}
 		return listed, partial
 	}
 	listed, partial := split(cb.Filtering())
 	var offered []string
-	for _, address := range v.seenExits[way.name] {
+	for _, address := range v.seenExits[ifc.name] {
 		if !slices.Contains(listed, address) && address != partial && strings.HasPrefix(address, partial) {
 			offered = append(offered, address)
 		}
@@ -507,18 +530,18 @@ func (v *sandboxView) exitsField(c *ui.Context, way *interfaceDraft, label strin
 	// after the ones listed. Taking it ended the typing, so whether an
 	// address was being typed is what the build before this one left.
 	if taken, chosen := cb.Chosen(); chosen {
-		listed, _ := split(way.typingExit)
-		way.exits, way.exitTaken = strings.Join(append(slices.Clone(listed), taken), ", "), true
+		listed, _ := split(ifc.typingExit)
+		ifc.exits, ifc.exitTaken = strings.Join(append(slices.Clone(listed), taken), ", "), true
 	}
-	way.typingExit = cb.Filtering()
+	ifc.typingExit = cb.Filtering()
 }
 
 // interfacesHelp explains priority and exit address matching.
 const interfacesHelp = "List Allowed Interfaces in priority order. The sandbox uses the first Interface that is up with an address. Its gate opens only if the probe matches. Choose listed public IPv4 addresses, any exit address, any non-physical exit address, or physical only. The last two rules also probe Wi-Fi and Ethernet and lock the gate while physical exit addresses are unknown. The menu lists Interfaces that are up."
 
-// What a row of the ways out says of stand-in addresses: the words
-// beside its switch, what the switch and its glyph are called for
-// whoever does not see them, and what there is to know of it.
+// What an Interface row says of stand-in addresses: the words beside
+// its switch, what the switch and its glyph are called for whoever does
+// not see them, and what there is to know of it.
 const (
 	standInsLabel = "Allow stand-in addresses (198.18.0.0/15)"
 	standInsAbout = "Stand-in addresses"
@@ -591,7 +614,10 @@ func (v *sandboxView) sharedFolderField(c *ui.Context, row formRow) {
 // holds though it is there no longer.
 func (v *sandboxView) allowedApplicationRows(c *ui.Context, row formRow) {
 	d := v.draft
-	offered := v.d.backend.Applications()
+	if v.d.applicationsAt.IsZero() || time.Since(v.d.applicationsAt) >= applicationsEvery {
+		v.d.listApplications()
+	}
+	offered := v.d.applications
 	held := func(name string, but int) bool {
 		for i, application := range d.applications {
 			if i != but && application.name == name {
@@ -610,11 +636,15 @@ func (v *sandboxView) allowedApplicationRows(c *ui.Context, row formRow) {
 	row("Allowed Applications", allowedApplicationsHelp, ui.Center, func() {
 		ui.Text(c, "Allowed Applications").Grow(1)
 		if next != "" && glyphButton(c, "host-tools-application-add", glyphAdd, "Add Allowed Application").Clicked() {
-			d.applications = append(d.applications, &applicationDraft{name: next})
+			d.addApplication(next)
 		}
 	})
 	for i, application := range d.applications {
-		n := fmt.Sprint(i + 1)
+		if application.id == 0 {
+			d.nextApplication++
+			application.id = d.nextApplication
+		}
+		id, n := fmt.Sprint(application.id), fmt.Sprint(i+1)
 		choices := []string{}
 		for _, name := range offered {
 			if !held(name, i) {
@@ -625,17 +655,17 @@ func (v *sandboxView) allowedApplicationRows(c *ui.Context, row formRow) {
 			choices = append(choices, application.name)
 		}
 		row("", "", ui.Center, func() {
-			c.Key("host-tools-application-" + n)
+			c.Key("host-tools-application-" + id)
 			ui.Select(c, &application.name, choices).Label("Allowed Application " + n).Grow(1)
-			if glyphButton(c, "host-tools-application-remove-"+n, glyphRemove, "Remove Allowed Application "+n).Clicked() {
+			if glyphButton(c, "host-tools-application-remove-"+id, glyphRemove, "Remove Allowed Application "+n).Clicked() {
 				d.applications = append(d.applications[:i:i], d.applications[i+1:]...)
 			}
 		})
 	}
 }
 
-// sharedFolderHelp says what a Shared Folder is, where it is and who
-// else has it.
+// sharedFolderHelp says what a Shared Folder is, where it lives and how
+// sandboxes share it.
 func sharedFolderHelp(root string) string {
 	return "Select an existing Shared Folder or choose " + sharedFolderNew + " and enter a name. At startup the sandbox mounts " + root + "/<name> at " + sandbox.SharedFolderPath + ", beside its own Home at " + sandbox.HomePath + ". Sandboxes using this folder can read and write all its files. Host Tools run here. The folder stays until you delete it on its page."
 }
@@ -646,7 +676,7 @@ const (
 	hostToolsHelp           = "Agents can run Mac programs with the macos MCP server’s run tool. Under the Host Tool Wall, programs read system software, Homebrew and Allowed Applications. They can write only in the Shared Folder and Host Tool Scratch. They have no access to personal files, network, other programs or windows. Agents can see installed Homebrew packages and the Mac model and chip. Writes can fill the disk. Inspect outputs before using them and avoid running them as programs."
 	hostGPUHelp             = "Grants Host Tools access to the GPU, shader compiler and hardware video encoding and decoding through Metal and VideoToolbox. Blender requires this access. Other tools can use the CPU."
 	allowedApplicationsHelp = "Select folders in /Applications that Host Tools may read and run. The Host Tool Wall hides unlisted applications, including whether they are installed. Xcode is optional. The command line tools work without it. Symlinks in /Applications are excluded."
-	hostMacNameHelp         = "Lets Host Tools read this Mac’s hostname. uname, Python’s platform module, numpy, Blender and Swift need it. The hostname often contains your name. You can change it in System Settings → Sharing."
+	hostMacNameHelp         = "Lets Host Tools read this Mac’s name. uname, Python’s platform module, numpy, Blender and Swift need it. This Mac’s name often contains your name. You can change it in System Settings → Sharing."
 )
 
 // What the Setup says of a sandbox's ACP Bridge: the words beside its
@@ -658,7 +688,7 @@ const (
 	acpBridgeHelp  = "ACP clients such as Zed can run agents in this Shared Folder. Install the agent and log in using a Terminal Session first. Claude Code and Codex also need claude-agent-acp and codex-acp respectively. Copy a command below and use it to start the agent from the client. Sessions outside this folder are refused. Agents cannot access client files, Mac terminals, client MCP servers or Mac paths outside the folder. No Pane shows these agents. Anything the client fetches or opens uses your Mac’s network directly. This folder contains agent-written files, including editor settings."
 )
 
-// packNote says, beside a pack's checkbox, what enabling it means.
+// packNote is the explanation behind a pack's info glyph.
 func packNote(m pack.Manifest) string {
 	return strings.TrimSpace(m.Description)
 }

@@ -1,7 +1,7 @@
 // Package palette holds the app's colors, as hexadecimal strings: a soft
 // dark theme modeled on Zed's One Dark. It imports nothing, so that the
-// dashboard, the window and the icon's generator all read one palette,
-// each making of a color what its own drawing needs.
+// dashboard, the window, the icon's generator and the Masthead's all read
+// one palette, each making of a color what its own drawing needs.
 package palette
 
 // The window, from back to front.
@@ -36,7 +36,7 @@ const (
 	Success  = "#a1c181"
 	Warning  = "#dec184"
 	Danger   = "#d97c81"
-	OnStatus = "#1b1f26"
+	OnStatus = AccentText
 	// Attention is the Attention mark: what needs the user, where it is
 	// not in sight. It is read on a panel and on the background, and
 	// OnStatus is text on it.
@@ -49,6 +49,6 @@ const (
 // with: black, red, green, yellow, blue, magenta, cyan and white, then
 // their bright kinds.
 var Terminal = [16]string{
-	"#3b414d", "#d97c81", "#a1c181", "#dec184", "#74ade8", "#bd84d5", "#6eb4bf", "#dce0e5",
+	Raised, Danger, Success, Warning, Accent, "#bd84d5", "#6eb4bf", Text,
 	"#6f7684", "#e0898d", "#b5d19a", "#e9d29f", "#93c1f0", "#c794dd", "#8ac7d1", "#fafbfc",
 }

@@ -8,12 +8,12 @@ import (
 	"zeolite/internal/sandbox"
 )
 
-// The parts of a sandbox's Setup that the tests name, as the form names
-// them; the field that holds its Shared Folder, and what its two
+// The sections of a sandbox's Setup that the tests name, as the form
+// names them; the field that holds its Shared Folder, and what its two
 // controls are called for whoever does not see them.
 const (
-	partNetwork         = "Network"
-	partSharedFolder    = "Shared Folder"
+	sectionNetwork      = "Network"
+	sectionSharedFolder = "Shared Folder"
 	sharedFolderField   = "Folder"
 	sharedFolderChoice  = "The sandbox's Shared Folder"
 	newSharedFolderName = "New Shared Folder's name"
@@ -61,7 +61,7 @@ func (v *sandboxView) setupView(c *ui.Context) {
 					ui.TextInput(c, &d.name).Grow(1)
 				})
 
-				ui.Fieldset(c, partNetwork, func() {
+				ui.Fieldset(c, sectionNetwork, func() {
 					v.networkCheck(c, row)
 					v.interfacesField(c, row)
 					ui.Field(c, "Probe URLs", func() {
@@ -89,27 +89,31 @@ func (v *sandboxView) setupView(c *ui.Context) {
 					ui.Field(c, "Requires", func() {
 						ui.Column(c).Gap(t.Space(2)).Children(func() {
 							for i, h := range d.conditions {
-								n := fmt.Sprint(i + 1)
+								if h.id == 0 {
+									d.nextCondition++
+									h.id = d.nextCondition
+								}
+								id, n := fmt.Sprint(h.id), fmt.Sprint(i+1)
 								row("", "", ui.Center, func() {
-									c.Key("condition-kind-" + n)
+									c.Key("condition-kind-" + id)
 									ui.Select(c, &h.kind, labelsOf(sandbox.HostConditionKinds, conditionLabels)).Width(fieldChoice)
-									c.Key("condition-value-" + n)
+									c.Key("condition-value-" + id)
 									ui.TextInput(c, &h.value).Placeholder("network name").Label("Host Condition " + n).Grow(1)
-									if glyphButton(c, "condition-remove-"+n, glyphRemove, "Remove Host Condition "+n).Clicked() {
+									if glyphButton(c, "condition-remove-"+id, glyphRemove, "Remove Host Condition "+n).Clicked() {
 										d.conditions = append(d.conditions[:i:i], d.conditions[i+1:]...)
 									}
 								})
 							}
 							row("Host Conditions", "The gate locks if any Host Condition is unmet or cannot be read.", ui.Center, func() {
 								if glyphButton(c, "condition-add", glyphAdd, "Add Host Condition").Clicked() {
-									d.conditions = append(d.conditions, &conditionDraft{kind: conditionLabels[sandbox.HostConditionKinds[0]]})
+									d.addCondition(conditionLabels[sandbox.HostConditionKinds[0]], "")
 								}
 							})
 						})
 					}).Error(errorOn(v.errs, sandbox.FieldHostConditions))
 				})
 
-				ui.Fieldset(c, partSharedFolder, func() {
+				ui.Fieldset(c, sectionSharedFolder, func() {
 					v.sharedFolderField(c, row)
 					// Host Tools run in the Shared Folder: they are
 					// offered once the sandbox is given one.
@@ -127,7 +131,7 @@ func (v *sandboxView) setupView(c *ui.Context) {
 									})
 									row("This Mac's name", hostMacNameHelp, ui.Center, func() {
 										c.Key("host-tools-name")
-										ui.Checkbox(c, &d.hostMacName, "Allow Mac hostname")
+										ui.Checkbox(c, &d.hostMacName, "Allow this Mac's name")
 									})
 									v.allowedApplicationRows(c, row)
 								}
@@ -146,9 +150,6 @@ func (v *sandboxView) setupView(c *ui.Context) {
 								if d.acpBridge {
 									row("", "", ui.Center, func() {
 										for _, agent := range sandbox.KnownAgents {
-											if len(agent.ACP) == 0 {
-												continue
-											}
 											if glyphButton(c, "acp-bridge-copy-"+agent.Executable, agentGlyphs[agent.Executable], copyCommandFor+agent.Title).Clicked() {
 												c.Services().WriteClipboard(v.d.backend.ACPBridgeCommand(v.id, agent.Executable))
 											}

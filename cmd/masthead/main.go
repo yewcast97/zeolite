@@ -19,7 +19,6 @@ import (
 	"image/gif"
 	"math"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -234,15 +233,6 @@ func main() {
 	}
 }
 
-// rgb reads a color of the palette.
-func rgb(hex string) color.NRGBA {
-	v, err := strconv.ParseUint(strings.TrimPrefix(hex, "#"), 16, 32)
-	if err != nil || len(hex) != 7 {
-		panic("masthead: " + hex + " is not a color of the palette")
-	}
-	return color.NRGBA{R: uint8(v >> 16), G: uint8(v >> 8), B: uint8(v), A: 255}
-}
-
 // lean is how many characters to the right a line of the name stands of
 // where its art has it: none for the lowest line, and one more for every
 // leanRows lines above it.
@@ -279,24 +269,17 @@ func grid(elapsed time.Duration) [][]byte {
 	word := nameLines()
 	columns := 2*marginColumns + cageColumns + gapColumns + len(word[0])
 	rows := 2*marginRows + cageRows
-	lines := make([][]byte, rows)
-	for row := range lines {
-		lines[row] = bytes.Repeat([]byte{' '}, columns)
-	}
 	// The cage: of two characters at one place, the nearer.
-	depth := make([]float64, columns*rows)
-	for i := range depth {
-		depth[i] = math.Inf(-1)
-	}
+	var buf cage.Buffer[byte]
+	buf.Reset(columns, rows, ' ')
 	at := cage.Grid{Column: marginColumns + cageColumns/2, Row: marginRows + cageRows/2, Unit: cageUnit}
 	at.Draw(elapsed, func(col, row int, d float64, char byte) {
-		if col < 0 || col >= columns || row < 0 || row >= rows {
-			return
-		}
-		if i := row*columns + col; d >= depth[i] {
-			lines[row][col], depth[i] = char, d
-		}
+		buf.Put(col, row, d, char)
 	})
+	lines := make([][]byte, rows)
+	for row := range lines {
+		lines[row] = buf.Cells[row*columns : (row+1)*columns]
+	}
 	// The name, in the middle of the Masthead's height.
 	top := (rows - len(word)) / 2
 	for row, line := range word {
@@ -314,11 +297,9 @@ const nameColumn = marginColumns + cageColumns + gapColumns
 // down.
 func tremble(col, row int, elapsed time.Duration) (dx, dy float64) {
 	// The character's own numbers, one after another, each from 0 to 1.
-	h := uint32(col)*73856093 ^ uint32(row)*19349663
+	h := cage.CellSeed(col, row)
 	own := func() float64 {
-		h ^= h >> 13
-		h *= 0x5bd1e995
-		h ^= h >> 15
+		h = cage.CellMix(h)
 		return float64(h%4096) / 4096
 	}
 	turn := 2 * math.Pi * float64(elapsed) / float64(cage.Again)
@@ -376,7 +357,7 @@ func masthead() ([]byte, error) {
 	}
 	// The colors: nothing, for what is outside the corners and what did
 	// not change, and then the shades from the ground to the characters.
-	ground, ink := rgb(palette.Background), rgb(palette.Accent)
+	ground, ink := chargrid.RGB(palette.Background), chargrid.RGB(palette.Accent)
 	colors := color.Palette{color.NRGBA{}}
 	for i := 0; i < shades; i++ {
 		mix := func(a, b uint8) uint8 { return uint8((int(a)*(shades-1-i) + int(b)*i) / (shades - 1)) }

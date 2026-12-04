@@ -20,9 +20,13 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/net/websocket"
 )
@@ -58,10 +62,13 @@ type Stream struct {
 	host string
 	tab  string
 
-	ws     *websocket.Conn
-	frames chan screencastFrame
-	done   chan struct{}
-	err    error
+	conn      io.ReadWriteCloser
+	ws        *websocket.Conn
+	closeOnce sync.Once
+	closeErr  error
+	frames    chan screencastFrame
+	done      chan struct{}
+	err       error
 
 	mu     sync.Mutex // guards writes and nextID
 	nextID int
@@ -100,6 +107,20 @@ const (
 	MaxFrameWidth  = 1280
 	MaxFrameHeight = 720
 	jpegQuality    = 70
+	// maxPayloadBytes bounds a single websocket frame from the browser:
+	// large enough for a 1 MiB JSON-escaped selection reply and an encoded
+	// screencast frame, small enough to keep a hostile browser from forcing
+	// unbounded allocations.
+	maxPayloadBytes = 8 << 20
+	// Bounds on HTTP responses and untrusted strings from the browser.
+	maxHeaderBytes     = 64 << 10
+	maxAskBodyBytes    = 1 << 20
+	maxListBytes       = 16 << 20
+	maxTabs            = 512
+	maxTabIDBytes      = 512
+	maxTabTitleBytes   = 1024
+	maxTabAddressBytes = 8 << 10
+	maxErrorRunes      = 256
 )
 
 // OpenCDP starts the screencast of one of the browser's Browser Tabs:
@@ -115,33 +136,40 @@ func OpenCDP(ctx context.Context, dial Dial, port int, tab string) (*Stream, err
 		return nil, err
 	}
 	if len(tabs) == 0 {
-		return nil, errors.New("the browser has no page open")
+		return nil, errors.New("the browser has no Browser Tab open")
 	}
-	page := tabs[0].ID
+	tabID := tabs[0].ID
 	if tab != "" {
 		// The ID goes into a path: it is one the browser listed, or none.
 		if !slices.ContainsFunc(tabs, func(t BrowserTab) bool { return t.ID == tab }) {
 			return nil, errors.New("the browser no longer has that Browser Tab")
 		}
-		page = tab
+		tabID = tab
 	}
 	conn, err := dial(ctx)
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	// The browser refuses hosts and origins that could be a web page's:
 	// both must be its own loopback address.
-	config, err := websocket.NewConfig("ws://"+host+"/devtools/page/"+page, "http://"+host)
+	config, err := websocket.NewConfig("ws://"+host+"/devtools/page/"+tabID, "http://"+host)
 	if err != nil {
+		stop()
 		conn.Close()
 		return nil, err
 	}
 	ws, err := websocket.NewClient(config, conn)
 	if err != nil {
+		stop()
 		conn.Close()
-		return nil, fmt.Errorf("connecting to the page: %w", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("connecting to the Browser Tab: %w", err)
 	}
-	s := &Stream{dial: dial, host: host, tab: page, ws: ws, frames: make(chan screencastFrame, 4), done: make(chan struct{}), asked: map[int]chan answer{}}
+	ws.MaxPayloadBytes = maxPayloadBytes
+	s := &Stream{dial: dial, host: host, tab: tabID, conn: conn, ws: ws, frames: make(chan screencastFrame, 4), done: make(chan struct{}), asked: map[int]chan answer{}}
 	go s.read()
 	err = s.send("Page.startScreencast", map[string]any{
 		"format":        "jpeg",
@@ -151,8 +179,16 @@ func OpenCDP(ctx context.Context, dial Dial, port int, tab string) (*Stream, err
 		"everyNthFrame": 1,
 	})
 	if err != nil {
+		stop()
 		s.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
+	}
+	if !stop() {
+		s.Close()
+		return nil, ctx.Err()
 	}
 	return s, nil
 }
@@ -228,8 +264,11 @@ func Address(typed string) string {
 	if typed == "" {
 		return ""
 	}
-	if scheme, _, found := strings.Cut(typed, ":"); found && (strings.Contains(typed, "://") || scheme == "about" || scheme == "data" || scheme == "view-source") {
-		return typed
+	if scheme, rest, found := strings.Cut(typed, ":"); found && validScheme(scheme) {
+		lower := strings.ToLower(scheme)
+		if strings.HasPrefix(rest, "//") || lower == "about" || lower == "data" || lower == "view-source" {
+			return typed
+		}
 	}
 	host := typed
 	if i := strings.IndexAny(host, "/?#"); i >= 0 {
@@ -273,17 +312,17 @@ func NewTab(ctx context.Context, dial Dial, port int, address string) (string, e
 		return "", err
 	}
 	if opened.TargetID == "" {
-		return "", errors.New("the browser returned no tab")
+		return "", errors.New("the browser returned no Browser Tab")
 	}
 	return opened.TargetID, nil
 }
 
 // browserSocket is the path under which a browser's own websocket is
-// reached, which is no page's: what the browser says of itself names it.
+// reached, which is no Browser Tab's: what the browser says of itself names it.
 const browserSocket = "/devtools/browser/"
 
 // commandBrowser has the browser itself do one command, which is no
-// page's to do, on a connection of its own, and reads the browser's
+// Browser Tab's to do, on a connection of its own, and reads the browser's
 // answer into result. It waits for the answer as long as ctx lasts.
 func commandBrowser(ctx context.Context, dial Dial, host, method string, params, result any) error {
 	var version struct {
@@ -313,6 +352,7 @@ func commandBrowser(ctx context.Context, dial Dial, host, method string, params,
 	if err != nil {
 		return fmt.Errorf("connecting to the browser: %w", err)
 	}
+	ws.MaxPayloadBytes = maxPayloadBytes
 	const id = 1
 	if err := websocket.JSON.Send(ws, map[string]any{"id": id, "method": method, "params": params}); err != nil {
 		return err
@@ -333,7 +373,7 @@ func commandBrowser(ctx context.Context, dial Dial, host, method string, params,
 			continue
 		}
 		if msg.Error != nil {
-			return fmt.Errorf("%s: %s", method, msg.Error.Message)
+			return fmt.Errorf("%s: %s", method, shortError(msg.Error.Message))
 		}
 		return json.Unmarshal(msg.Result, result)
 	}
@@ -348,25 +388,64 @@ type target struct {
 	URL   string `json:"url"`
 }
 
-// browserTabs lists the browser's pages.
+// browserTabs lists the browser's Browser Tabs, streaming the JSON so
+// one oversized URL or title does not break listing the rest.
 func browserTabs(ctx context.Context, dial Dial, host string) ([]BrowserTab, error) {
 	var targets []target
-	if err := askBrowser(ctx, dial, host, http.MethodGet, "/json/list", &targets); err != nil {
-		return nil, fmt.Errorf("asking the browser for its pages: %w", err)
+	err := fetchBrowser(ctx, dial, host, http.MethodGet, "/json/list", maxListBytes, func(r io.Reader) error {
+		var decErr error
+		targets, decErr = decodeTargets(r)
+		return decErr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("asking the browser for its Browser Tabs: %w", err)
 	}
 	var tabs []BrowserTab
 	for _, t := range targets {
 		if t.Type == "page" {
-			tabs = append(tabs, BrowserTab{ID: t.ID, Title: t.Title, Address: t.URL})
+			tabs = append(tabs, BrowserTab{ID: t.ID, Title: cleanTitle(t.Title), Address: t.URL})
 		}
 	}
 	return tabs, nil
 }
 
 // askBrowser asks the browser over HTTP, as the protocol has it for what
-// is no page's own, on a connection of its own, and reads its answer
-// into result, where there is one: what it says in words is not kept.
+// is no Browser Tab's own, on a connection of its own, and reads its
+// answer into result, where there is one: what it says in words is not
+// kept.
 func askBrowser(ctx context.Context, dial Dial, host, method, path string, result any) error {
+	return fetchBrowser(ctx, dial, host, method, path, maxAskBodyBytes, func(r io.Reader) error {
+		body, err := io.ReadAll(io.LimitReader(r, maxAskBodyBytes))
+		if err != nil {
+			return err
+		}
+		if result == nil {
+			return nil
+		}
+		return json.Unmarshal(body, result)
+	})
+}
+
+// capReader bounds bytes read from r across the HTTP headers and body,
+// allowing the caller to raise the budget once headers are parsed.
+type capReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.r.Read(p)
+	c.left -= int64(n)
+	return n, err
+}
+
+func fetchBrowser(ctx context.Context, dial Dial, host, method, path string, maxBody int64, parse func(io.Reader) error) error {
 	conn, err := dial(ctx)
 	if err != nil {
 		return err
@@ -383,22 +462,24 @@ func askBrowser(ctx context.Context, dial Dial, host, method, path string, resul
 	if err := req.Write(conn); err != nil {
 		return err
 	}
-	res, err := http.ReadResponse(bufio.NewReader(conn), req)
+	limited := &capReader{r: conn, left: maxHeaderBytes}
+	res, err := http.ReadResponse(bufio.NewReader(limited), req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	defer res.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return err
-	}
+	limited.left += maxBody
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("the browser answered %s: %s", res.Status, strings.TrimSpace(string(body)))
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<10))
+		return fmt.Errorf("the browser answered %s: %s", res.Status, shortError(string(body)))
 	}
-	if result == nil {
+	if parse == nil {
 		return nil
 	}
-	return json.Unmarshal(body, result)
+	return parse(io.LimitReader(res.Body, maxBody))
 }
 
 // send sends a command. Its answer is not waited for: most commands here
@@ -438,7 +519,7 @@ func (s *Stream) ask(ctx context.Context, method string, params, result any) err
 	select {
 	case a := <-to:
 		if a.Error != nil {
-			return fmt.Errorf("%s: %s", method, a.Error.Message)
+			return fmt.Errorf("%s: %s", method, shortError(a.Error.Message))
 		}
 		return json.Unmarshal(a.Result, result)
 	case <-s.done:
@@ -466,9 +547,13 @@ func (s *Stream) read() {
 			// holds the one answer a command has.
 			s.asking.Lock()
 			to := s.asked[msg.ID]
+			delete(s.asked, msg.ID)
 			s.asking.Unlock()
 			if to != nil {
-				to <- msg.answer
+				select {
+				case to <- msg.answer:
+				default:
+				}
 			}
 			continue
 		}
@@ -512,18 +597,44 @@ func (s *Stream) Next(ctx context.Context) (Frame, error) {
 	for {
 		select {
 		case f := <-s.frames:
-			s.unacked = f.SessionID
+			ackNow := func() error {
+				if f.SessionID == 0 {
+					return nil
+				}
+				return s.send("Page.screencastFrameAck", map[string]any{"sessionId": f.SessionID})
+			}
 			data, err := base64.StdEncoding.DecodeString(f.Data)
 			if err != nil {
+				if err := ackNow(); err != nil {
+					return Frame{}, err
+				}
+				continue
+			}
+			cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+			if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > MaxFrameWidth || cfg.Height > MaxFrameHeight {
+				if err := ackNow(); err != nil {
+					return Frame{}, err
+				}
 				continue
 			}
 			img, err := jpeg.Decode(bytes.NewReader(data))
 			if err != nil {
+				if err := ackNow(); err != nil {
+					return Frame{}, err
+				}
 				continue
 			}
+			bounds := img.Bounds()
+			if bounds.Dx() <= 0 || bounds.Dy() <= 0 || bounds.Dx() > MaxFrameWidth || bounds.Dy() > MaxFrameHeight {
+				if err := ackNow(); err != nil {
+					return Frame{}, err
+				}
+				continue
+			}
+			s.unacked = f.SessionID
 			frame := Frame{Image: img, PageWidth: f.Metadata.DeviceWidth, PageHeight: f.Metadata.DeviceHeight}
 			if frame.PageWidth <= 0 || frame.PageHeight <= 0 {
-				frame.PageWidth, frame.PageHeight = float64(img.Bounds().Dx()), float64(img.Bounds().Dy())
+				frame.PageWidth, frame.PageHeight = float64(bounds.Dx()), float64(bounds.Dy())
 			}
 			return frame, nil
 		case <-s.done:
@@ -534,5 +645,444 @@ func (s *Stream) Next(ctx context.Context) (Frame, error) {
 	}
 }
 
-// Close ends the stream.
-func (s *Stream) Close() error { return s.ws.Close() }
+// Close ends the stream immediately without waiting behind a blocked
+// write on the websocket connection.
+func (s *Stream) Close() error {
+	s.closeOnce.Do(func() {
+		if s.conn != nil {
+			s.closeErr = s.conn.Close()
+		} else if s.ws != nil {
+			s.closeErr = s.ws.Close()
+		}
+	})
+	return s.closeErr
+}
+
+// validScheme reports whether s is a syntactically valid RFC 3986 URI scheme.
+func validScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		letter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if i == 0 {
+			if !letter {
+				return false
+			}
+			continue
+		}
+		digit := c >= '0' && c <= '9'
+		if !letter && !digit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// isBidiControl reports whether r is a Unicode directional formatting code point.
+func isBidiControl(r rune) bool {
+	return r == 0x061C || r == 0x200E || r == 0x200F ||
+		(r >= 0x202A && r <= 0x202E) ||
+		(r >= 0x2066 && r <= 0x2069)
+}
+
+// cleanTitle removes control and bidirectional formatting characters from a
+// Browser Tab title.
+func cleanTitle(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case unicode.IsControl(r) || isBidiControl(r):
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// shortError bounds and sanitizes an untrusted error message from the browser.
+func shortError(s string) string {
+	clean := cleanTitle(s)
+	runes := []rune(clean)
+	if len(runes) > maxErrorRunes {
+		return string(runes[:maxErrorRunes]) + "…"
+	}
+	return clean
+}
+
+// decodeTargets streams a /json/list array of target objects, bounding
+// each string field in memory while skipping excess bytes so one large
+// URL or unknown field never breaks listing other Browser Tabs.
+func decodeTargets(r io.Reader) ([]target, error) {
+	br := bufio.NewReader(r)
+	if err := expectByte(br, '['); err != nil {
+		return nil, err
+	}
+	if ok, err := tryByte(br, ']'); err != nil {
+		return nil, err
+	} else if ok {
+		return nil, nil
+	}
+	var out []target
+	for {
+		if len(out) >= maxTabs {
+			if err := skipJSONValue(br, 0); err != nil {
+				return nil, err
+			}
+		} else {
+			t, keep, err := readTargetObject(br)
+			if err != nil {
+				return nil, err
+			}
+			if keep {
+				out = append(out, t)
+			}
+		}
+		b, err := nextNonWS(br)
+		if err != nil {
+			return nil, err
+		}
+		if b == ']' {
+			return out, nil
+		}
+		if b != ',' {
+			return nil, fmt.Errorf("unexpected %q in target list", b)
+		}
+	}
+}
+
+func readTargetObject(br *bufio.Reader) (target, bool, error) {
+	if err := expectByte(br, '{'); err != nil {
+		return target{}, false, err
+	}
+	var t target
+	idTruncated := false
+	if ok, err := tryByte(br, '}'); err != nil {
+		return target{}, false, err
+	} else if ok {
+		return t, true, nil
+	}
+	for {
+		key, keyTrunc, err := readJSONString(br, 64)
+		if err != nil {
+			return target{}, false, err
+		}
+		if err := expectByte(br, ':'); err != nil {
+			return target{}, false, err
+		}
+		peek, err := peekNonWS(br)
+		if err != nil {
+			return target{}, false, err
+		}
+		if !keyTrunc && peek == '"' {
+			switch key {
+			case "id":
+				var trunc bool
+				t.ID, trunc, err = readJSONString(br, maxTabIDBytes)
+				idTruncated = idTruncated || trunc
+			case "type":
+				t.Type, _, err = readJSONString(br, 64)
+			case "title":
+				t.Title, _, err = readJSONString(br, maxTabTitleBytes)
+			case "url":
+				t.URL, _, err = readJSONString(br, maxTabAddressBytes)
+			default:
+				_, _, err = readJSONString(br, 0)
+			}
+		} else {
+			err = skipJSONValue(br, 0)
+		}
+		if err != nil {
+			return target{}, false, err
+		}
+		b, err := nextNonWS(br)
+		if err != nil {
+			return target{}, false, err
+		}
+		if b == '}' {
+			return t, !idTruncated, nil
+		}
+		if b != ',' {
+			return target{}, false, fmt.Errorf("unexpected %q in target object", b)
+		}
+	}
+}
+
+func skipJSONWS(br *bufio.Reader) error {
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return err
+		}
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			return br.UnreadByte()
+		}
+	}
+}
+
+func peekNonWS(br *bufio.Reader) (byte, error) {
+	if err := skipJSONWS(br); err != nil {
+		return 0, err
+	}
+	b, err := br.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	return b, br.UnreadByte()
+}
+
+func nextNonWS(br *bufio.Reader) (byte, error) {
+	if err := skipJSONWS(br); err != nil {
+		return 0, err
+	}
+	return br.ReadByte()
+}
+
+func expectByte(br *bufio.Reader, want byte) error {
+	b, err := nextNonWS(br)
+	if err != nil {
+		return err
+	}
+	if b != want {
+		return fmt.Errorf("expected %q, got %q", want, b)
+	}
+	return nil
+}
+
+func tryByte(br *bufio.Reader, want byte) (bool, error) {
+	b, err := peekNonWS(br)
+	if err != nil {
+		return false, err
+	}
+	if b != want {
+		return false, nil
+	}
+	_, err = br.ReadByte()
+	return true, err
+}
+
+func readJSONString(br *bufio.Reader, limit int) (string, bool, error) {
+	if err := expectByte(br, '"'); err != nil {
+		return "", false, err
+	}
+	var out strings.Builder
+	truncated := false
+	writeRune := func(r rune) {
+		if limit == 0 || truncated {
+			truncated = true
+			return
+		}
+		n := utf8.RuneLen(r)
+		if n < 0 {
+			r = unicode.ReplacementChar
+			n = utf8.RuneLen(r)
+		}
+		if out.Len()+n > limit {
+			truncated = true
+			return
+		}
+		out.WriteRune(r)
+	}
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return "", false, err
+		}
+		if b == '"' {
+			return out.String(), truncated, nil
+		}
+		if b < 0x20 {
+			return "", false, errors.New("control character in JSON string")
+		}
+		if b == '\\' {
+			esc, err := br.ReadByte()
+			if err != nil {
+				return "", false, err
+			}
+			switch esc {
+			case '"', '\\', '/':
+				writeRune(rune(esc))
+			case 'b':
+				writeRune('\b')
+			case 'f':
+				writeRune('\f')
+			case 'n':
+				writeRune('\n')
+			case 'r':
+				writeRune('\r')
+			case 't':
+				writeRune('\t')
+			case 'u':
+				r, err := readHex4(br)
+				if err != nil {
+					return "", false, err
+				}
+				if r >= 0xD800 && r <= 0xDBFF {
+					next, err := br.Peek(2)
+					if err == nil && next[0] == '\\' && next[1] == 'u' {
+						br.Discard(2)
+						r2, err := readHex4(br)
+						if err != nil {
+							return "", false, err
+						}
+						if r2 >= 0xDC00 && r2 <= 0xDFFF {
+							r = utf16.DecodeRune(r, r2)
+						} else {
+							writeRune(unicode.ReplacementChar)
+							r = r2
+						}
+					} else {
+						r = unicode.ReplacementChar
+					}
+				} else if r >= 0xDC00 && r <= 0xDFFF {
+					r = unicode.ReplacementChar
+				}
+				writeRune(r)
+			default:
+				return "", false, fmt.Errorf("invalid JSON escape \\%c", esc)
+			}
+			continue
+		}
+		if b < utf8.RuneSelf {
+			if limit == 0 || truncated {
+				truncated = true
+			} else if out.Len()+1 > limit {
+				truncated = true
+			} else {
+				out.WriteByte(b)
+			}
+			continue
+		}
+		if err := br.UnreadByte(); err != nil {
+			return "", false, err
+		}
+		r, _, err := br.ReadRune()
+		if err != nil {
+			return "", false, err
+		}
+		writeRune(r)
+	}
+}
+
+func readHex4(br *bufio.Reader) (rune, error) {
+	var buf [4]byte
+	if _, err := io.ReadFull(br, buf[:]); err != nil {
+		return 0, err
+	}
+	v, err := strconv.ParseUint(string(buf[:]), 16, 16)
+	if err != nil {
+		return 0, err
+	}
+	return rune(v), nil
+}
+
+func skipJSONValue(br *bufio.Reader, depth int) error {
+	if depth > 32 {
+		return errors.New("JSON nesting too deep")
+	}
+	b, err := peekNonWS(br)
+	if err != nil {
+		return err
+	}
+	switch b {
+	case '"':
+		_, _, err := readJSONString(br, 0)
+		return err
+	case '{':
+		br.ReadByte()
+		if ok, err := tryByte(br, '}'); err != nil || ok {
+			return err
+		}
+		for {
+			if _, _, err := readJSONString(br, 0); err != nil {
+				return err
+			}
+			if err := expectByte(br, ':'); err != nil {
+				return err
+			}
+			if err := skipJSONValue(br, depth+1); err != nil {
+				return err
+			}
+			next, err := nextNonWS(br)
+			if err != nil {
+				return err
+			}
+			if next == '}' {
+				return nil
+			}
+			if next != ',' {
+				return fmt.Errorf("unexpected %q in JSON object", next)
+			}
+		}
+	case '[':
+		br.ReadByte()
+		if ok, err := tryByte(br, ']'); err != nil || ok {
+			return err
+		}
+		for {
+			if err := skipJSONValue(br, depth+1); err != nil {
+				return err
+			}
+			next, err := nextNonWS(br)
+			if err != nil {
+				return err
+			}
+			if next == ']' {
+				return nil
+			}
+			if next != ',' {
+				return fmt.Errorf("unexpected %q in JSON array", next)
+			}
+		}
+	case 't':
+		return expectLiteral(br, "true")
+	case 'f':
+		return expectLiteral(br, "false")
+	case 'n':
+		return expectLiteral(br, "null")
+	default:
+		if b == '-' || (b >= '0' && b <= '9') {
+			return skipJSONNumber(br)
+		}
+		return fmt.Errorf("unexpected %q in JSON value", b)
+	}
+}
+
+func expectLiteral(br *bufio.Reader, lit string) error {
+	buf := make([]byte, len(lit))
+	if _, err := io.ReadFull(br, buf); err != nil {
+		return err
+	}
+	if string(buf) != lit {
+		return fmt.Errorf("expected %s, got %q", lit, string(buf))
+	}
+	return nil
+}
+
+func skipJSONNumber(br *bufio.Reader) error {
+	read := 0
+	for {
+		b, err := br.ReadByte()
+		if err == io.EOF {
+			if read == 0 {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E' {
+			read++
+			continue
+		}
+		if read == 0 {
+			return fmt.Errorf("unexpected %q in JSON number", b)
+		}
+		return br.UnreadByte()
+	}
+}

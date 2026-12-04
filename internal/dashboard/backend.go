@@ -32,7 +32,7 @@ type Backend interface {
 	Stop(sandboxID string)
 	// RemoveHome deletes a sandbox's Home, and everything in it, from
 	// the VM. It refuses while the sandbox is starting or running, and
-	// it is no error for there to be none. Where the runtime does not
+	// it is no error for there to be none. Where the VM does not
 	// answer it is an error: the Home may be there.
 	RemoveHome(sandboxID string) error
 	// RemoveHostToolScratch deletes a sandbox's Host Tool Scratch from

@@ -6,12 +6,13 @@ import (
 	"zeolite/internal/sandbox"
 )
 
-// agentTitle is what the app calls the agent of an Agent Executable.
+// agentTitle is what the app calls the agent of a known Agent Executable,
+// or empty if unknown.
 func agentTitle(executable string) string {
 	if a, known := sandbox.KnownAgent(executable); known {
 		return a.Title
 	}
-	return executable
+	return ""
 }
 
 // glyphsView is the row of the Agent Sessions' glyphs in the Header,
@@ -77,10 +78,7 @@ func (v *sandboxView) sessionGlyphView(c *ui.Context, s *session) ui.Element {
 	case b.Hovered():
 		b.Background(t.SurfaceHover)
 	}
-	g, known := agentGlyphs[s.agent]
-	if !known {
-		g = glyphInfo
-	}
+	g := agentGlyphs[s.agent]
 	color := t.Text
 	if v.paneOf(s) == nil {
 		color = t.TextMuted

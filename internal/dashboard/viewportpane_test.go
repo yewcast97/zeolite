@@ -1,10 +1,14 @@
 package dashboard
 
 import (
+	"context"
+	"errors"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -132,7 +136,7 @@ func TestAPaneShowsABrowserInTheSessionsPlace(t *testing.T) {
 	shells := len(h.backend.opened())
 	h.click("New Session in Pane 1")
 	h.settle("a login shell in the browser's place", func() bool {
-		return v.panes[0].viewport == nil && v.panes[0].session != nil && len(h.backend.opened()) == shells+1
+		return v.panes[0].viewport == nil && v.panes[0].session != nil && len(h.backend.opened()) == shells+1 && closed(first)
 	})
 	if !closed(first) || h.says(viewport1) || !h.says(showBrowser1) {
 		t.Fatalf("with a terminal again the stream is closed: %v: %q", closed(first), h.tt.Texts())
@@ -156,7 +160,7 @@ func TestAPaneShowsABrowserInTheSessionsPlace(t *testing.T) {
 	// Its glyph dropped on the Pane shows the session there again: the
 	// Viewport is closed, and its Browser Tab stays.
 	h.drag("Claude Code, Hidden", "Pane 1 of Research")
-	h.settle("the session in its Pane again", func() bool { return v.panes[0].session != nil && v.panes[0].viewport == nil })
+	h.settle("the session in its Pane again", func() bool { return v.panes[0].session != nil && v.panes[0].viewport == nil && closed(second) })
 	if _, over := agent.state(); over || !closed(second) || h.says(viewport1) || !h.says("Claude Code, in Pane 1") {
 		t.Fatalf("after its glyph was dropped on the browser's Pane the session is closed: %v, the stream: %v", over, closed(second))
 	}
@@ -175,7 +179,7 @@ func TestAPaneShowsABrowserInTheSessionsPlace(t *testing.T) {
 
 	// Close Pane closes the stream, and leaves the Browser Tab.
 	h.click("Close Pane 1")
-	h.settle("the Pane to close", func() bool { return len(v.panes) == 1 })
+	h.settle("the Pane to close", func() bool { return len(v.panes) == 1 && closed(third) })
 	if !closed(third) {
 		t.Error("the stream of a Pane that closed stays open")
 	}
@@ -414,9 +418,9 @@ func TestAPaneThatShowsABrowserKeepsItsSize(t *testing.T) {
 	// The divider further out, between Pane 1 and the two beside it:
 	// dragged right, it stops where the browser's Pane is 480 wide, and
 	// dragged left, where the terminal has what a divider leaves it.
-	one, two := h.paneAt(0), h.paneAt(1)
+	one := h.paneAt(0)
 	h.dragDivider(one.X+one.W, 450, 1270, 450, kept)
-	if two = h.paneAt(1); !just(two.W, viewportMinWidth) || !just(h.paneAt(2).W, viewportMinWidth) {
+	if two := h.paneAt(1); !just(two.W, viewportMinWidth) || !just(h.paneAt(2).W, viewportMinWidth) {
 		t.Errorf("with the outer divider dragged to the right edge the browser's Pane is %v wide, want %v", two.W, float32(viewportMinWidth))
 	}
 	one = h.paneAt(0)
@@ -428,7 +432,7 @@ func TestAPaneThatShowsABrowserKeepsItsSize(t *testing.T) {
 	// Its own divider, under it: dragged up, it stops where the browser's
 	// Pane is 340 high, and dragged down, where the terminal under it has
 	// what a divider leaves it.
-	two = h.paneAt(1)
+	two := h.paneAt(1)
 	h.dragDivider(two.X+two.W/2, two.Y+two.H, two.X+two.W/2, 2, kept)
 	if two = h.paneAt(1); !just(two.H, viewportMinHeight) {
 		t.Errorf("with its own divider dragged to the top the browser's Pane is %v high, want %v", two.H, float32(viewportMinHeight))
@@ -617,8 +621,8 @@ func TestAViewportSaysThatItsBrowserTabIsBehind(t *testing.T) {
 	h.tt.ClickAt(box.X+box.W/2, box.Y+box.H/2)
 	h.settle("the Browser Tab to be brought forward", func() bool { return stream.sawInput("front") && !h.tt.HasText(behindSays) })
 	for _, input := range stream.inputsSince(inputs) {
-		if strings.HasPrefix(input, "mousePressed") {
-			t.Errorf("the press that brought the Browser Tab forward reached its page: %q", stream.inputsSince(inputs))
+		if strings.HasPrefix(input, "mousePressed") || strings.HasPrefix(input, "mouseReleased") {
+			t.Errorf("the click that brought the Browser Tab forward reached its page: %q", stream.inputsSince(inputs))
 		}
 	}
 	asked := stream.timesAsked()
@@ -644,4 +648,415 @@ func TestAnInactiveTabCanBeBroughtForwardBeforeItsFirstFrame(t *testing.T) {
 	}
 	h.tt.ClickAt(box.X+box.W/2, box.Y+box.H/2)
 	h.settle("the tab's first frame", func() bool { return vp.bitmap != nil && !h.tt.HasText(behindSays) })
+}
+
+// Listing errors surface in a choosing Viewport so it does not stay
+// stuck on "Connecting to…" forever, and Try Again recovers once listing
+// succeeds.
+func TestBrowserListingErrorShowsInViewportAndRecovers(t *testing.T) {
+	h, _, _ := browsing(t, 1280, 900, homeTab)
+	h.backend.mu.Lock()
+	h.backend.tabsErr = errors.New("browser port closed")
+	h.backend.mu.Unlock()
+	vp := h.showBrowser(0)
+	h.settle("the listing error to appear", func() bool {
+		return h.tt.HasText("Could not list Browser Tabs: browser port closed") && h.tt.HasText("Try Again")
+	})
+	h.backend.mu.Lock()
+	h.backend.tabsErr = nil
+	h.backend.mu.Unlock()
+	h.click("Try Again")
+	h.settle("the Viewport to recover after Try Again", func() bool {
+		return vp.bitmap != nil && vp.tab == homeTab.ID && vp.err == ""
+	})
+}
+
+// Command-clicking a web link copies it without mutating the pane tree
+// when the browser daemon is not ready or sandbox memory is nearly full.
+func TestOpenLinkFallsBackToClipboardWhenBrowserUnavailableOrMemoryFull(t *testing.T) {
+	browser := browserPack(t)
+	cfg := gated("s1", "Research")
+	cfg.Packs = []string{browser.Name}
+	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h.tt.SetSize(1280, 900)
+	h.backend.browse(homeTab)
+	v := h.d.view("s1")
+	v.running = cfg
+	h.runs("s1")
+
+	const link = "https://example.com/sign-in"
+	// Browser daemon not ready yet: copy link, keep single pane.
+	h.tt.SetClipboard("")
+	v.panes[0].session.openLink(link)
+	h.tt.Frame()
+	if len(v.panes) != 1 || v.panes[0].viewport != nil || h.tt.Clipboard() != link || len(h.backend.linksOpened()) != 0 {
+		t.Fatalf("while daemon not ready: panes=%d clip=%q links=%v", len(v.panes), h.tt.Clipboard(), h.backend.linksOpened())
+	}
+
+	// Browser ready, but memory is at 85%: copy link, keep single pane.
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{
+		Daemons:     []sandbox.DaemonState{{Pack: browser.Name, Ready: true}},
+		MemoryUsed:  85 << 20,
+		MemoryLimit: 100 << 20,
+	}})
+	h.tt.Frame()
+	h.tt.SetClipboard("")
+	v.panes[0].session.openLink(link)
+	h.tt.Frame()
+	if len(v.panes) != 1 || v.panes[0].viewport != nil || h.tt.Clipboard() != link || len(h.backend.linksOpened()) != 0 {
+		t.Fatalf("while memory nearly full: panes=%d clip=%q links=%v", len(v.panes), h.tt.Clipboard(), h.backend.linksOpened())
+	}
+}
+
+// Closing a Viewport does not block the UI thread if stream.Close blocks,
+// and an OpenViewport canceled before d.update closes its stream off-thread
+// even if d.update never runs.
+func TestViewportCloseRunsOffTheMainThreadAndClosesCanceledOpens(t *testing.T) {
+	unblockClose := make(chan struct{})
+	closeEntered := make(chan struct{})
+	openStarted := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	var canceledStream *blockingCloseStream
+	var mu sync.Mutex
+	var openCount int
+
+	browser := browserPack(t)
+	cfg := gated("s1", "Research")
+	cfg.Packs = []string{browser.Name}
+	base := &fakeBackend{
+		packs:       []pack.Manifest{browser},
+		runtime:     Runtime{SharedFolderRoot: "/Users/Shared/zeolite/shared.noindex"},
+		browserTabs: []viewport.BrowserTab{homeTab},
+	}
+	b := &viewportHookBackend{
+		fakeBackend: base,
+		openViewport: func(id string, p pack.Manifest, tab string) (ViewportStream, error) {
+			mu.Lock()
+			openCount++
+			n := openCount
+			mu.Unlock()
+			s := &blockingCloseStream{
+				fakeStream: &fakeStream{closed: make(chan struct{}), tab: homeTab.ID, backend: base},
+			}
+			if n == 1 {
+				s.onClose = func() {
+					close(closeEntered)
+					<-unblockClose
+				}
+				return s, nil
+			}
+			close(openStarted)
+			<-releaseOpen
+			mu.Lock()
+			canceledStream = s
+			mu.Unlock()
+			return s, nil
+		},
+	}
+
+	queue := make(chan func(), 256)
+	d := New(b, []sandbox.Config{cfg}, func(fn func()) { queue <- fn }, func(int, int) {})
+	tt := ui.NewTester(d.View, 1280, 900)
+	drain := func() {
+		for {
+			select {
+			case fn := <-queue:
+				fn()
+			default:
+				tt.Frame()
+				return
+			}
+		}
+	}
+	v := d.view("s1")
+	v.running = cfg
+	d.Apply(sandbox.Update{SandboxID: "s1", Status: &open})
+	d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Daemons: []sandbox.DaemonState{{Pack: browser.Name, Ready: true}}}})
+	drain()
+
+	// 1. Open a Viewport whose Close blocks; verify vp.close() returns immediately.
+	vp := v.newViewport(v.panes[0], browser)
+	vp.tab = homeTab.ID
+	vp.open()
+	deadline := time.Now().Add(3 * time.Second)
+	for vp.stream == nil && time.Now().Before(deadline) {
+		drain()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if vp.stream == nil {
+		t.Fatal("first Viewport Stream never opened")
+	}
+	doneClose := make(chan struct{})
+	go func() {
+		vp.close()
+		close(doneClose)
+	}()
+	select {
+	case <-doneClose:
+	case <-time.After(time.Second):
+		t.Fatal("vp.close() blocked waiting for stream.Close()")
+	}
+	select {
+	case <-closeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("stream.Close() was not started off-thread")
+	}
+	close(unblockClose)
+
+	// 2. Start a second OpenViewport, cancel via vp.close() BEFORE OpenViewport
+	// returns, and do NOT drain d.update: the stream must still be closed.
+	vp.tab = homeTab.ID
+	vp.open()
+	<-openStarted
+	vp.close()
+	close(releaseOpen)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		cs := canceledStream
+		mu.Unlock()
+		if cs != nil {
+			select {
+			case <-cs.closed:
+				d.Close()
+				return
+			default:
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	d.Close()
+	t.Fatal("canceled OpenViewport stream was not closed off-thread without d.update")
+}
+
+type blockingCloseStream struct {
+	*fakeStream
+	onClose func()
+}
+
+func (s *blockingCloseStream) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
+	return s.fakeStream.Close()
+}
+
+type viewportHookBackend struct {
+	*fakeBackend
+	openViewport   func(string, pack.Manifest, string) (ViewportStream, error)
+	openBrowserTab func(string, pack.Manifest, string) (string, error)
+}
+
+func (b *viewportHookBackend) OpenViewport(id string, p pack.Manifest, tab string) (ViewportStream, error) {
+	if b.openViewport != nil {
+		return b.openViewport(id, p, tab)
+	}
+	return b.fakeBackend.OpenViewport(id, p, tab)
+}
+
+func (b *viewportHookBackend) OpenBrowserTab(id string, p pack.Manifest, address string) (string, error) {
+	if b.openBrowserTab != nil {
+		return b.openBrowserTab(id, p, address)
+	}
+	return b.fakeBackend.OpenBrowserTab(id, p, address)
+}
+
+// Even if another Viewport claims a newly opened Browser Tab from a listing
+// while openTab is in flight, no two Viewports end up showing the same tab.
+func TestOpenTabDoesNotDuplicateATabClaimedDuringListing(t *testing.T) {
+	h, v, browser := browsing(t, 1600, 1000, homeTab)
+	h.another(beside(0))
+	one := h.showBrowser(0)
+	h.settle("first Viewport on homeTab", func() bool { return one.tab == homeTab.ID && one.stream != nil })
+
+	// Add the new tab to the browser's list before OpenBrowserTab returns,
+	// letting a second Viewport list and claim it first.
+	tabAdded := make(chan struct{})
+	releaseOpenTab := make(chan struct{})
+	var hookOnce sync.Once
+	h.backend.mu.Lock()
+	h.backend.openTabPause = func() {
+		hookOnce.Do(func() {
+			close(tabAdded)
+			<-releaseOpenTab
+		})
+	}
+	h.backend.mu.Unlock()
+
+	one.openTab("https://example.org/new", false, nil)
+	<-tabAdded
+	one.b.hurry()
+	h.settle("listing sees link1 before Pane 2 chooses", func() bool {
+		return slices.ContainsFunc(one.b.tabs, func(tab viewport.BrowserTab) bool { return tab.ID == "link1" })
+	})
+	two := h.showBrowser(1)
+	h.settle("second Viewport claims link1 from listing", func() bool { return two.tab == "link1" })
+	close(releaseOpenTab)
+	h.settle("both Viewports settle on distinct Browser Tabs", func() bool {
+		return one.tab == "link1" && two.tab == homeTab.ID && !one.choosing && !two.choosing
+	})
+	_ = browser
+	if one.tab == two.tab {
+		t.Fatalf("both Viewports show the same Browser Tab %q", one.tab)
+	}
+	if len(v.panes) != 2 {
+		t.Fatalf("panes = %d, want 2", len(v.panes))
+	}
+}
+
+// Attention marks raised while the window is hidden or inactive stay until
+// the window is visible and active again.
+func TestAttentionMarkIsNotClearedWhileWindowHiddenOrInactive(t *testing.T) {
+	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
+	h.runs("s1")
+	v := h.d.view("s1")
+
+	// Window hidden: a raised hand is not cleared by building frames.
+	h.tt.SetWindowHidden(true)
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Hand: &sandbox.Hand{Session: v.panes[0].session.id}})
+	h.tt.Frame()
+	if !v.panes[0].session.attention || h.marks() != 1 {
+		t.Fatalf("attention cleared while window hidden: attention=%v marks=%d", v.panes[0].session.attention, h.marks())
+	}
+	h.tt.SetWindowHidden(false)
+	h.tt.Frame()
+	if v.panes[0].session.attention || h.marks() != 0 {
+		t.Fatalf("attention stayed after window shown: attention=%v marks=%d", v.panes[0].session.attention, h.marks())
+	}
+
+	// Window inactive: a raised hand is not cleared by building frames.
+	h.tt.SetWindowActive(false)
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Hand: &sandbox.Hand{Session: v.panes[0].session.id}})
+	h.tt.Frame()
+	if !v.panes[0].session.attention || h.marks() != 1 {
+		t.Fatalf("attention cleared while window inactive: attention=%v marks=%d", v.panes[0].session.attention, h.marks())
+	}
+	h.tt.SetWindowActive(true)
+	h.tt.Frame()
+	if v.panes[0].session.attention || h.marks() != 0 {
+		t.Fatalf("attention stayed after window activated: attention=%v marks=%d", v.panes[0].session.attention, h.marks())
+	}
+}
+
+// Stop is enabled while a sandbox is starting and cancels an in-flight
+// Start without overwriting StateStopped with StateError.
+func TestStopCancelsAnInFlightStart(t *testing.T) {
+	startEntered := make(chan struct{})
+	releaseStart := make(chan struct{})
+	base := &fakeBackend{
+		runtime: Runtime{SharedFolderRoot: "/Users/Shared/zeolite/shared.noindex"},
+	}
+	b := &blockingStartBackend{
+		fakeBackend: base,
+		onStart: func(sandbox.Config) error {
+			close(startEntered)
+			<-releaseStart
+			return context.Canceled
+		},
+		onStop: func(string) {
+			select {
+			case <-releaseStart:
+			default:
+				close(releaseStart)
+			}
+		},
+	}
+	queue := make(chan func(), 256)
+	d := New(b, []sandbox.Config{gated("s1", "Research")}, func(fn func()) { queue <- fn }, func(int, int) {})
+	tt := ui.NewTester(d.View, 1280, 900)
+	t.Cleanup(d.Close)
+	drain := func() {
+		for {
+			select {
+			case fn := <-queue:
+				fn()
+			default:
+				tt.Frame()
+				return
+			}
+		}
+	}
+
+	if err := tt.Click("Start"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	<-startEntered
+	v := d.view("s1")
+	if v.status.State != sandbox.StateStarting || !v.busy || !v.starting {
+		t.Fatalf("while starting: state=%v busy=%v starting=%v", v.status.State, v.busy, v.starting)
+	}
+	// Stop must be enabled and clickable while Start is blocked.
+	if err := tt.Click("Stop"); err != nil {
+		t.Fatalf("clicking Stop while starting: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for (v.busy || v.status.State != sandbox.StateStopped) && time.Now().Before(deadline) {
+		drain()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if v.status.State != sandbox.StateStopped || v.busy || v.status.Error != "" {
+		t.Fatalf("after Stop during Start: state=%v busy=%v err=%q", v.status.State, v.busy, v.status.Error)
+	}
+}
+
+type blockingStartBackend struct {
+	*fakeBackend
+	onStart func(sandbox.Config) error
+	onStop  func(string)
+}
+
+func (b *blockingStartBackend) Start(cfg sandbox.Config) error {
+	return b.onStart(cfg)
+}
+
+func (b *blockingStartBackend) Stop(id string) {
+	b.fakeBackend.Stop(id)
+	if b.onStop != nil {
+		b.onStop(id)
+	}
+}
+
+// Each Viewport carries its own monotonic widget key, so replacing a
+// Pane's Viewport with a fresh one does not carry over the prior
+// Address Bar's undo history.
+func TestViewportAddressUndoDoesNotCrossViewports(t *testing.T) {
+	h, v, _ := browsing(t, 1280, 900, homeTab)
+	closed := func(s *fakeStream) bool {
+		select {
+		case <-s.closed:
+			return true
+		default:
+			return false
+		}
+	}
+	vp1 := h.showBrowser(0)
+	h.settle("the first Viewport Stream", func() bool { return vp1.bitmap != nil && len(h.backend.opens()) == 1 })
+	h.settle("the Address Bar to show the tab's address", func() bool { return vp1.address == homeTab.Address })
+
+	h.click("Address of Pane 1")
+	h.tt.Key(ui.Cmd, ui.KeyA)
+	h.tt.Type("https://first.example")
+	h.tt.Frame()
+	if got := vp1.address; got != "https://first.example" {
+		t.Fatalf("first Viewport address = %q, want https://first.example", got)
+	}
+
+	// Switch the Pane back to Terminal, then open a fresh Viewport.
+	first := h.backend.opens()[0]
+	h.click("New Session in Pane 1")
+	h.settle("the first Viewport Stream to close", func() bool {
+		return v.panes[0].viewport == nil && v.panes[0].session != nil && closed(first)
+	})
+	vp2 := h.showBrowser(0)
+	h.settle("the second Viewport Stream", func() bool { return vp2.bitmap != nil && len(h.backend.opens()) == 2 })
+	h.settle("the fresh Address Bar", func() bool { return vp2.address == homeTab.Address })
+
+	h.click("Address of Pane 1")
+	h.tt.Key(ui.Cmd, ui.KeyZ)
+	h.tt.Frame()
+	h.tt.Frame()
+	if got := vp2.address; got != homeTab.Address {
+		t.Errorf("undo in fresh Viewport's Address Bar restored %q, want %q", got, homeTab.Address)
+	}
 }

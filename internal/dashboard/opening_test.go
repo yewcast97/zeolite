@@ -20,7 +20,7 @@ func (g *openingGrid) text() string {
 	var b strings.Builder
 	for row := 0; row < openingRows; row++ {
 		for col := 0; col < openingColumns; col++ {
-			if c := g.cells[row*openingColumns+col]; c.char != 0 {
+			if c := g.buf.At(col, row); c.char != 0 {
 				b.WriteByte(c.char)
 			} else {
 				b.WriteByte(' ')
@@ -31,13 +31,33 @@ func (g *openingGrid) text() string {
 	return b.String()
 }
 
-// marksOf counts the characters of the grid that are marks of each
-// agent's glyph, by the agent's number.
-func (g *openingGrid) marksOf() map[int]int {
+// marksOf counts the characters of the grid that show each agent's
+// glyph at elapsed, by the agent's number.
+func (g *openingGrid) marksOf(elapsed time.Duration) map[int]int {
 	marks := map[int]int{}
-	for _, c := range g.cells {
-		if c.agent != 0 {
-			marks[int(c.agent)-1]++
+	for n, agent := range sandbox.KnownAgents {
+		lines := glyphLines(agentGlyphs[agent.Executable])
+		p := glyphAt(n, elapsed)
+		col, row := openingCage.Place(p)
+		left, top := int(math.Round(col))-len(lines[0])/2, int(math.Round(row))-len(lines)/2
+		tone := toneNear
+		if p[2] < 0 {
+			tone = toneFar
+		}
+		for y, line := range lines {
+			bend := glyphBends(n, y, elapsed)
+			for x, char := range line {
+				if char == 0 {
+					continue
+				}
+				at, r := left+x+bend, top+y
+				if at < 0 || at >= openingColumns || r < 0 || r >= openingRows {
+					continue
+				}
+				if c := g.buf.At(at, r); c.char == char && c.tone == tone {
+					marks[n]++
+				}
+			}
 		}
 	}
 	return marks
@@ -67,7 +87,7 @@ func TestTheOpeningShowsEveryKnownAgentInTheCage(t *testing.T) {
 				t.Fatalf("after %v T-atom %d is at column %.0f, line %.0f: off the grid, or on the name", at, i, col, row)
 			}
 		}
-		marks := g.marksOf()
+		marks := g.marksOf(at)
 		for n, agent := range sandbox.KnownAgents {
 			p := glyphAt(n, at)
 			if far := math.Sqrt(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]); far >= cage.Room {

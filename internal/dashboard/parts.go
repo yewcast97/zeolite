@@ -267,17 +267,17 @@ func (v *sandboxView) remove(p *pane) bool {
 
 // partView builds a part: its Pane, or its two parts either side of
 // their divider, which a double click puts back in the middle. What a
-// Pane's controls ask is kept in asked, to be done once every Pane is
+// Pane's controls ask is kept in action, to be done once every Pane is
 // built.
-func (v *sandboxView) partView(c *ui.Context, t *part, asked *func()) {
+func (v *sandboxView) partView(c *ui.Context, t *part, action *func()) {
 	if t.pane != nil {
-		if ask := v.paneView(c, t.pane); ask != nil {
-			*asked = ask
+		if act := v.paneView(c, t.pane); act != nil {
+			*action = act
 		}
 		return
 	}
-	first := func() { v.partView(c, t.first, asked) }
-	second := func() { v.partView(c, t.second, asked) }
+	first := func() { v.partView(c, t.first, action) }
+	second := func() { v.partView(c, t.second, action) }
 	// Where the part stood in the last frame says how far its divider
 	// may go: a drag that took it further is brought back here, before
 	// anything is laid out by it.

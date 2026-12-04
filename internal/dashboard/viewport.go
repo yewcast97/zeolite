@@ -5,6 +5,7 @@ import (
 	"image"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo/ui"
 
@@ -24,8 +25,8 @@ func (v *sandboxView) daemonReady(name string) bool {
 
 // tabsEvery is how long after a browser's Browser Tabs were listed, and
 // the listing was built into a frame of the window, they are listed
-// again; browserPatience bounds one question to the browser, a listing
-// or where Back and Forward lead; tabTitle is how many characters of a
+// again; browserPatience bounds one question to the browser: Back,
+// Forward, Selection, or CloseTab; tabTitle is how many characters of a
 // Browser Tab's title its tab shows; and inputBacklog is how much input
 // waits for a stream that takes none before more is dropped.
 var tabsEvery = time.Second
@@ -47,6 +48,9 @@ type viewportView struct {
 	// its Browser Tabs for every Viewport of it, and pack the browser's.
 	b    *browser
 	pack pack.Manifest
+	// key tells this Viewport from any other in its sandbox, so widget
+	// state such as Address Bar undo never bleeds across swapped Panes.
+	key int
 
 	opening bool
 	stream  ViewportStream
@@ -78,6 +82,7 @@ type viewportView struct {
 	chosen   int
 	choosing bool
 	since    int
+	wantGen  int64
 	// address is what the Address Bar holds: the address of the Browser
 	// Tab shown, or what is typed there while the bar has the keyboard.
 	// bar is the bar's field, and frames the box that shows the frames,
@@ -99,16 +104,19 @@ type viewportView struct {
 	// frames, in their box: what an input method composes shows there,
 	// the page's own caret being the page's to know.
 	caretX, caretY float32
+	// fronting is true after a pointer press on a behind Browser Tab
+	// brought it forward, so the matching release is not sent to the page.
+	fronting bool
 }
 
 func (vp *viewportView) close() {
 	if vp.cancel != nil {
 		vp.cancel()
 	}
-	if vp.stream != nil {
-		vp.stream.Close()
+	if stream := vp.stream; stream != nil {
+		go stream.Close()
 	}
-	vp.stream, vp.cancel, vp.opening = nil, nil, false
+	vp.stream, vp.cancel, vp.opening, vp.fronting = nil, nil, false, false
 }
 
 // live is whether a Pane still shows the Viewport: not once its Pane
@@ -120,7 +128,7 @@ func (vp *viewportView) live() bool { return vp.sv.paneOfViewport(vp) != nil }
 func (vp *viewportView) choose() {
 	vp.close()
 	vp.tab, vp.choosing, vp.since = "", true, vp.b.listings
-	vp.b.hurry()
+	vp.wantGen = vp.b.hurry()
 }
 
 // pick takes the first of the browser's Browser Tabs that no other
@@ -147,6 +155,9 @@ func (vp *viewportView) open() {
 	go func() {
 		stream, err := d.backend.OpenViewport(id, vp.pack, tab)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			d.update(func() {
 				// Closed since, it has nothing to say. Otherwise another
 				// Browser Tab is the next to try.
@@ -157,11 +168,19 @@ func (vp *viewportView) open() {
 			})
 			return
 		}
+		if ctx.Err() != nil {
+			stream.Close()
+			return
+		}
+		// Close off the main thread whenever ctx cancels before d.update
+		// attaches the stream (including during app quit when d.update may
+		// never run).
+		stop := context.AfterFunc(ctx, func() { stream.Close() })
 		d.update(func() {
 			if ctx.Err() != nil {
-				stream.Close()
 				return
 			}
+			stop()
 			vp.stream, vp.tab = stream, stream.Tab()
 			vp.chosen = vp.shownIndex()
 		})
@@ -193,7 +212,7 @@ func (vp *viewportView) open() {
 						vp.chosen = vp.shownIndex()
 						return
 					}
-					vp.err = "Viewport stream ended: " + err.Error()
+					vp.err = "Viewport Stream ended: " + err.Error()
 				})
 				return
 			}
@@ -265,9 +284,11 @@ func (s *session) openLink(link string) bool {
 			shown[0].openTab(link, false, nil)
 			return true
 		}
-		if added := v.divideFor(from); added != nil {
-			v.newViewport(added, b.pack).openTab(link, false, nil)
-			return true
+		if v.daemonReady(b.pack.Name) && !v.memoryIsNearlyFull() {
+			if added := v.divideFor(from); added != nil {
+				v.newViewport(added, b.pack).openTab(link, false, nil)
+				return true
+			}
 		}
 	}
 	v.copyLink(from, link)
@@ -312,6 +333,11 @@ func (vp *viewportView) openTab(address string, typing bool, then func(shown boo
 			if err != nil {
 				vp.err = "Could not open Browser Tab: " + err.Error()
 			} else {
+				// If another Viewport claimed this Browser Tab while openTab
+				// was in flight, release it there so no two Viewports show one.
+				if other := vp.b.shownBy(tab, vp); other != nil {
+					other.choose()
+				}
 				vp.err = ""
 				vp.switchTo(tab)
 				// The browser lists it from now on.
@@ -372,7 +398,7 @@ func (vp *viewportView) along(step func(ViewportStream, context.Context) error) 
 		return
 	}
 	vp.sent = ""
-	vp.send(func() { asked(func(ctx context.Context) { step(stream, ctx) }) })
+	vp.send(func() { withBrowserTimeout(func(ctx context.Context) { step(stream, ctx) }) })
 }
 
 // backLabel, forwardLabel, newTabLabel and closeTabLabel are what the
@@ -384,9 +410,9 @@ const (
 	closeTabLabel = "Close Browser Tab"
 )
 
-// asked runs a question to the browser for no longer than
+// withBrowserTimeout runs a question to the browser for no longer than
 // browserPatience.
-func asked(question func(context.Context)) {
+func withBrowserTimeout(question func(context.Context)) {
 	ctx, cancel := context.WithTimeout(context.Background(), browserPatience)
 	defer cancel()
 	question(ctx)
@@ -400,7 +426,7 @@ func (vp *viewportView) copy(cut bool) {
 	stream, d := vp.stream, vp.sv.d
 	services := d.services
 	vp.send(func() {
-		asked(func(ctx context.Context) {
+		withBrowserTimeout(func(ctx context.Context) {
 			text, err := stream.Selection(ctx)
 			if err != nil || text == "" {
 				return
@@ -445,7 +471,7 @@ func (vp *viewportView) closeTab() {
 // closeTabOf has the browser close the Browser Tab a stream shows, and
 // says so where it did not.
 func (vp *viewportView) closeTabOf(stream ViewportStream) {
-	asked(func(ctx context.Context) {
+	withBrowserTimeout(func(ctx context.Context) {
 		err := stream.CloseTab(ctx)
 		vp.sv.d.update(func() {
 			if vp.closing != stream {
@@ -459,14 +485,32 @@ func (vp *viewportView) closeTabOf(stream ViewportStream) {
 	})
 }
 
+// cleanLine removes control and bidirectional formatting characters from
+// untrusted display text and collapses whitespace controls to spaces.
+func cleanLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case unicode.IsControl(r) || r == 0x061C || r == 0x200E || r == 0x200F ||
+			(r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069):
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // tabTitles are what the strip's tabs say: each Browser Tab's own
 // title, or its address where it has none, cut to a tab's length.
 func (vp *viewportView) tabTitles() []string {
 	titles := make([]string, len(vp.b.tabs))
 	for i, tab := range vp.b.tabs {
-		title := tab.Title
+		title := cleanLine(tab.Title)
 		if title == "" {
-			title = tab.Address
+			title = cleanLine(tab.Address)
 		}
 		if title == "" {
 			title = "Untitled"
@@ -572,11 +616,17 @@ func (vp *viewportView) handle(ev ui.InputEvent) bool {
 		// A press on the frames of a Browser Tab that stands behind
 		// another brings it forward, and is no press in its page.
 		if stream.Behind() {
+			vp.fronting = true
 			vp.send(func() { stream.Front() })
 			return true
 		}
+		vp.fronting = false
 		send = func() { stream.Pointer(viewport.PointerPressed, x, y, ev.Button, max(1, ev.Clicks), mods) }
 	case ui.InputPointerUp:
+		if vp.fronting {
+			vp.fronting = false
+			return true
+		}
 		send = func() { stream.Pointer(viewport.PointerReleased, x, y, ev.Button, max(1, ev.Clicks), mods) }
 	case ui.InputScroll:
 		send = func() { stream.Scroll(x, y, float64(ev.DX), float64(ev.DY), mods) }

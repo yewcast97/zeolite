@@ -135,3 +135,55 @@ func (g Grid) Draw(elapsed time.Duration, put func(col, row int, depth float64, 
 		}
 	}
 }
+
+// Buffer holds values on a grid of characters, keeping the nearer of
+// any two placed at one cell.
+type Buffer[T any] struct {
+	Columns, Rows int
+	Cells         []T
+	depth         []float64
+}
+
+// Reset prepares the buffer for a grid of columns by rows, filling
+// every cell with empty and reusing its storage when the size matches.
+func (b *Buffer[T]) Reset(columns, rows int, empty T) {
+	n := columns * rows
+	if len(b.Cells) != n {
+		b.Cells = make([]T, n)
+		b.depth = make([]float64, n)
+	}
+	b.Columns, b.Rows = columns, rows
+	for i := range b.Cells {
+		b.Cells[i], b.depth[i] = empty, math.Inf(-1)
+	}
+}
+
+// Put places v at col, row when it lies on the grid and is at least as
+// near as what is there, and reports whether col, row was on the grid.
+func (b *Buffer[T]) Put(col, row int, depth float64, v T) bool {
+	if col < 0 || col >= b.Columns || row < 0 || row >= b.Rows {
+		return false
+	}
+	if i := row*b.Columns + col; depth >= b.depth[i] {
+		b.Cells[i], b.depth[i] = v, depth
+	}
+	return true
+}
+
+// At returns the value placed at col, row.
+func (b *Buffer[T]) At(col, row int) T {
+	return b.Cells[row*b.Columns+col]
+}
+
+// CellSeed returns a deterministic starting hash for a cell on a grid.
+func CellSeed(col, row int) uint32 {
+	return uint32(col)*73856093 ^ uint32(row)*19349663
+}
+
+// CellMix advances a cell hash to its next value.
+func CellMix(h uint32) uint32 {
+	h ^= h >> 13
+	h *= 0x5bd1e995
+	h ^= h >> 15
+	return h
+}

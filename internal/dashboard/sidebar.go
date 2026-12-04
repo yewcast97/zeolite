@@ -24,7 +24,7 @@ func (d *Dashboard) cards() []card {
 		one := card{id: cfg.ID, name: cfg.Name, status: sandbox.Status{State: sandbox.StateStopped}}
 		if v := d.views[cfg.ID]; v != nil {
 			one.status = v.status
-			one.needs, _ = v.needsUser()
+			one.needs = v.needsUser()
 			one.facts = v.facts()
 		} else {
 			one.facts = []fact{{"State", one.status.String()}}

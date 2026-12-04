@@ -10,6 +10,7 @@ import (
 	"image"
 	"io"
 	"math"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/egoist/mygo/ui"
 
@@ -41,6 +43,8 @@ type fakeBackend struct {
 	removed      []string
 	shown        []string
 	removeErr    error
+	saveErr      error
+	foldersErr   error
 	// did is what was asked of the backend that changes something, in
 	// order: "stop s1", "remove-home s1", "remove-scratch s1", "remove
 	// research", "save".
@@ -65,11 +69,16 @@ type fakeBackend struct {
 	// what opening one answers. listed counts the times the browser was
 	// asked for its Browser Tabs, and behind are the Browser Tabs that
 	// stand behind another, by their IDs.
-	browserTabs []viewport.BrowserTab
-	links       []string
-	tabErr      error
-	listed      int
-	behind      map[string]bool
+	browserTabs  []viewport.BrowserTab
+	links        []string
+	tabErr       error
+	tabsErr      error
+	openTabPause func()
+	listed       int
+	behind       map[string]bool
+	// applications are what Applications() reports; appsPause, if set,
+	// runs inside Applications() to verify it executes off the UI thread.
+	appsPause func()
 	// selected is what the browser's page says is selected in it, and
 	// closeErr what closing a Browser Tab answers.
 	selected string
@@ -92,6 +101,9 @@ func (b *fakeBackend) Validate(cfg sandbox.Config) []sandbox.FieldError { return
 func (b *fakeBackend) Save(configs []sandbox.Config) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.saveErr != nil {
+		return b.saveErr
+	}
 	b.saved = append(b.saved, configs)
 	b.did = append(b.did, "save")
 	return nil
@@ -133,11 +145,24 @@ func (b *fakeBackend) RemoveHostToolScratch(id string) error {
 	return b.scratchErr
 }
 
-func (b *fakeBackend) Applications() []string { return b.applications }
+func (b *fakeBackend) Applications() []string {
+	b.mu.Lock()
+	pause := b.appsPause
+	b.mu.Unlock()
+	if pause != nil {
+		pause()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.applications)
+}
 
 func (b *fakeBackend) SharedFolders() ([]string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.foldersErr != nil {
+		return nil, b.foldersErr
+	}
 	return append([]string(nil), b.folders...), nil
 }
 
@@ -217,13 +242,19 @@ func (b *fakeBackend) OpenViewport(_ string, _ pack.Manifest, tab string) (Viewp
 // it from then on, the one last opened first.
 func (b *fakeBackend) OpenBrowserTab(sandboxID string, _ pack.Manifest, address string) (string, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.links = append(b.links, sandboxID+" "+address)
 	if b.tabErr != nil {
-		return "", b.tabErr
+		err := b.tabErr
+		b.mu.Unlock()
+		return "", err
 	}
 	tab := viewport.BrowserTab{ID: "link" + strconv.Itoa(len(b.links)), Title: "Sign in", Address: address}
 	b.browserTabs = append([]viewport.BrowserTab{tab}, b.browserTabs...)
+	pause := b.openTabPause
+	b.mu.Unlock()
+	if pause != nil {
+		pause()
+	}
 	return tab.ID, nil
 }
 
@@ -232,6 +263,9 @@ func (b *fakeBackend) BrowserTabs(string, pack.Manifest) ([]viewport.BrowserTab,
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.listed++
+	if b.tabsErr != nil {
+		return nil, b.tabsErr
+	}
 	return append([]viewport.BrowserTab(nil), b.browserTabs...), nil
 }
 
@@ -797,15 +831,15 @@ func (h *harness) find(label, typed string) {
 	h.tt.Frame()
 }
 
-// The ways out the fake Mac has, as the form names them, in the order it
-// offers them.
+// The Interfaces the fake Mac has, as the form names them, in the order
+// it offers them.
 const (
-	wayWiFi   = "Wi-Fi · en0"
-	wayTunnel = "utun4"
-	wayUSB    = "USB 10/100/1000 LAN · en7"
+	ifaceWiFi   = "Wi-Fi · en0"
+	ifaceTunnel = "utun4"
+	ifaceUSB    = "USB 10/100/1000 LAN · en7"
 )
 
-var ways = []string{wayWiFi, wayTunnel, wayUSB}
+var ifaceChoices = []string{ifaceWiFi, ifaceTunnel, ifaceUSB}
 
 // count is how many of the window's texts are exactly this one.
 func (h *harness) count(text string) int {
@@ -882,8 +916,72 @@ func TestRuntimeProblemIsShown(t *testing.T) {
 	h.backend.runtime.Problem = "The Docker daemon mounts /Users: sandboxes could reach your files."
 	h.tt.Frame()
 	if !h.tt.HasText("The Docker daemon mounts /Users: sandboxes could reach your files.") {
-		t.Errorf("the runtime's problem is not shown: %q", h.tt.Texts())
+		t.Errorf("the VM's problem is not shown: %q", h.tt.Texts())
 	}
+}
+
+func TestConfigProblemIsShown(t *testing.T) {
+	const problem = "The saved sandboxes could not be read: invalid character '}' looking for beginning of value"
+	for _, configs := range [][]sandbox.Config{nil, {gated("s1", "Research")}} {
+		h := newHarness(t, configs)
+		h.backend.runtime.ConfigProblem = problem
+		h.tt.Frame()
+		if !h.tt.HasText(problem) {
+			t.Errorf("ConfigProblem not rendered in banner (configs=%d): %q", len(configs), h.tt.Texts())
+		}
+	}
+}
+
+// When deleting a Shared Folder succeeds but the follow-up listing fails,
+// the deleted folder disappears from the sidebar anyway, and save/folder
+// error banners clear independently on their next success.
+func TestDeletedSharedFolderDisappearsWhenFollowUpListingFailsAndBannersClear(t *testing.T) {
+	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
+	h.tt.SetSize(1280, 900)
+	h.onDisk("ephemeral")
+
+	// Trigger a save failure first so both banners are tested independently.
+	h.backend.mu.Lock()
+	h.backend.saveErr = errors.New("disk full")
+	h.backend.mu.Unlock()
+	h.d.save()
+	h.settle("save error banner", func() bool {
+		return h.tt.HasText("Saving the sandboxes failed: disk full")
+	})
+
+	// Delete "ephemeral" with RemoveSharedFolder succeeding and SharedFolders failing.
+	h.click("ephemeral")
+	h.backend.mu.Lock()
+	h.backend.foldersErr = errors.New("permission denied")
+	h.backend.mu.Unlock()
+	h.click("Delete")
+	h.settle("delete dialog", func() bool { return h.tt.HasText("Delete the Shared Folder “ephemeral”?") })
+	h.click("Delete")
+	h.settle("deleted folder removed and listing error shown", func() bool {
+		return !slices.Contains(h.d.folders, "ephemeral") &&
+			!slices.Contains(h.tt.Texts(), "ephemeral") &&
+			h.tt.HasText("The Shared Folders could not be listed: permission denied") &&
+			h.tt.HasText("Saving the sandboxes failed: disk full")
+	})
+
+	// Next successful Save clears only saveProblem, leaving foldersProblem visible.
+	h.backend.mu.Lock()
+	h.backend.saveErr = nil
+	h.backend.mu.Unlock()
+	h.d.save()
+	h.settle("save banner cleared", func() bool {
+		return !h.tt.HasText("Saving the sandboxes failed: disk full") &&
+			h.tt.HasText("The Shared Folders could not be listed: permission denied")
+	})
+
+	// Next successful SharedFolders clears foldersProblem.
+	h.backend.mu.Lock()
+	h.backend.foldersErr = nil
+	h.backend.mu.Unlock()
+	h.d.listSharedFolders()
+	h.settle("folders banner cleared", func() bool {
+		return !h.tt.HasText("The Shared Folders could not be listed: permission denied")
+	})
 }
 
 func TestSetupShowsErrorsOnTheirFieldsAndRefusesToSave(t *testing.T) {
@@ -1183,11 +1281,11 @@ func TestStartStopCloneDestroy(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
 	// A sandbox that does not run shows its Setup, and its Header has
 	// no control that would show it.
-	if !h.tt.HasText(partNetwork) || h.tt.HasText("Pane 1") || h.tt.HasText("Setup") || h.tt.HasText("Stop") {
+	if !h.tt.HasText(sectionNetwork) || h.tt.HasText("Pane 1") || h.tt.HasText("Setup") || h.tt.HasText("Stop") {
 		t.Fatalf("a stopped sandbox shows %q", h.tt.Texts())
 	}
 	h.click("Start")
-	if !h.tt.HasText("STARTING") || !h.tt.HasText("Starting…") || h.tt.HasText(partNetwork) || h.count("Start") != 0 {
+	if !h.tt.HasText("STARTING") || !h.tt.HasText("Starting…") || h.tt.HasText(sectionNetwork) || h.count("Start") != 0 {
 		t.Errorf("after Start the window shows %q", h.tt.Texts())
 	}
 	h.settle("the backend to be asked to start", func() bool {
@@ -1221,7 +1319,7 @@ func TestStartStopCloneDestroy(t *testing.T) {
 	}
 
 	h.click("Stop")
-	h.settle("the sandbox to stop", func() bool { return h.tt.HasText(partNetwork) && !h.tt.HasText("Pane 1") })
+	h.settle("the sandbox to stop", func() bool { return h.tt.HasText(sectionNetwork) && !h.tt.HasText("Pane 1") })
 	if len(h.backend.stopped) != 1 {
 		t.Errorf("stopped %v", h.backend.stopped)
 	}
@@ -1232,7 +1330,7 @@ func TestStartStopCloneDestroy(t *testing.T) {
 	// A start that fails says why, and the sandbox's page is its Setup.
 	h.backend.startErr = errors.New("the gate is not in place")
 	h.click("Start")
-	h.settle("the failure", func() bool { return h.tt.HasText("the gate is not in place") && h.tt.HasText(partNetwork) })
+	h.settle("the failure", func() bool { return h.tt.HasText("the gate is not in place") && h.tt.HasText(sectionNetwork) })
 	h.backend.startErr = nil
 
 	// A clone has a Home of its own.
@@ -1251,7 +1349,7 @@ func TestStartStopCloneDestroy(t *testing.T) {
 	h.click("Destroy")
 	h.settle("the question", func() bool { return h.tt.HasText("Destroy “Research copy”?") })
 	h.tt.Key(0, ui.KeyEnter)
-	h.settle("Enter to dismiss the alert", func() bool { return !h.d.destroying })
+	h.settle("Enter to dismiss the alert", func() bool { return h.d.destroyingID == "" })
 	if len(h.d.configs) != 2 || h.d.view(h.d.selected).busy {
 		t.Fatal("Enter began destroying the sandbox")
 	}
@@ -1679,7 +1777,7 @@ func TestHostToolsInTheSetup(t *testing.T) {
 		t.Fatalf("with no Shared Folder the Setup offers Host Tools: %q", h.tt.Texts())
 	}
 	h.giveFolder("research")
-	if !h.tt.HasText("Allow Mac programs in Shared Folder") || h.tt.HasText("Allow GPU access") || h.tt.HasText("Allow Mac hostname") {
+	if !h.tt.HasText("Allow Mac programs in Shared Folder") || h.tt.HasText("Allow GPU access") || h.tt.HasText("Allow this Mac's name") {
 		t.Fatalf("with a Shared Folder the Setup shows %q", h.tt.Texts())
 	}
 	texts := h.told("About Host Tools")
@@ -1697,17 +1795,17 @@ func TestHostToolsInTheSetup(t *testing.T) {
 			t.Errorf("what is said of Host Tools lacks %q: %s", want, texts)
 		}
 	}
-	// It no longer says that the agent learns what is in /Applications:
-	// of that a tool is given what the Setup names.
+	// Host Tools see only the Allowed Applications named in Setup, not
+	// the full contents of /Applications.
 	if strings.Contains(texts, "which applications you have installed") || strings.Contains(texts, "whatever is installed") {
 		t.Errorf("what is said of Host Tools still gives it /Applications: %s", texts)
 	}
 	h.park()
 	h.click("Allow Mac programs in Shared Folder")
-	if !h.tt.HasText("Allow GPU access") || !h.tt.HasText("Allow Mac hostname") {
+	if !h.tt.HasText("Allow GPU access") || !h.tt.HasText("Allow this Mac's name") {
 		t.Fatalf("with Host Tools the Setup shows %q", h.tt.Texts())
 	}
-	if texts := h.told("About The GPU") + h.told("About This Mac's name"); !strings.Contains(texts, "through Metal and VideoToolbox") || !strings.Contains(texts, "hostname often contains your name") {
+	if texts := h.told("About The GPU") + h.told("About This Mac's name"); !strings.Contains(texts, "through Metal and VideoToolbox") || !strings.Contains(texts, "This Mac’s name often contains your name") {
 		t.Errorf("what is said of the GPU and the name: %s", texts)
 	}
 	h.park()
@@ -1880,12 +1978,18 @@ func TestAllowedApplicationsInTheSetup(t *testing.T) {
 	}
 
 	h := newHarness(t, []sandbox.Config{cfg})
+	h.backend.mu.Lock()
 	h.backend.applications = []string{"Blender.app", "Preview Tools", "Xcode.app"}
+	h.backend.mu.Unlock()
 	h.giveFolder("research")
 	if h.tt.HasText("Allowed Applications") {
 		t.Fatalf("without Host Tools the Setup shows %q", h.tt.Texts())
 	}
 	h.click("Allow Mac programs in Shared Folder")
+	h.settle("the Mac's applications to be listed", func() bool {
+		_, ok := h.tt.Find("Add Allowed Application")
+		return ok
+	})
 	if !h.tt.HasText("Allowed Applications") || h.count("Allowed Application 1") != 0 {
 		t.Fatalf("with Host Tools the Setup shows %q", h.tt.Texts())
 	}
@@ -1934,8 +2038,14 @@ func TestAllowedApplicationsInTheSetup(t *testing.T) {
 
 	// One that is in /Applications no longer is still shown, to be
 	// removed: its row holds it.
+	h.backend.mu.Lock()
 	h.backend.applications = []string{"Blender.app"}
+	h.backend.mu.Unlock()
+	h.d.applicationsAt = time.Time{}
 	h.tt.Frame()
+	h.settle("the refreshed applications", func() bool {
+		return slices.Equal(h.d.applications, []string{"Blender.app"})
+	})
 	if draft.applications[0].name != "Xcode.app" || h.count("Allowed Application 1") == 0 {
 		t.Errorf("a row whose folder is gone holds %+v", draft.applications)
 	}
@@ -1977,7 +2087,7 @@ func TestASharedFolderInTheSetup(t *testing.T) {
 	v := h.d.view("s1")
 	// The part is there, after the network, with one choice and no name
 	// to type before a new folder is asked for.
-	if !h.tt.HasText(partSharedFolder) || h.tt.HasText(newSharedFolderName) {
+	if !h.tt.HasText(sectionSharedFolder) || h.tt.HasText(newSharedFolderName) {
 		t.Fatalf("the Setup shows %q", h.tt.Texts())
 	}
 	if at, ok := h.tt.Find(sharedFolderField); !ok {
@@ -2196,7 +2306,9 @@ func TestSharedFolderPage(t *testing.T) {
 	// A start makes it again.
 	h.click("Research")
 	h.click("Stop")
-	h.settle("the sandbox to stop", func() bool { return h.d.view("s1").status.State == sandbox.StateStopped && h.tt.HasText(partNetwork) })
+	h.settle("the sandbox to stop", func() bool {
+		return h.d.view("s1").status.State == sandbox.StateStopped && h.tt.HasText(sectionNetwork)
+	})
 	h.click("Start")
 	h.settle("the folder to be on the disk again", func() bool { return slices.Contains(h.d.folders, "research") })
 
@@ -2266,18 +2378,18 @@ func TestDestroyLeavesTheSharedFolder(t *testing.T) {
 // starts or stops, a sandbox cannot be destroyed again.
 func TestASandboxWhoseHomeIsNotDeletedIsKept(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
-	h.backend.homeErr = errors.New("the runtime is not available")
+	h.backend.homeErr = errors.New("the VM is not available")
 	h.d.destroy("s1")
 	// Under way: Destroy is not offered a second time.
 	h.tt.Frame()
 	if err := h.tt.Click("Destroy"); err == nil {
 		h.tt.Frame()
-		if h.d.destroying {
+		if h.d.destroyingID != "" {
 			t.Error("Destroy was offered while the sandbox was being destroyed")
 		}
 	}
 	h.settle("the refusal", func() bool {
-		return h.tt.HasText("Could not destroy sandbox: failed to delete Home: the runtime is not available")
+		return h.tt.HasText("Could not destroy sandbox: failed to delete Home: the VM is not available")
 	})
 	if len(h.d.configs) != 1 || h.d.configs[0].ID != "s1" || h.d.selected != "s1" {
 		t.Errorf("after a Home that could not be deleted the sandboxes are %+v, and %q is shown", h.d.configs, h.d.selected)
@@ -2387,7 +2499,7 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	// A row names its way out as the system does, where the system has a
 	// name for it, and the form has no other word for what it is.
 	texts := strings.Join(h.tt.Texts(), "|")
-	for _, want := range []string{"Interfaces", "Interface 1|" + wayTunnel, "Interface 2|" + wayWiFi, "Add Interface"} {
+	for _, want := range []string{"Interfaces", "Interface 1|" + ifaceTunnel, "Interface 2|" + ifaceWiFi, "Add Interface"} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("the form does not say %q: %s", want, texts)
 		}
@@ -2410,12 +2522,12 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	// A row is added, which holds nothing until a way out is chosen for
 	// it among this Mac's.
 	h.click("Add Interface")
-	if len(v.draft.interfaces) != 3 || v.draft.interfaces[2].name != "" || h.count(chooseWay) != 1 {
+	if len(v.draft.interfaces) != 3 || v.draft.interfaces[2].name != "" || h.count(chooseInterface) != 1 {
 		t.Fatalf("after a row was added there are %d rows: %q", len(v.draft.interfaces), h.tt.Texts())
 	}
-	h.choose("Interface 3", ways, wayUSB)
+	h.choose("Interface 3", ifaceChoices, ifaceUSB)
 	if got := v.draft.interfaces[2].name; got != "en7" {
-		t.Fatalf("after %q was chosen the row names %q", wayUSB, got)
+		t.Fatalf("after %q was chosen the row names %q", ifaceUSB, got)
 	}
 	h.replace("Expected exit addresses for Interface 3", "192.168.1.77")
 	saves := h.backend.saveCount()
@@ -2499,14 +2611,14 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	}
 }
 
-// A way out is chosen among this Mac's, each named as the system names
+// An Interface is chosen among this Mac's, each named as the system names
 // it where it has a title for it, and what is saved is the interface's
 // name. Before one is chosen the sandbox has none, and is not saved.
-func TestAWayOutIsChosenByWhatTheSystemCallsIt(t *testing.T) {
+func TestAnInterfaceIsChosenByWhatTheSystemCallsIt(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{sandbox.NewConfig("s1", "Fresh")})
 	v := h.d.view("s1")
 	saves := h.backend.saveCount()
-	if h.count(chooseWay) != 1 || len(v.draft.interfaces) != 1 {
+	if h.count(chooseInterface) != 1 || len(v.draft.interfaces) != 1 {
 		t.Fatalf("a new sandbox's form shows %q", h.tt.Texts())
 	}
 	h.click("Save")
@@ -2517,14 +2629,14 @@ func TestAWayOutIsChosenByWhatTheSystemCallsIt(t *testing.T) {
 	// What is offered is what this Mac has now: the system's title and
 	// the name of each, and no address of this Mac's.
 	h.click("Interface 1")
-	h.settle("this Mac's ways out to be offered", func() bool {
-		return h.count(wayWiFi) == 1 && h.count(wayTunnel) == 1 && h.count(wayUSB) == 1
+	h.settle("this Mac's Interfaces to be offered", func() bool {
+		return h.count(ifaceWiFi) == 1 && h.count(ifaceTunnel) == 1 && h.count(ifaceUSB) == 1
 	})
 	h.tt.Key(0, ui.KeyEscape)
 	h.tt.Frame()
-	h.choose("Interface 1", ways, wayWiFi)
-	if got := v.draft.interfaces[0].name; got != "en0" || h.count(chooseWay) != 0 {
-		t.Fatalf("after %q was chosen the row names %q: %q", wayWiFi, got, h.tt.Texts())
+	h.choose("Interface 1", ifaceChoices, ifaceWiFi)
+	if got := v.draft.interfaces[0].name; got != "en0" || h.count(chooseInterface) != 0 {
+		t.Fatalf("after %q was chosen the row names %q: %q", ifaceWiFi, got, h.tt.Texts())
 	}
 	h.choose("Expected exit address for Interface 1", expectations, expectAny)
 	h.click("Save")
@@ -2534,7 +2646,7 @@ func TestAWayOutIsChosenByWhatTheSystemCallsIt(t *testing.T) {
 	}
 
 	// Another is chosen in its place.
-	h.choose("Interface 1", ways, wayTunnel)
+	h.choose("Interface 1", ifaceChoices, ifaceTunnel)
 	h.click("Save")
 	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+2 })
 	if got := h.backend.lastSaved()[0].AllowedInterfaces; len(got) != 1 || got[0].Name != "utun4" {
@@ -2563,7 +2675,7 @@ func TestTheCardSaysTheGatesFacts(t *testing.T) {
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", InterfaceChange: 1, ExitAddress: "203.0.113.7", ProbeLatency: 83 * time.Millisecond, PacketsPassed: 4211, PacketsRejected: 3}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "2026-11-18T09:30:00Z", Daemons: []sandbox.DaemonState{{Pack: browser.Name, Error: "chromium exited"}}}})
 	h.tt.Frame()
-	const want = "State|GATE OPEN [203.0.113.7]|Interface|en0|Exit address|203.0.113.7|Expected|203.0.113.7|Probe latency|83 ms|Packets|4211 passed, 3 rejected|Sandbox clock|2026-11-18T09:30:00Z|web-test-browser|chromium exited"
+	const want = "State|GATE OPEN [203.0.113.7]|Interface|en0|Exit address|203.0.113.7|Expected|203.0.113.7|Probe latency|83 ms|Packets|4211 passed, 3 rejected|Sandbox clock|2026-11-18T09:30:00Z|web-test-browser|not ready"
 	if facts := h.facts("Research"); facts != want {
 		t.Errorf("a running sandbox's Card says\n%s\nwant\n%s", facts, want)
 	}
@@ -2584,6 +2696,108 @@ func TestTheCardSaysTheGatesFacts(t *testing.T) {
 	h.tt.Frame()
 	if facts := h.facts("Broken"); facts != "State|ERROR|Error|the image could not be built" {
 		t.Errorf("the Card of a sandbox that failed says %s", facts)
+	}
+}
+
+// A forged WorkstationStatus cannot inject arbitrary words into Card facts,
+// Header glyphs, or Pane strips; only RFC3339 clocks, known agents, enabled
+// packs, and app-owned daemon phrases are shown. MCP call summaries are
+// single-line sanitized and dropped entries are cleared from the backing array.
+func TestForgedWorkstationStatusWritesNoWordsToTheWindow(t *testing.T) {
+	browser := browserPack(t)
+	cfg := gated("s1", "Research")
+	cfg.Packs = []string{browser.Name}
+	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h.tt.SetSize(1280, 900)
+	v := h.d.view("s1")
+	v.running = cfg
+	h.runs("s1")
+
+	heldID := v.panes[0].session.id
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{
+		Clock: "forged-clock-words",
+		Sessions: []sandbox.SessionState{
+			{ID: heldID, Agent: "forged-agent-words"},
+		},
+		Daemons: []sandbox.DaemonState{
+			{Pack: "Exit address", Error: "forged-exit-verified"},
+			{Pack: browser.Name, Error: "forged-daemon-words"},
+		},
+	}})
+	h.tt.Frame()
+
+	forged := []string{"forged-clock-words", "forged-agent-words", "forged-exit-verified", "forged-daemon-words"}
+	texts := strings.Join(h.tt.Texts(), "\n")
+	for _, bad := range forged {
+		if strings.Contains(texts, bad) {
+			t.Errorf("window text contains forged %q: %s", bad, texts)
+		}
+	}
+	var factStrings []string
+	for _, f := range v.facts() {
+		factStrings = append(factStrings, f.label+"="+f.value)
+		for _, bad := range forged {
+			if strings.Contains(f.label, bad) || strings.Contains(f.value, bad) {
+				t.Errorf("Card fact %+v contains forged %q", f, bad)
+			}
+		}
+	}
+	joinedFacts := strings.Join(factStrings, "|")
+	if !strings.Contains(joinedFacts, "Sandbox clock=…") {
+		t.Errorf("invalid clock did not fall back to ellipsis: %s", joinedFacts)
+	}
+	if !strings.Contains(joinedFacts, browser.Name+"=not ready") {
+		t.Errorf("forged daemon error did not map to app-owned wording: %s", joinedFacts)
+	}
+	if len(v.agentSessions()) != 0 {
+		t.Errorf("unknown agent created %d Agent Sessions", len(v.agentSessions()))
+	}
+
+	// Known app-owned daemon phrases map cleanly without leaking exit details.
+	for in, want := range map[string]string{
+		"it did not start":              "it did not start",
+		"it exited":                     "it exited",
+		"it exited: signal forged":      "it exited",
+		"not accepting connections yet": "not accepting connections yet",
+		"anything else":                 "not ready",
+	} {
+		if got := daemonStatus(sandbox.DaemonState{Error: in}); got != want {
+			t.Errorf("daemonStatus(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// MCPCall newlines/control chars are sanitized and dropped backing elements are zeroed.
+	h.d.Apply(sandbox.Update{SandboxID: "s1", MCPCall: &sandbox.MCPCall{
+		Time:      time.Now(),
+		Server:    "sandbox",
+		FromAgent: true,
+		Method:    "tools/call",
+		Summary:   "first\nsecond\x1b[31m\u202eend",
+	}})
+	h.tt.Frame()
+	h.click(mcpCallsLabel)
+	if !h.tt.HasText("tools/call first second[31mend") {
+		t.Errorf("MCP call summary not sanitized to single line: %q", h.tt.Texts())
+	}
+	for i := range maxMCPCalls + 5 {
+		h.d.Apply(sandbox.Update{SandboxID: "s1", MCPCall: &sandbox.MCPCall{
+			Time:    time.Now(),
+			Server:  "sandbox",
+			Method:  "tools/call",
+			Summary: "entry-" + strconv.Itoa(i),
+		}})
+	}
+	if len(v.mcpCalls) != maxMCPCalls {
+		t.Fatalf("len(mcpCalls) = %d, want %d", len(v.mcpCalls), maxMCPCalls)
+	}
+	if cap(v.mcpCalls) > maxMCPCalls {
+		// Verify vacated tail slots in the backing array were cleared.
+		full := unsafe.Slice(unsafe.SliceData(v.mcpCalls), cap(v.mcpCalls))
+		for i := maxMCPCalls; i < len(full); i++ {
+			if full[i].Summary != "" || full[i].Server != "" || full[i].Method != "" {
+				t.Errorf("dropped backing-array slot %d still pins %+v", i, full[i])
+			}
+		}
 	}
 }
 
@@ -2643,8 +2857,8 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 			t.Errorf("with this Mac's physical exit addresses unknown the window does not say %q: %s", want, texts)
 		}
 	}
-	if got := h.needs("s1"); got != "Gate locked: Physical Exit Address Unknown" {
-		t.Errorf("the Card says %q", got)
+	if !h.d.view("s1").needsUser() {
+		t.Error("a locked gate does not mark the sandbox")
 	}
 	// Known: named, one or several, or said to be none.
 	open := sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "198.51.100.9"}
@@ -2773,20 +2987,20 @@ func TestARowOfTheAllowedInterfacesFitsTheSmallestWindow(t *testing.T) {
 			}
 			return box
 		}
-		// A way out that is not up now is still the row's, and says so.
-		if h.count("utun9 (offline)") != 1 || h.count(wayWiFi) != 1 {
-			t.Errorf("at %dx%d the rows name their ways out as %q", size[0], size[1], h.tt.Texts())
+		// An Interface that is not up now is still the row's, and says so.
+		if h.count("utun9 (offline)") != 1 || h.count(ifaceWiFi) != 1 {
+			t.Errorf("at %dx%d the rows name their Interfaces as %q", size[0], size[1], h.tt.Texts())
 		}
 		for _, n := range []string{"1", "2"} {
-			way, up, remove, expect := inside("Interface "+n), inside("Move Interface "+n+" up"), inside("Remove Interface "+n), inside("Expected exit address for Interface "+n)
+			ifc, up, remove, expect := inside("Interface "+n), inside("Move Interface "+n+" up"), inside("Remove Interface "+n), inside("Expected exit address for Interface "+n)
 			// One line, in this order, none over another, with room to
 			// read the longest of this Mac's names.
-			if !(way.X+way.W <= up.X && up.X+up.W <= remove.X) || way.W < 330 {
-				t.Errorf("at %dx%d row %s: the way out is at %+v, Up at %+v and Remove at %+v", size[0], size[1], n, way, up, remove)
+			if !(ifc.X+ifc.W <= up.X && up.X+up.W <= remove.X) || ifc.W < 330 {
+				t.Errorf("at %dx%d row %s: the Interface is at %+v, Up at %+v and Remove at %+v", size[0], size[1], n, ifc, up, remove)
 			}
 			// Under it, from where the line begins.
-			if expect.Y < way.Y+way.H || expect.X != way.X || expect.W < 190 {
-				t.Errorf("at %dx%d row %s: what is expected is at %+v, want it under the line that begins at %v", size[0], size[1], n, expect, way.X)
+			if expect.Y < ifc.Y+ifc.H || expect.X != ifc.X || expect.W < 190 {
+				t.Errorf("at %dx%d row %s: what is expected is at %+v, want it under the line that begins at %v", size[0], size[1], n, expect, ifc.X)
 			}
 			if n == "1" {
 				// With no address to ask for, it has the line.
@@ -2813,7 +3027,7 @@ func TestARowOfTheAllowedInterfacesFitsTheSmallestWindow(t *testing.T) {
 func TestCheckStartsTheSandboxWithItsSetupShown(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
 	v := h.d.view("s1")
-	if got := h.order(partNetwork, sharedFolderField, "Clock Policy", "Resources"); got != partNetwork+" "+sharedFolderField+" Clock Policy Resources" {
+	if got := h.order(sectionNetwork, sharedFolderField, "Clock Policy", "Resources"); got != sectionNetwork+" "+sharedFolderField+" Clock Policy Resources" {
 		t.Errorf("the Setup's parts stand in the order %q", got)
 	}
 	if !h.tt.HasText("Not checked yet. Click Check to start the sandbox and verify the gate.") {
@@ -2828,7 +3042,7 @@ func TestCheckStartsTheSandboxWithItsSetupShown(t *testing.T) {
 		defer h.backend.mu.Unlock()
 		return len(h.backend.started) == 1 && h.backend.started[0].ID == "s1"
 	})
-	if h.backend.saveCount() != 1 || !v.showSetup || !h.tt.HasText(partNetwork) || !h.tt.HasText("Starting…") || h.tt.HasText("Pane 1") {
+	if h.backend.saveCount() != 1 || !v.showSetup || !h.tt.HasText(sectionNetwork) || !h.tt.HasText("Starting…") || h.tt.HasText("Pane 1") {
 		t.Fatalf("after Check: %d saves, and the window shows %q", h.backend.saveCount(), h.tt.Texts())
 	}
 	// A locked gate is said there. The sandbox runs: its first Pane has
@@ -2857,7 +3071,7 @@ func TestCheckStartsTheSandboxWithItsSetupShown(t *testing.T) {
 	// changed: the sandbox is not stopped and not started again, and
 	// the shell is the one its start opened.
 	h.click("Setup")
-	if !h.tt.HasText("Pane 1") || !h.tt.HasText("Terminal") || h.tt.HasText(partNetwork) {
+	if !h.tt.HasText("Pane 1") || !h.tt.HasText("Terminal") || h.tt.HasText(sectionNetwork) {
 		t.Fatalf("the page of a running sandbox shows %q", h.tt.Texts())
 	}
 	if len(h.backend.started) != 1 || len(h.backend.stopped) != 0 || len(h.backend.opened()) != 1 {
@@ -2865,7 +3079,7 @@ func TestCheckStartsTheSandboxWithItsSetupShown(t *testing.T) {
 	}
 	// And the Setup is there to look at, behind its control.
 	h.click("Setup")
-	if !h.tt.HasText(partNetwork) || h.tt.HasText("Terminal") {
+	if !h.tt.HasText(sectionNetwork) || h.tt.HasText("Terminal") {
 		t.Errorf("the Setup of a running sandbox shows %q", h.tt.Texts())
 	}
 	h.click("Setup")
@@ -2873,14 +3087,14 @@ func TestCheckStartsTheSandboxWithItsSetupShown(t *testing.T) {
 	// A sandbox that stops by itself shows its Setup, and says why.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateError, Error: "the gatekeeper stopped"}})
 	h.tt.Frame()
-	if !h.tt.HasText(partNetwork) || !h.tt.HasText("the gatekeeper stopped") || h.tt.HasText("Pane 1") {
+	if !h.tt.HasText(sectionNetwork) || !h.tt.HasText("the gatekeeper stopped") || h.tt.HasText("Pane 1") {
 		t.Errorf("after the sandbox stopped by itself the window shows %q", h.tt.Texts())
 	}
 	// Start, from there, shows its Panes.
 	h.click("Start")
 	h.settle("the second start", func() bool { return len(h.backend.started) == 2 && !v.busy })
 	h.runs("s1")
-	if !h.tt.HasText("Terminal") || h.tt.HasText(partNetwork) {
+	if !h.tt.HasText("Terminal") || h.tt.HasText(sectionNetwork) {
 		t.Errorf("after Start the window shows %q", h.tt.Texts())
 	}
 }
@@ -2936,7 +3150,7 @@ func TestCheckStartsAgainWhatTheSetupChanged(t *testing.T) {
 	if second := h.connOf("s1", 0); second == first || len(h.backend.opened()) != 2 {
 		t.Fatalf("started again, the sandbox shows the session %q, of %d opened", second.id, len(h.backend.opened()))
 	}
-	if !h.tt.HasText(partNetwork) || h.tt.HasText("Terminal") {
+	if !h.tt.HasText(sectionNetwork) || h.tt.HasText("Terminal") {
 		t.Errorf("what the stop said took the Setup out of the page: %q", h.tt.Texts())
 	}
 
@@ -3644,9 +3858,9 @@ func (h *harness) markedAfter(text string) bool {
 	return false
 }
 
-// needs is whether a sandbox needs its user, and why.
+// needs is why a sandbox's sessions need its user, or "" if none do.
 func (h *harness) needs(id string) string {
-	if needs, why := h.d.view(id).needsUser(); needs {
+	if needs, why := h.d.view(id).sessionAttention(); needs {
 		return why
 	}
 	return ""
@@ -3738,21 +3952,23 @@ func TestASessionThatRingsMarksItsSandbox(t *testing.T) {
 		t.Errorf("after the Sandbox Terminal was shown again: %q", why)
 	}
 
-	// A locked gate is the weightier reason, and looking does not open it.
+	// A locked gate also marks the sandbox, and looking does not clear it.
 	h.click("Scraper")
 	say("\a")
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockExitAddressMismatch}})
-	if why := h.needs("s1"); why != "Gate locked: Exit Address Mismatch" {
-		t.Errorf("a locked gate and a ring: %q", why)
+	h.tt.Frame()
+	if !h.d.view("s1").needsUser() || h.marks() != 1 {
+		t.Errorf("a locked gate and a ring: needs=%v marks=%d", h.d.view("s1").needsUser(), h.marks())
 	}
 	h.click("Research")
 	h.settle("a frame", func() bool { return true })
-	if why := h.needs("s1"); why != "Gate locked: Exit Address Mismatch" {
-		t.Errorf("a locked gate that was looked at: %q", why)
+	if !h.d.view("s1").needsUser() || h.marks() != 1 || h.needs("s1") != "" {
+		t.Errorf("a locked gate that was looked at: needs=%v marks=%d session=%q", h.d.view("s1").needsUser(), h.marks(), h.needs("s1"))
 	}
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateOpen}})
-	if why := h.needs("s1"); why != "" {
-		t.Errorf("once the gate opened: %q", why)
+	h.tt.Frame()
+	if h.d.view("s1").needsUser() || h.marks() != 0 {
+		t.Errorf("once the gate opened: needs=%v marks=%d", h.d.view("s1").needsUser(), h.marks())
 	}
 }
 
@@ -3879,76 +4095,107 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 		"NewMirror": true, "SearchStatus": true, "HoveredLink": true,
 	}
 	forbidden := map[string]bool{"ClipboardRead": true, "OnClipboardRequest": true, "OnCopy": true, "OnSearch": true}
-	pkgs, err := parser.ParseDir(token.NewFileSet(), ".", nil, 0)
+	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, shows, notified, links := 0, 0, 0, 0
-	for _, pkg := range pkgs {
-		for name, file := range pkg.Files {
-			if strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			files++
-			ast.Inspect(file, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.CallExpr:
-					sel, ok := n.Fun.(*ast.SelectorExpr)
-					if !ok {
-						return true
+	fset := token.NewFileSet()
+	files, shows, notified, links, termOptions, noClipboardWrites := 0, 0, 0, 0, 0, 0
+	isTrue := func(expr ast.Expr) bool {
+		id, ok := expr.(*ast.Ident)
+		return ok && id.Name == "true"
+	}
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files++
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.CompositeLit:
+				sel, ok := n.Type.(*ast.SelectorExpr)
+				if ok {
+					if x, ok := sel.X.(*ast.Ident); ok && x.Name == "terminal" && sel.Sel.Name == "Options" {
+						termOptions++
 					}
-					if x, ok := sel.X.(*ast.Ident); ok && x.Name == "terminal" && sel.Sel.Name == "View" {
-						shows++
+				}
+			case *ast.CallExpr:
+				sel, ok := n.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if x, ok := sel.X.(*ast.Ident); ok && x.Name == "terminal" && sel.Sel.Name == "View" {
+					shows++
+				}
+				if sel.Sel.Name == "Search" || reads[sel.Sel.Name] && len(n.Args) == 0 {
+					t.Errorf("%s calls %s(): the dashboard reads what a Terminal Session printed", name, sel.Sel.Name)
+				}
+			case *ast.AssignStmt:
+				for i, lhs := range n.Lhs {
+					sel, ok := lhs.(*ast.SelectorExpr)
+					if !ok || i >= len(n.Rhs) {
+						continue
 					}
-					if sel.Sel.Name == "Search" || reads[sel.Sel.Name] && len(n.Args) == 0 {
-						t.Errorf("%s calls %s(): the dashboard reads what a Terminal Session printed", name, sel.Sel.Name)
+					if forbidden[sel.Sel.Name] {
+						t.Errorf("%s sets terminal option %s", name, sel.Sel.Name)
 					}
-				case *ast.AssignStmt:
-					for i, lhs := range n.Lhs {
-						sel, ok := lhs.(*ast.SelectorExpr)
-						if !ok || i >= len(n.Rhs) {
+					switch sel.Sel.Name {
+					case "NoClipboardWrite":
+						if !isTrue(n.Rhs[i]) {
+							t.Errorf("%s sets NoClipboardWrite to something other than true", name)
+						} else {
+							noClipboardWrites++
+						}
+					case "OnTitle":
+						t.Errorf("%s takes a terminal's title, which its program wrote", name)
+					case "OpenLink":
+						// The one taker of a link: openLink, which
+						// TestALinkOpensInTheSandboxsBrowser holds.
+						links++
+						if fn, ok := n.Rhs[i].(*ast.SelectorExpr); !ok || fn.Sel.Name != "openLink" {
+							t.Errorf("%s: a link that was clicked is taken by something other than openLink", name)
+						}
+					case "OnNotify":
+						notified++
+						fn, ok := n.Rhs[i].(*ast.FuncLit)
+						if !ok {
+							t.Errorf("%s: OnNotify is not a function written there, whose parameters could be seen", name)
 							continue
 						}
-						if forbidden[sel.Sel.Name] {
-							t.Errorf("%s sets terminal option %s", name, sel.Sel.Name)
-						}
-						switch sel.Sel.Name {
-						case "OnTitle":
-							t.Errorf("%s takes a terminal's title, which its program wrote", name)
-						case "OpenLink":
-							// The one taker of a link: openLink, which
-							// TestALinkOpensInTheSandboxsBrowser holds.
-							links++
-							if fn, ok := n.Rhs[i].(*ast.SelectorExpr); !ok || fn.Sel.Name != "openLink" {
-								t.Errorf("%s: a link that was clicked is taken by something other than openLink", name)
-							}
-						case "OnNotify":
-							notified++
-							fn, ok := n.Rhs[i].(*ast.FuncLit)
-							if !ok {
-								t.Errorf("%s: OnNotify is not a function written there, whose parameters could be seen", name)
-								continue
-							}
-							for _, field := range fn.Type.Params.List {
-								for _, param := range field.Names {
-									if param.Name != "_" {
-										t.Errorf("%s takes %q of a notification, which the terminal's program wrote", name, param.Name)
-									}
+						for _, field := range fn.Type.Params.List {
+							for _, param := range field.Names {
+								if param.Name != "_" {
+									t.Errorf("%s takes %q of a notification, which the terminal's program wrote", name, param.Name)
 								}
 							}
 						}
 					}
-				case *ast.KeyValueExpr:
-					if key, ok := n.Key.(*ast.Ident); ok && (forbidden[key.Name] || key.Name == "OnTitle" || key.Name == "OnNotify" || key.Name == "OpenLink") {
-						t.Errorf("%s sets %s where the test does not look at it", name, key.Name)
+				}
+			case *ast.KeyValueExpr:
+				key, ok := n.Key.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				if key.Name == "NoClipboardWrite" {
+					if !isTrue(n.Value) {
+						t.Errorf("%s sets NoClipboardWrite to something other than true", name)
+					} else {
+						noClipboardWrites++
 					}
 				}
-				return true
-			})
-		}
+				if forbidden[key.Name] || key.Name == "OnTitle" || key.Name == "OnNotify" || key.Name == "OpenLink" {
+					t.Errorf("%s sets %s where the test does not look at it", name, key.Name)
+				}
+			}
+			return true
+		})
 	}
-	if files < 10 || shows != 1 || notified != 1 || links != 1 {
-		t.Errorf("read %d files, with %d views of a terminal, %d takers of a notification and %d of a link: the test is not reading the dashboard", files, shows, notified, links)
+	if files < 10 || shows != 1 || notified != 1 || links != 1 || termOptions < 1 || noClipboardWrites < termOptions {
+		t.Errorf("read %d files, with %d views of a terminal, %d takers of a notification, %d of a link, %d terminal.Options and %d NoClipboardWrite=true: the test is not holding the dashboard's terminal policy", files, shows, notified, links, termOptions, noClipboardWrites)
 	}
 }
 
@@ -5040,7 +5287,7 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	// The last one's stream ends too: that is said, and trying again
 	// opens the browser's first.
 	h.backend.opens()[2].Close()
-	h.settle("the end of the stream to be said", func() bool { return h.tt.HasText("Try Again") && h.tt.HasText("Viewport stream ended: closed") })
+	h.settle("the end of the stream to be said", func() bool { return h.tt.HasText("Try Again") && h.tt.HasText("Viewport Stream ended: closed") })
 	h.click("Try Again")
 	h.settle("a stream of the browser's first Browser Tab", func() bool {
 		opens := h.backend.opens()
@@ -5243,4 +5490,163 @@ func TestCloseFlushesTheLatestConfigWhileAnEarlierSaveIsBusy(t *testing.T) {
 		b.saved[1][0].Name != "Last" || b.saved[1][0].HostTools.Applications[0] != "Last.app" {
 		t.Errorf("saved snapshots: %+v", b.saved)
 	}
+}
+
+// Each sandbox Setup and each dynamic row owns its own widget identity:
+// undo in one sandbox's Name field does not pull back what was typed in
+// another's, and removing a Host Condition row does not hand its undo
+// history to the row that moves into its slot.
+func TestUndoDoesNotCrossSandboxes(t *testing.T) {
+	h := newHarness(t, []sandbox.Config{gated("s1", "Research"), gated("s2", "Writer")})
+	h.click("Name")
+	h.tt.Key(ui.Cmd, ui.KeyA)
+	h.tt.Type("Alpha")
+	h.tt.Frame()
+	if got := h.d.view("s1").draft.name; got != "Alpha" {
+		t.Fatalf("first sandbox draft name = %q, want Alpha", got)
+	}
+	h.click("Writer")
+	h.tt.Frame()
+	h.click("Name")
+	h.tt.Key(ui.Cmd, ui.KeyZ)
+	h.tt.Frame()
+	h.tt.Frame()
+	if got := h.d.view("s2").draft.name; got != "Writer" {
+		t.Errorf("undo in second sandbox's Name field changed its draft name to %q", got)
+	}
+
+	// Host Condition rows keep stable keys across deletion while keeping
+	// 1-based accessible labels.
+	h.click("Add Host Condition")
+	h.click("Add Host Condition")
+	h.click("Host Condition 1")
+	h.tt.Key(ui.Cmd, ui.KeyA)
+	h.tt.Type("first-condition")
+	h.tt.Frame()
+	h.click("Host Condition 2")
+	h.tt.Key(ui.Cmd, ui.KeyA)
+	h.tt.Type("second-condition")
+	h.tt.Frame()
+	h.click("Remove Host Condition 1")
+	h.tt.Frame()
+	h.click("Host Condition 1")
+	h.tt.Key(ui.Cmd, ui.KeyZ)
+	h.tt.Frame()
+	h.tt.Frame()
+	conds := h.d.view("s2").draft.conditions
+	if len(conds) != 1 || conds[0].value == "first-condition" {
+		t.Errorf("after removing row 1 and undoing in the remaining row, conditions = %+v", conds)
+	}
+}
+
+// Probe URLs are split only by line breaks, so commas inside query
+// parameters stay intact.
+func TestLinesKeepsCommasInURLs(t *testing.T) {
+	got := lines("https://probe.example.com/ip?fields=a,b\nhttps://other.example.com/ip?x=1,2\r\n")
+	want := []string{"https://probe.example.com/ip?fields=a,b", "https://other.example.com/ip?x=1,2"}
+	if !slices.Equal(got, want) {
+		t.Errorf("lines = %q, want %q", got, want)
+	}
+}
+
+// Cloning a sandbox with a near-maximum or multibyte name keeps the
+// clone's name within the 64-rune limit so validation accepts it.
+func TestCloneOfLongNameStaysValid(t *testing.T) {
+	for _, base := range []string{strings.Repeat("n", 62), strings.Repeat("é", 64)} {
+		h := newHarness(t, []sandbox.Config{gated("s1", base)})
+		for range 3 {
+			h.d.clone("s1")
+			cloned := h.d.configs[len(h.d.configs)-1]
+			if errs := cloned.Validate(); len(errs) > 0 {
+				t.Errorf("clone %q of %q is invalid: %v", cloned.Name, base, errs)
+			}
+		}
+	}
+}
+
+// Creating a new Shared Folder refuses a name that already exists and
+// directs the user to pick it from the list instead.
+func TestNewSharedFolderRefusesExistingName(t *testing.T) {
+	h := newHarness(t, []sandbox.Config{gated("s1", "Research"), gated("s2", "Builds")})
+	h.onDisk("notes")
+	saves := h.backend.saveCount()
+
+	h.choose(sharedFolderField, []string{sharedFolderNone, "notes", sharedFolderNew}, sharedFolderNew)
+	h.replace(newSharedFolderName, " notes ")
+	h.click("Save")
+	h.tt.Frame()
+	if h.backend.saveCount() != saves {
+		t.Fatalf("saved a new Shared Folder using an existing name: %+v", h.backend.lastSaved())
+	}
+	if !h.tt.HasText("already exists") {
+		t.Errorf("Setup does not explain that the Shared Folder already exists: %q", h.tt.Texts())
+	}
+}
+
+// The Destroy confirmation dialog stays bound to the sandbox that asked
+// for it even if the selected sandbox changes before Destroy is clicked.
+func TestDestroyAlertTargetsOriginalSandboxAfterSelectionChanges(t *testing.T) {
+	h := newHarness(t, []sandbox.Config{gated("s1", "Research"), gated("s2", "Writer")})
+	h.click("Destroy")
+	h.settle("the question", func() bool { return h.tt.HasText("Destroy “Research”?") })
+
+	// Change selection before confirming the dialog.
+	h.d.selected = "s2"
+	h.tt.Frame()
+	if !h.tt.HasText("Destroy “Research”?") {
+		t.Fatalf("after changing selection, alert says %q", h.tt.Texts())
+	}
+	h.click("Destroy")
+	h.settle("the original sandbox to be destroyed", func() bool { return len(h.d.configs) == 1 })
+	if h.d.configs[0].ID != "s2" || h.d.configs[0].Name != "Writer" {
+		t.Errorf("wrong sandbox survived: %+v", h.d.configs)
+	}
+}
+
+// Listing /Applications runs off the UI thread so a slow filesystem scan
+// does not stall View frames.
+func TestApplicationsLoadsOffTheUIThread(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+
+	cfg := gated("s1", "Research")
+	cfg.SharedFolder = "research"
+
+	h := newHarness(t, []sandbox.Config{cfg})
+	h.backend.mu.Lock()
+	h.backend.applications = []string{"Blender.app"}
+	h.backend.appsPause = func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	h.backend.mu.Unlock()
+	h.d.view("s1").draft.hostTools = true
+
+	// Building a frame must return immediately even while Applications() blocks.
+	frameDone := make(chan struct{})
+	go func() {
+		h.tt.Frame()
+		close(frameDone)
+	}()
+	select {
+	case <-frameDone:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("View blocked waiting for Backend.Applications()")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("Backend.Applications() was not called off-thread")
+	}
+
+	close(release)
+	h.settle("applications to load", func() bool {
+		_, ok := h.tt.Find("Add Allowed Application")
+		return ok
+	})
 }

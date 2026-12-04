@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -34,25 +35,20 @@ func TestTheCageIsASodaliteCage(t *testing.T) {
 // drawn is the cage on a grid after a time, as lines of characters: the
 // nearer of two that stand at one place.
 func drawn(g Grid, columns, rows int, elapsed time.Duration) string {
-	chars, depth := make([]byte, columns*rows), make([]float64, columns*rows)
-	for i := range chars {
-		chars[i], depth[i] = ' ', math.Inf(-1)
-	}
+	var buf Buffer[byte]
+	buf.Reset(columns, rows, ' ')
+	off := false
 	g.Draw(elapsed, func(col, row int, d float64, char byte) {
-		if col < 0 || col >= columns || row < 0 || row >= rows {
-			chars = nil
-			return
-		}
-		if i := row*columns + col; chars != nil && d >= depth[i] {
-			chars[i], depth[i] = char, d
+		if !buf.Put(col, row, d, char) {
+			off = true
 		}
 	})
-	if chars == nil {
+	if off {
 		return "off the grid"
 	}
 	var b strings.Builder
 	for row := 0; row < rows; row++ {
-		b.Write(chars[row*columns : (row+1)*columns])
+		b.Write(buf.Cells[row*columns : (row+1)*columns])
 		b.WriteByte('\n')
 	}
 	return b.String()
@@ -99,22 +95,23 @@ func TestTheCageTurnsAndLooksTheSameAfterAQuarterTurn(t *testing.T) {
 // The cage is read by the window and by the Masthead's generator alike: it
 // imports nothing of the app's and nothing that draws.
 func TestTheCageImportsNothing(t *testing.T) {
-	pkgs, err := parser.ParseDir(token.NewFileSet(), ".", nil, parser.ImportsOnly)
+	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := 0
-	for _, pkg := range pkgs {
-		for name, file := range pkg.Files {
-			files++
-			for _, imp := range file.Imports {
-				if path := strings.Trim(imp.Path.Value, `"`); strings.Contains(path, ".") || strings.HasPrefix(path, "zeolite/") {
-					t.Errorf("%s imports %s", name, path)
-				}
+	fset := token.NewFileSet()
+	for _, name := range names {
+		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range file.Imports {
+			if path := strings.Trim(imp.Path.Value, `"`); strings.Contains(path, ".") || strings.HasPrefix(path, "zeolite/") {
+				t.Errorf("%s imports %s", name, path)
 			}
 		}
 	}
-	if files < 2 {
-		t.Errorf("read %d files: the test is not reading the package", files)
+	if len(names) < 2 {
+		t.Errorf("read %d files: the test is not reading the package", len(names))
 	}
 }

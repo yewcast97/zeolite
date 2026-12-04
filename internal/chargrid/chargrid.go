@@ -5,7 +5,10 @@ package chargrid
 
 import (
 	"image"
+	"image/color"
 	"image/draw"
+	"strconv"
+	"strings"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/gofont/gomonobold"
@@ -41,6 +44,15 @@ func NewFace(width float64) (*Face, error) {
 	}
 	metrics := face.Metrics()
 	return &Face{face: face, Size: size, ascent: float64(metrics.Ascent) / 64, height: float64(metrics.Ascent+metrics.Descent) / 64}, nil
+}
+
+// RGB reads a hexadecimal #rrggbb color of the palette.
+func RGB(hex string) color.NRGBA {
+	v, err := strconv.ParseUint(strings.TrimPrefix(hex, "#"), 16, 32)
+	if err != nil || len(hex) != 7 || hex[0] != '#' {
+		panic("chargrid: " + hex + " is not a color of the palette")
+	}
+	return color.NRGBA{R: uint8(v >> 16), G: uint8(v >> 8), B: uint8(v), A: 255}
 }
 
 // Draw draws a character in a color over an image: at x from its left,

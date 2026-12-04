@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"zeolite/internal/pack"
@@ -32,6 +33,9 @@ type browser struct {
 	// nothing. soon cuts short the wait between two listings.
 	shown chan struct{}
 	soon  chan struct{}
+	// gen increments on each hurry so a failed listing started before
+	// Try Again or choose cannot fail the fresh attempt.
+	gen atomic.Int64
 }
 
 // browserOf is what the dashboard holds of a pack's browser in the
@@ -106,12 +110,15 @@ func (b *browser) seen() {
 	}
 }
 
-// hurry has the browser listed now, not a moment from now.
-func (b *browser) hurry() {
+// hurry has the browser listed now, not a moment from now, and returns
+// the generation of the listing it asked for.
+func (b *browser) hurry() int64 {
+	gen := b.gen.Add(1)
 	select {
 	case b.soon <- struct{}{}:
 	default:
 	}
+	return gen
 }
 
 // close ends the listing.
@@ -127,6 +134,7 @@ func (b *browser) close() {
 func (b *browser) list(ctx context.Context) {
 	d, id := b.sv.d, b.sv.id
 	for {
+		gen := b.gen.Load()
 		tabs, err := d.backend.BrowserTabs(id, b.pack)
 		if ctx.Err() != nil {
 			return
@@ -138,11 +146,19 @@ func (b *browser) list(ctx context.Context) {
 		default:
 		}
 		d.update(func() {
-			// A listing that failed leaves the one before: a stream says
-			// so itself when the browser is gone.
-			if err == nil && ctx.Err() == nil {
-				b.take(tabs)
+			if ctx.Err() != nil {
+				return
 			}
+			if err != nil {
+				for _, vp := range b.views() {
+					if vp.choosing && gen >= vp.wantGen {
+						vp.choosing = false
+						vp.err = "Could not list Browser Tabs: " + err.Error()
+					}
+				}
+				return
+			}
+			b.take(tabs)
 		})
 		select {
 		case <-b.shown:
@@ -284,7 +300,8 @@ func (v *sandboxView) newViewport(p *pane, m pack.Manifest) *viewportView {
 	if p.viewport != nil {
 		p.viewport.close()
 	}
-	p.viewport = &viewportView{sv: v, b: v.browserOf(m), pack: m, shown: make(chan struct{}, 1)}
+	v.viewportSeq++
+	p.viewport = &viewportView{sv: v, b: v.browserOf(m), pack: m, key: v.viewportSeq, shown: make(chan struct{}, 1)}
 	return p.viewport
 }
 

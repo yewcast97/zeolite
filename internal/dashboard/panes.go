@@ -240,7 +240,13 @@ func (v *sandboxView) paneOf(s *session) *pane {
 func (v *sandboxView) sessionFacts(states []sandbox.SessionState) {
 	said := map[string]string{}
 	for _, state := range states {
-		said[state.ID] = state.Agent
+		agent := state.Agent
+		if agent != "" {
+			if _, known := sandbox.KnownAgent(agent); !known {
+				agent = ""
+			}
+		}
+		said[state.ID] = agent
 	}
 	for _, s := range v.sessions {
 		agent, reported := said[s.id]
@@ -327,8 +333,8 @@ func (v *sandboxView) giveKeyboard(p *pane) {
 
 // choose is a click on an Agent Session's glyph: one that is shown gets
 // the keyboard, and one that is Hidden a Pane of its own, where there is
-// room for another: beside the last Pane that can still be divided, or
-// under it where no other stands beside it.
+// room for another: beside the last Pane that can be divided so, or
+// below it where beside is not allowed.
 func (v *sandboxView) choose(s *session) {
 	if !slices.Contains(v.sessions, s) {
 		return
@@ -409,7 +415,7 @@ func (v *sandboxView) asks() (rang, agentEnded bool) {
 func (v *sandboxView) agentSessions() []*session {
 	var out []*session
 	for _, s := range v.sessions {
-		if s.agent != "" {
+		if _, known := sandbox.KnownAgent(s.agent); known {
 			out = append(out, s)
 		}
 	}
@@ -440,10 +446,10 @@ func (v *sandboxView) panesView(c *ui.Context) {
 	}
 	// What a strip's controls ask is done once every Pane is built: a
 	// Pane that closed would move the ones still to be built.
-	var asked func()
-	v.partView(c, v.root, &asked)
-	if asked != nil {
-		asked()
+	var action func()
+	v.partView(c, v.root, &action)
+	if action != nil {
+		action()
 	}
 }
 
@@ -488,7 +494,7 @@ func (v *sandboxView) paneView(c *ui.Context, p *pane) func() {
 			switch s := p.session; {
 			case p.viewport != nil:
 				ui.Text(c, p.viewport.pack.Title).MaxLines(1).Shrink(1).MinWidth(0).Margin(0, 0, 0, t.Space(2))
-			case s != nil && s.agent != "":
+			case s != nil && agentTitle(s.agent) != "":
 				ui.Text(c, agentTitle(s.agent)).MaxLines(1).Shrink(1).MinWidth(0).Margin(0, 0, 0, t.Space(2))
 			}
 			// A link that was clicked here went to this Mac's clipboard:
@@ -528,7 +534,7 @@ func (v *sandboxView) paneView(c *ui.Context, p *pane) func() {
 		})
 		switch {
 		case p.viewport != nil:
-			ui.Column(c.Key("viewport-of-pane")).Grow(1).FillWidth().Children(func() { p.viewport.view(c, name) })
+			ui.Column(c.Key(fmt.Sprintf("viewport-%d", p.viewport.key))).Grow(1).FillWidth().Children(func() { p.viewport.view(c, name) })
 		case p.session != nil:
 			c.Key("session-" + p.session.id)
 			terminal.View(c, p.session.term).Grow(1).FillWidth().Bind(&p.focus)

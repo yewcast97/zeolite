@@ -18,7 +18,13 @@ type sandboxView struct {
 	// showCalls is whether the MCP calls show in the Panes' place.
 	showCalls bool
 	// busy is true while a start, a stop or a destroy is under way.
-	busy bool
+	// starting and stopping distinguish which operation is in flight so
+	// Stop can cancel an in-flight Start. startSeq invalidates an earlier
+	// Start completion once Stop or another Start supersedes it.
+	busy     bool
+	starting bool
+	stopping bool
+	startSeq int
 
 	// What the sandbox last reported.
 	status      sandbox.Status
@@ -48,11 +54,12 @@ type sandboxView struct {
 	// order they stand, listed again whenever the parts change: one while
 	// the sandbox runs, and up to sixteen. paneSeq numbers the Panes as
 	// they are made, and partSeq the parts that are divided.
-	sessions []*session
-	root     *part
-	panes    []*pane
-	paneSeq  int
-	partSeq  int
+	sessions    []*session
+	root        *part
+	panes       []*pane
+	paneSeq     int
+	partSeq     int
+	viewportSeq int
 	// keyboard is the Pane the keyboard was in when the Panes were last
 	// built, nil where it was in none.
 	keyboard *pane
@@ -91,20 +98,16 @@ func (v *sandboxView) panesShown() bool {
 	return running(v.status.State) && !v.showSetup && !v.showCalls
 }
 
-// needsUser is whether the sandbox needs its user, and why, in the
-// app's own words, the weightiest reason first: its gate is locked; a
-// Terminal Session rang or sent a notification and has not been looked
-// at since; an agent ended in a session that was Hidden; a Terminal
-// Session ended by itself while the sandbox was not shown.
-func (v *sandboxView) needsUser() (bool, string) {
-	switch {
-	case v.status.State == sandbox.StateGateLocked:
-		if v.status.LockReason == "" {
-			return true, "Gate locked"
-		}
-		return true, "Gate locked: " + string(v.status.LockReason)
+// needsUser is whether the sandbox needs its user: its gate is locked,
+// a Terminal Session rang or sent a notification and has not been
+// looked at since, an agent ended in a session that was Hidden, or a
+// Terminal Session ended by itself while the sandbox was not shown.
+func (v *sandboxView) needsUser() bool {
+	if v.status.State == sandbox.StateGateLocked {
+		return true
 	}
-	return v.sessionAttention()
+	needs, _ := v.sessionAttention()
+	return needs
 }
 
 func (v *sandboxView) sessionAttention() (bool, string) {
@@ -168,7 +171,7 @@ func (v *sandboxView) view(c *ui.Context) {
 		return
 	}
 	t := c.Theme()
-	ui.Column(c).Fill().Children(func() {
+	ui.Column(c.Key("sandbox-" + v.id)).Fill().Children(func() {
 		// The Header is the window's title bar here: it drags the window.
 		// It holds the sandbox's name, the glyphs of its Agent Sessions and
 		// what can be done with it, each a glyph: its state is its Card's
@@ -196,21 +199,21 @@ func (v *sandboxView) view(c *ui.Context) {
 					v.d.start(v.id)
 				}
 			} else {
-				if glyphButton(c, "stop", glyphStop, "Stop").Disabled(v.busy).Clicked() {
+				if glyphButton(c, "stop", glyphStop, "Stop").Disabled(v.busy && !v.starting).Clicked() {
 					v.d.stop(v.id)
 				}
 				// Setup shows the Setup in the page's place while the
 				// sandbox starts or runs, and the page again.
-				if toggle(c, "setup", glyphConfigure, "Setup", v.showSetup).Clicked() {
+				if toggle(c, "setup", glyphSetup, "Setup", v.showSetup).Clicked() {
 					v.showSetup = !v.showSetup
 				}
 			}
-			if glyphButton(c, "clone", glyphClone, "Clone").Clicked() {
+			if glyphButton(c, "clone", glyphCopy, "Clone").Clicked() {
 				v.d.clone(v.id)
 			}
 			// A start under way would race the deletion of the Home.
-			if glyphButton(c, "destroy", glyphDestroy, "Destroy").Disabled(v.busy).Clicked() {
-				v.d.destroying = true
+			if glyphButton(c, "destroy", glyphTrash, "Destroy").Disabled(v.busy).Clicked() {
+				v.d.destroyingID = v.id
 			}
 		})
 		if v.status.State == sandbox.StateError && v.status.Error != "" {

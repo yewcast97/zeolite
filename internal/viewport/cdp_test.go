@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -12,11 +13,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/websocket"
 )
@@ -521,6 +525,9 @@ func TestViewportOperationsReturnTheirCause(t *testing.T) {
 	if _, err := s.Next(ctx); err != io.EOF {
 		t.Errorf("ended stream returned %v", err)
 	}
+	if err := (&Stream{}).Close(); err != nil {
+		t.Errorf("closing a zero stream returned %v", err)
+	}
 	if err := s.CloseTab(ctx); err != io.EOF {
 		t.Errorf("closing a tab returned %v", err)
 	}
@@ -546,14 +553,14 @@ func TestStreamEnds(t *testing.T) {
 	}
 	s.Close()
 
-	// A browser with no page.
+	// A browser with no Browser Tab.
 	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `[]`) }))
 	defer empty.Close()
 	_, err = OpenCDP(ctx, func(ctx context.Context) (io.ReadWriteCloser, error) {
 		return net.Dial("tcp", empty.Listener.Addr().String())
 	}, 9222, "")
-	if err == nil || !strings.Contains(err.Error(), "no page") {
-		t.Errorf("a browser without pages gave %v", err)
+	if err == nil || !strings.Contains(err.Error(), "no Browser Tab") {
+		t.Errorf("a browser without Browser Tabs gave %v", err)
 	}
 }
 
@@ -730,9 +737,372 @@ func TestAddress(t *testing.T) {
 		"127.0.0.1:8000/site":          "http://127.0.0.1:8000/site",
 		"[::1]:3000":                   "http://[::1]:3000",
 		"198.51.100.4":                 "https://198.51.100.4",
+		"example.com/p?u=https://a":    "https://example.com/p?u=https://a",
+		"foo:bar?u=http://a":           "https://foo:bar?u=http://a",
 	} {
 		if got := Address(typed); got != want {
 			t.Errorf("the address of %q is %q, want %q", typed, got, want)
 		}
+	}
+}
+
+// Closing a stream closes its underlying connection directly and does not
+// wait behind a blocked write on a stalled browser.
+func TestCloseDoesNotWaitBehindABlockedWrite(t *testing.T) {
+	stop := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/list", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `[{"id":"page1","type":"page","title":"x","url":"about:blank"}]`)
+	})
+	mux.Handle("/devtools/page/page1", websocket.Handler(func(ws *websocket.Conn) {
+		<-stop // never reads
+	}))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	defer close(stop)
+	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := OpenCDP(ctx, dial, 9222, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := make(chan error, 1)
+	go func() { sent <- s.Text(strings.Repeat("x", 8<<20)) }()
+	select {
+	case err := <-sent:
+		t.Fatalf("the write returned before Close: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Errorf("Close returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close blocked behind an active write")
+	}
+	select {
+	case <-sent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the blocked write did not unblock after Close")
+	}
+}
+
+// Frames larger than requested or with forged oversized JPEG headers are
+// skipped without decoding or stalling the screencast.
+func TestOversizedAndHeaderBombFramesAreSkippedWithoutStalling(t *testing.T) {
+	const side = 6000
+	big := image.NewGray(image.Rect(0, 0, side, side))
+	var bigBuf bytes.Buffer
+	if err := jpeg.Encode(&bigBuf, big, nil); err != nil {
+		t.Fatal(err)
+	}
+	oversized := base64.StdEncoding.EncodeToString(bigBuf.Bytes())
+
+	small := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	var sb bytes.Buffer
+	if err := jpeg.Encode(&sb, small, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw := append([]byte(nil), sb.Bytes()...)
+	at := bytes.Index(raw, []byte{0xFF, 0xC0})
+	if at < 0 {
+		t.Fatal("no SOF0 marker")
+	}
+	raw[at+5], raw[at+6] = 0x4E, 0x20 // 20000
+	raw[at+7], raw[at+8] = 0x4E, 0x20 // 20000
+	bomb := base64.StdEncoding.EncodeToString(raw)
+
+	good := image.NewRGBA(image.Rect(0, 0, 64, 36))
+	var goodBuf bytes.Buffer
+	if err := jpeg.Encode(&goodBuf, good, nil); err != nil {
+		t.Fatal(err)
+	}
+	valid := base64.StdEncoding.EncodeToString(goodBuf.Bytes())
+
+	var mu sync.Mutex
+	var acks []int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/list", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `[{"id":"page1","type":"page","title":"x","url":"about:blank"}]`)
+	})
+	mux.Handle("/devtools/page/page1", websocket.Handler(func(ws *websocket.Conn) {
+		step := 0
+		sendFrame := func(data string, id int) {
+			websocket.JSON.Send(ws, map[string]any{
+				"method": "Page.screencastFrame",
+				"params": map[string]any{
+					"data":      data,
+					"sessionId": id,
+					"metadata":  map[string]any{"deviceWidth": 1280, "deviceHeight": 720},
+				},
+			})
+		}
+		for {
+			var c command
+			if err := websocket.JSON.Receive(ws, &c); err != nil {
+				return
+			}
+			switch c.Method {
+			case "Page.startScreencast":
+				step = 1
+				sendFrame(oversized, 1)
+			case "Page.screencastFrameAck":
+				id := int(c.Params["sessionId"].(float64))
+				mu.Lock()
+				acks = append(acks, id)
+				mu.Unlock()
+				step++
+				switch step {
+				case 2:
+					sendFrame(bomb, 2)
+				case 3:
+					sendFrame(valid, 3)
+				}
+			}
+		}
+	}))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := OpenCDP(ctx, dial, 9222, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f, err := s.Next(ctx)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := f.Image.Bounds(); b.Dx() != 64 || b.Dy() != 36 {
+		t.Fatalf("Next returned frame of %v, want 64x36 valid frame", b)
+	}
+	if allocMB := (after.TotalAlloc - before.TotalAlloc) >> 20; allocMB > 32 {
+		t.Errorf("skipping oversized and header-bomb frames allocated %d MiB", allocMB)
+	}
+	mu.Lock()
+	gotAcks := append([]int(nil), acks...)
+	mu.Unlock()
+	if !slices.Equal(gotAcks, []int{1, 2}) {
+		t.Errorf("dropped frames acked %v, want [1 2]", gotAcks)
+	}
+}
+
+// Listing Browser Tabs streams past an oversized address on one tab,
+// strips control and bidi characters from titles, and still allows
+// opening another Browser Tab.
+func TestListingStreamsPastAnOversizedAddress(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/list", func(w http.ResponseWriter, r *http.Request) {
+		long := "data:text/html," + strings.Repeat("a", 1100000)
+		json.NewEncoder(w).Encode([]map[string]any{
+			{"id": "page1", "type": "page", "title": "hi\x1b[31m\u202e\nthere", "url": long, "extra": map[string]any{"nested": []any{1, true, nil, strings.Repeat("z", 50000)}}},
+			{"id": "page2", "type": "page", "title": "y", "url": "about:blank"},
+		})
+	})
+	mux.Handle("/devtools/page/page2", websocket.Handler(func(ws *websocket.Conn) {
+		var raw json.RawMessage
+		for websocket.JSON.Receive(ws, &raw) == nil {
+		}
+	}))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tabs, err := Tabs(ctx, dial, 9222)
+	if err != nil {
+		t.Fatalf("Tabs failed on oversized listing: %v", err)
+	}
+	if len(tabs) != 2 || tabs[0].ID != "page1" || tabs[1].ID != "page2" || tabs[1].Address != "about:blank" {
+		t.Fatalf("Tabs = %+v", tabs)
+	}
+	if len(tabs[0].Address) > maxTabAddressBytes || !utf8.ValidString(tabs[0].Address) {
+		t.Errorf("page1 address length %d (valid=%v)", len(tabs[0].Address), utf8.ValidString(tabs[0].Address))
+	}
+	if tabs[0].Title != "hi[31m there" {
+		t.Errorf("sanitized title = %q, want %q", tabs[0].Title, "hi[31m there")
+	}
+	s, err := OpenCDP(ctx, dial, 9222, "page2")
+	if err != nil {
+		t.Fatalf("OpenCDP on page2 failed: %v", err)
+	}
+	s.Close()
+}
+
+// A browser that accepts the connection and never answers the websocket
+// handshake returns when ctx expires.
+func TestHandshakeIsBoundedByContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var mu sync.Mutex
+	first := true
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			isFirst := first
+			first = false
+			mu.Unlock()
+			if isFirst {
+				go func() {
+					buf := make([]byte, 4096)
+					c.Read(buf)
+					body := `[{"id":"page1","type":"page","title":"x","url":"about:blank"}]`
+					io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\nConnection: close\r\n\r\n"+body)
+					c.Close()
+				}()
+				continue
+			}
+			go func() { io.Copy(io.Discard, c); c.Close() }()
+		}
+	}()
+	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", ln.Addr().String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := OpenCDP(ctx, dial, 9222, ""); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("OpenCDP returned %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OpenCDP did not respect ctx during websocket handshake")
+	}
+}
+
+// Unbounded HTTP headers fail within the header budget, and untrusted
+// browser error messages are truncated before returning.
+func TestUnboundedHeadersAndErrorMessagesAreBounded(t *testing.T) {
+	// Endless headers.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 1024)
+		c.Read(buf)
+		io.WriteString(c, "HTTP/1.1 200 OK\r\n")
+		line := "X-Pad: " + strings.Repeat("a", 4096) + "\r\n"
+		for range 100 {
+			if _, err := io.WriteString(c, line); err != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dialHdr := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", ln.Addr().String())
+	}
+	if _, err := Tabs(ctx, dialHdr, 9222); err == nil {
+		t.Fatal("endless HTTP headers succeeded")
+	}
+
+	// Huge non-200 error body and huge CDP error message are truncated.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/list", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, strings.Repeat("E", 50000))
+	})
+	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"webSocketDebuggerUrl": "ws://" + r.Host + "/devtools/browser/its-own"})
+	})
+	mux.Handle("/devtools/browser/its-own", websocket.Handler(func(ws *websocket.Conn) {
+		var c command
+		if websocket.JSON.Receive(ws, &c) == nil {
+			websocket.JSON.Send(ws, map[string]any{"id": c.ID, "error": map[string]any{"message": strings.Repeat("M", 10000)}})
+		}
+	}))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}
+	if _, err := Tabs(ctx, dial, 9222); err == nil || len(err.Error()) > 400 {
+		t.Errorf("huge HTTP error returned err of length %d: %v", len(err.Error()), err)
+	}
+	if _, err := NewTab(ctx, dial, 9222, "about:blank"); err == nil || len(err.Error()) > 400 {
+		t.Errorf("huge CDP error returned err of length %d: %v", len(err.Error()), err)
+	}
+}
+
+// A duplicate answer for the same command ID never blocks the stream's
+// reader goroutine.
+func TestDuplicateCommandAnswerDoesNotStallReader(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/list", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `[{"id":"page1","type":"page","title":"x","url":"about:blank"}]`)
+	})
+	mux.Handle("/devtools/page/page1", websocket.Handler(func(ws *websocket.Conn) {
+		for {
+			var c command
+			if err := websocket.JSON.Receive(ws, &c); err != nil {
+				return
+			}
+			if c.Method == "Page.getNavigationHistory" {
+				// Send the same ID three times in a row.
+				reply := map[string]any{"id": c.ID, "result": map[string]any{"currentIndex": 0, "entries": []any{}}}
+				websocket.JSON.Send(ws, reply)
+				websocket.JSON.Send(ws, reply)
+				websocket.JSON.Send(ws, reply)
+			}
+		}
+	}))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := OpenCDP(ctx, dial, 9222, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Back(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// If the reader had stalled on the duplicate answer, a second Back would time out.
+	if err := s.Back(ctx); err != nil {
+		t.Fatalf("second command after duplicate answers failed: %v", err)
 	}
 }

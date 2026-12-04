@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,9 +53,9 @@ func (v *sandboxView) mcpCallsView(c *ui.Context) {
 		}
 		ui.Row(c).Gap(t.Space(2.5)).Padding(t.Space(1), t.Space(2)).Font(chromeFont).Children(func() {
 			ui.Text(c, call.Time.Local().Format("15:04:05")).FontSize(textSmall).TextColor(t.TextMuted)
-			ui.Text(c, call.Server).FontSize(textSmall).Bold()
+			ui.Text(c, cleanLine(call.Server)).FontSize(textSmall).Bold().MaxLines(1)
 			ui.Text(c, direction).FontSize(textSmall).TextColor(t.TextMuted)
-			ui.Text(c, what+" "+call.Summary).FontSize(textSmall)
+			ui.Text(c, cleanLine(what+" "+call.Summary)).FontSize(textSmall).MaxLines(1)
 		})
 	}).Grow(1).FillWidth().Label(mcpCallsLabel)
 }
@@ -110,19 +111,38 @@ func (v *sandboxView) facts() []fact {
 		fact{"Probe latency", latency(v.gate.ProbeLatency)},
 		fact{"Packets", fmt.Sprintf("%d passed, %d rejected", v.gate.PacketsPassed, v.gate.PacketsRejected)},
 	)
-	clock := v.workstation.Clock
-	if clock == "" {
-		clock = "…"
+	clock := "…"
+	if parsed, err := time.Parse(time.RFC3339, v.workstation.Clock); err == nil {
+		clock = parsed.Format(time.RFC3339)
 	}
 	facts = append(facts, fact{"Sandbox clock", clock})
+	seenPacks := map[string]bool{}
 	for _, d := range v.workstation.Daemons {
-		state := "ready"
-		if !d.Ready {
-			state = d.Error
+		if !slices.Contains(v.running.Packs, d.Pack) || seenPacks[d.Pack] {
+			continue
 		}
-		facts = append(facts, fact{d.Pack, state})
+		seenPacks[d.Pack] = true
+		facts = append(facts, fact{d.Pack, daemonStatus(d)})
 	}
 	return facts
+}
+
+// daemonStatus maps a workstation daemon's reported state strictly to
+// app-owned words so untrusted workstation output never reaches a Card.
+func daemonStatus(d sandbox.DaemonState) string {
+	if d.Ready {
+		return "ready"
+	}
+	switch {
+	case d.Error == "it did not start":
+		return "it did not start"
+	case d.Error == "it exited" || strings.HasPrefix(d.Error, "it exited: "):
+		return "it exited"
+	case d.Error == "not accepting connections yet":
+		return "not accepting connections yet"
+	default:
+		return "not ready"
+	}
 }
 
 // expectedAt says what is expected of the exit address at the Interface

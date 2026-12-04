@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"zeolite/internal/chargrid"
 	"zeolite/internal/palette"
 )
 
@@ -126,7 +127,7 @@ func TestIconIsDrawnInThePalette(t *testing.T) {
 	if _, _, _, a := img.At(4, 4).RGBA(); a != 0 {
 		t.Error("the icon's corner is not clear")
 	}
-	panel, accent := rgb(palette.Panel), rgb(palette.Accent)
+	panel, accent := chargrid.RGB(palette.Panel), chargrid.RGB(palette.Accent)
 	if got := img.NRGBAAt(margin+radius, margin+20); got != panel {
 		t.Errorf("the square is %v, want the panel's %v", got, panel)
 	}

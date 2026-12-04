@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,25 +14,26 @@ import (
 // generator alike: it imports nothing of the app's and nothing that
 // draws.
 func TestThePaletteImportsNothing(t *testing.T) {
-	pkgs, err := parser.ParseDir(token.NewFileSet(), ".", nil, parser.ImportsOnly)
+	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := 0
-	for _, pkg := range pkgs {
-		for name, file := range pkg.Files {
-			files++
-			for _, imp := range file.Imports {
-				path := strings.Trim(imp.Path.Value, `"`)
-				if strings.HasSuffix(name, "_test.go") && !strings.Contains(path, ".") && !strings.HasPrefix(path, "zeolite") {
-					continue // a test may use the standard library
-				}
-				t.Errorf("%s imports %s", name, path)
+	fset := token.NewFileSet()
+	for _, name := range names {
+		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range file.Imports {
+			path := strings.Trim(imp.Path.Value, `"`)
+			if strings.HasSuffix(name, "_test.go") && !strings.Contains(path, ".") && !strings.HasPrefix(path, "zeolite") {
+				continue // a test may use the standard library
 			}
+			t.Errorf("%s imports %s", name, path)
 		}
 	}
-	if files < 2 {
-		t.Errorf("read %d files: the test is not reading the package", files)
+	if len(names) < 2 {
+		t.Errorf("read %d files: the test is not reading the package", len(names))
 	}
 }
 

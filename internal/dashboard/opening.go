@@ -111,7 +111,7 @@ func (o *opening) paint(p *ui.Painter, r ui.Rect) {
 		for tone, color := range colors {
 			line = line[:0]
 			for col := 0; col < openingColumns; col++ {
-				c := o.grid.cells[row*openingColumns+col]
+				c := o.grid.buf.At(col, row)
 				if c.char == 0 || int(c.tone) != tone {
 					continue
 				}
@@ -149,16 +149,12 @@ type openingCell struct {
 	// char is the character, 0 where nothing is drawn.
 	char byte
 	tone openingTone
-	// agent is which agent's glyph the character is a mark of, counted
-	// from one in the order of the agents the app knows; 0 for none.
-	agent uint8
 }
 
 // openingGrid is the Opening at one moment: its characters, and how near
 // what each one shows is, so that what is near hides what is far.
 type openingGrid struct {
-	cells []openingCell
-	depth []float64
+	buf cage.Buffer[openingCell]
 }
 
 // The characters of a glyph. A line of characters is as high as two of
@@ -215,38 +211,18 @@ func glyphBends(n, line int, elapsed time.Duration) int {
 // them are: each has a share of its own, so that they come and go one by
 // one.
 func shows(col, row int, part float64) bool {
-	h := uint32(col)*73856093 ^ uint32(row)*19349663
-	h ^= h >> 13
-	h *= 0x5bd1e995
-	h ^= h >> 15
+	h := cage.CellMix(cage.CellSeed(col, row))
 	return float64(h%1000)/1000 < part
-}
-
-// put draws a character where nothing nearer is drawn yet. A character
-// that is 0 draws nothing, and hides what is farther.
-func (g *openingGrid) put(col, row int, depth float64, c openingCell) {
-	if col < 0 || col >= openingColumns || row < 0 || row >= openingRows {
-		return
-	}
-	if i := row*openingColumns + col; depth >= g.depth[i] {
-		g.cells[i], g.depth[i] = c, depth
-	}
 }
 
 // draw makes the grid what the Opening is after a time.
 func (g *openingGrid) draw(elapsed time.Duration) {
-	if len(g.cells) == 0 {
-		g.cells = make([]openingCell, openingColumns*openingRows)
-		g.depth = make([]float64, openingColumns*openingRows)
-	}
-	for i := range g.cells {
-		g.cells[i], g.depth[i] = openingCell{}, math.Inf(-1)
-	}
+	g.buf.Reset(openingColumns, openingRows, openingCell{})
 
 	// The cage, as the Masthead's is: where it stands on this grid is the
 	// theme's.
 	openingCage.Draw(elapsed, func(col, row int, depth float64, char byte) {
-		g.put(col, row, depth, openingCell{char: char})
+		g.buf.Put(col, row, depth, openingCell{char: char})
 	})
 	// The glyphs, and around each a rim of nothing, which keeps the glyph
 	// apart from what is behind it.
@@ -270,12 +246,12 @@ func (g *openingGrid) draw(elapsed time.Duration) {
 					if pass == 0 {
 						for dy := -1; dy <= 1; dy++ {
 							for dx := -1; dx <= 1; dx++ {
-								g.put(at+dx, top+y+dy, p[2]-0.01, openingCell{})
+								g.buf.Put(at+dx, top+y+dy, p[2]-0.01, openingCell{})
 							}
 						}
 						continue
 					}
-					g.put(at, top+y, p[2], openingCell{char: char, tone: tone, agent: uint8(n + 1)})
+					g.buf.Put(at, top+y, p[2], openingCell{char: char, tone: tone})
 				}
 			}
 		}
@@ -283,7 +259,7 @@ func (g *openingGrid) draw(elapsed time.Duration) {
 	// The app's name, under the cage.
 	for i := 0; i < len(openingName); i++ {
 		if openingName[i] != ' ' {
-			g.put((openingColumns-len(openingName))/2+i, openingNameRow, math.Inf(1), openingCell{char: openingName[i]})
+			g.buf.Put((openingColumns-len(openingName))/2+i, openingNameRow, math.Inf(1), openingCell{char: openingName[i]})
 		}
 	}
 
@@ -291,9 +267,9 @@ func (g *openingGrid) draw(elapsed time.Duration) {
 	// by one as it ends.
 	part := math.Min(elapsed.Seconds(), (openingLasts-elapsed).Seconds()) / openingDissolves.Seconds()
 	if part < 1 {
-		for i := range g.cells {
+		for i := range g.buf.Cells {
 			if !shows(i%openingColumns, i/openingColumns, part) {
-				g.cells[i] = openingCell{}
+				g.buf.Cells[i] = openingCell{}
 			}
 		}
 	}
