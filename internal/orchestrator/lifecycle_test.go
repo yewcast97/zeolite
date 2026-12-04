@@ -121,7 +121,9 @@ type podDaemon struct {
 	asked         []string
 
 	// Optional test hooks.
+	onBuild            func(tag, network string, ctx context.Context)
 	onCreate           func(name string, hc container.HostConfig) (status int, msg string)
+	onCreateAfter      func(c *fakeContainer, ctx context.Context) bool // returns true to drop response without replying
 	onRemove           func(target string, ctx context.Context) (status int, msg string)
 	onInspect          func(target string) (status int, body string)
 	onVolumeRemove     func(name string, ctx context.Context) (status int, msg string)
@@ -196,8 +198,19 @@ func (d *podDaemon) serve(w http.ResponseWriter, r *http.Request) {
 
 	case path == "/build":
 		io.Copy(io.Discard, r.Body)
+		tag := r.URL.Query().Get("t")
+		netMode := r.URL.Query().Get("networkmode")
 		d.mu.Lock()
-		d.images[r.URL.Query().Get("t")] = true
+		onBuild := d.onBuild
+		d.mu.Unlock()
+		if onBuild != nil {
+			onBuild(tag, netMode, r.Context())
+			if r.Context().Err() != nil {
+				return
+			}
+		}
+		d.mu.Lock()
+		d.images[tag] = true
 		d.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"stream":"Step 1/1 : FROM scratch"}`+"\n")
@@ -279,7 +292,11 @@ func (d *podDaemon) serve(w http.ResponseWriter, r *http.Request) {
 		c.exitCode = d.runOnceExit
 		d.containers[id] = c
 		d.byName[name] = c
+		after := d.onCreateAfter
 		d.mu.Unlock()
+		if after != nil && after(c, r.Context()) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(map[string]string{"Id": id})
@@ -1139,9 +1156,29 @@ func TestStopRacingCarryStopsCarrier(t *testing.T) {
 		startErr <- o.Start(context.Background(), testSandboxConfig("s1"), nil, opts)
 	}()
 	<-inCarry
-	o.Stop(context.Background(), "s1")
+	stopDone := make(chan struct{})
+	go func() {
+		o.Stop(context.Background(), "s1")
+		close(stopDone)
+	}()
+	// Wait until Stop has claimed stopping before Carry returns.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		o.mu.Lock()
+		p := o.running["s1"]
+		o.mu.Unlock()
+		if p != nil && p.isStopping() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	close(releaseCarry)
 
+	select {
+	case <-stopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop hung after racing opts.Carry")
+	}
 	select {
 	case err := <-startErr:
 		if err == nil {
@@ -1155,6 +1192,143 @@ func TestStopRacingCarryStopsCarrier(t *testing.T) {
 	carrier.mu.Unlock()
 	if stopped == 0 {
 		t.Error("Carrier created concurrently with Stop was leaked (Stop never called)")
+	}
+}
+
+// Canceling Start via Stop while ensureWorkstationImage is reading
+// p.gatekeeper and building the workstation image has no data race and
+// cleans up cleanly.
+func TestStopDuringEnsureWorkstationImageHasNoRace(t *testing.T) {
+	d := newPodDaemon(t)
+	inWSBuild := make(chan struct{})
+	d.onBuild = func(tag, network string, ctx context.Context) {
+		if strings.HasPrefix(tag, "zeolite-workstation:") {
+			close(inWSBuild)
+			<-ctx.Done()
+		}
+	}
+	var mu sync.Mutex
+	var statuses []sandbox.Status
+	o, err := New(context.Background(), d.endpoint(), func(u sandbox.Update) {
+		if u.Status != nil {
+			mu.Lock()
+			statuses = append(statuses, *u.Status)
+			mu.Unlock()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { o.Close(context.Background()) })
+	if err := o.LoadBackstop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	startErr := make(chan error, 1)
+	opts, _ := testStartOptions()
+	go func() {
+		startErr <- o.Start(context.Background(), testSandboxConfig("s1"), nil, opts)
+	}()
+
+	<-inWSBuild
+	o.Stop(context.Background(), "s1")
+
+	select {
+	case err := <-startErr:
+		if err == nil {
+			t.Fatal("Start succeeded after Stop canceled workstation image build")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after Stop canceled workstation image build")
+	}
+	d.mu.Lock()
+	_, gkAlive := d.byName[GatekeeperContainer("s1")]
+	d.mu.Unlock()
+	if gkAlive {
+		t.Error("gatekeeper survived Stop during ensureWorkstationImage")
+	}
+	mu.Lock()
+	got := slices.Clone(statuses)
+	mu.Unlock()
+	if len(got) == 0 || got[len(got)-1].State != sandbox.StateStopped {
+		t.Errorf("statuses = %+v, want final StateStopped", got)
+	}
+}
+
+// If Stop cancels Start mid-ContainerCreate after the daemon already created
+// the container (before the HTTP response returns), Stop waits for Start to
+// settle and removes the container before returning.
+func TestStopRacingContainerCreateRemovesLeakedContainer(t *testing.T) {
+	for _, targetName := range []string{GatekeeperContainer("s1"), WorkstationContainer("s1")} {
+		t.Run(targetName, func(t *testing.T) {
+			d := newPodDaemon(t)
+			createdOnDaemon := make(chan struct{})
+			d.onCreateAfter = func(c *fakeContainer, ctx context.Context) bool {
+				if c.name == targetName {
+					close(createdOnDaemon)
+					<-ctx.Done()
+					return true
+				}
+				return false
+			}
+			var mu sync.Mutex
+			var statuses []sandbox.Status
+			o, err := New(context.Background(), d.endpoint(), func(u sandbox.Update) {
+				if u.Status != nil {
+					mu.Lock()
+					statuses = append(statuses, *u.Status)
+					mu.Unlock()
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { o.Close(context.Background()) })
+			if err := o.LoadBackstop(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			startErr := make(chan error, 1)
+			opts, _ := testStartOptions()
+			go func() {
+				startErr <- o.Start(context.Background(), testSandboxConfig("s1"), nil, opts)
+			}()
+
+			<-createdOnDaemon
+			o.Stop(context.Background(), "s1")
+
+			// Before Stop returns, the container created on the daemon must be gone.
+			d.mu.Lock()
+			_, stillByName := d.byName[targetName]
+			_, gkStill := d.byName[GatekeeperContainer("s1")]
+			_, wsStill := d.byName[WorkstationContainer("s1")]
+			d.mu.Unlock()
+			if stillByName || gkStill || wsStill {
+				t.Errorf("container leaked after Stop raced ContainerCreate(%s): target=%v gk=%v ws=%v", targetName, stillByName, gkStill, wsStill)
+			}
+			select {
+			case err := <-startErr:
+				if err == nil {
+					t.Fatal("Start returned nil after Stop raced ContainerCreate")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Start did not return after Stop raced ContainerCreate")
+			}
+			if err := o.RemoveHome(context.Background(), "s1"); err != nil {
+				t.Errorf("RemoveHome failed after Stop: %v", err)
+			}
+			mu.Lock()
+			got := slices.Clone(statuses)
+			mu.Unlock()
+			if len(got) == 0 || got[len(got)-1].State != sandbox.StateStopped {
+				t.Errorf("statuses = %+v, want final StateStopped", got)
+			}
+			for _, s := range got {
+				if s.State == sandbox.StateError {
+					t.Errorf("unexpected StateError when Stop raced ContainerCreate: %+v", got)
+				}
+			}
+		})
 	}
 }
 

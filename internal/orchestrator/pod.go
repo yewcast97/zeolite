@@ -66,10 +66,23 @@ type pod struct {
 	mcpServers map[string]bool
 	// stop ends the pod's goroutines and its heartbeat stream.
 	stop context.CancelFunc
+	// startDone, when non-nil, is closed when Start finishes its setup
+	// body (before Start's own error-path teardown runs) so Stop waits
+	// for any in-flight ContainerCreate/Carry to settle before teardown.
+	startDone chan struct{}
 
-	mu          sync.Mutex
+	mu sync.Mutex
+	// gatekeeper and workstation are write-once container IDs set right
+	// after ContainerCreate succeeds and never mutated afterwards.
 	gatekeeper  string // container ID
 	workstation string // container ID
+	// gkCreating and wsCreating record that ContainerCreate has been
+	// invoked for that container so teardown can clean up by name if Stop
+	// canceled ContainerCreate after the daemon created the container.
+	gkCreating         bool
+	wsCreating         bool
+	gatekeeperRemoved  bool
+	workstationRemoved bool
 	// workstationReady is true once the workstation container has started.
 	workstationReady bool
 	// carrier carries the sandbox's traffic on the Mac, nil until the
@@ -203,6 +216,7 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 		daemonPacks:  daemonPacks,
 		mcpServers:   mcpServers,
 		stop:         stop,
+		startDone:    make(chan struct{}),
 		gateSaid:     make(chan struct{}),
 		gone:         make(chan struct{}),
 	}
@@ -217,6 +231,8 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 	defer stopStart()
 
 	o.setStatus(p, sandbox.Status{State: sandbox.StateStarting})
+	// Runs LAST (after startDone is closed below) so self-teardown never
+	// deadlocks waiting on p.startDone.
 	defer func() {
 		if err == nil {
 			return
@@ -234,6 +250,7 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 		}
 		o.setTerminalStatus(p, sandbox.Status{State: sandbox.StateError, Error: why})
 	}()
+	defer close(p.startDone)
 
 	// The backstop is checked first: it stands behind whatever is on a
 	// bridge, which nothing here is asked to be.
@@ -445,10 +462,24 @@ func (o *Orchestrator) teardown(ctx context.Context, p *pod) error {
 	}
 }
 
+func (o *Orchestrator) ownsRunning(p *pod) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.running[p.cfg.ID] == p
+}
+
 func (o *Orchestrator) runTeardown(ctx context.Context, p *pod) error {
 	baseCtx := context.WithoutCancel(ctx)
+	// Wait for Start's setup body to exit (after p.stop() canceled
+	// podCtx/startCtx) so any in-flight ContainerCreate, Carry, or
+	// serveLink has settled before we snapshot resources to clean up.
+	if p.startDone != nil {
+		<-p.startDone
+	}
+
 	p.mu.Lock()
-	ws, gk := p.workstation, p.gatekeeper
+	ws, wsRemoved, wsCreating := p.workstation, p.workstationRemoved, p.wsCreating
+	gk, gkRemoved, gkCreating := p.gatekeeper, p.gatekeeperRemoved, p.gkCreating
 	carrier := p.carrier
 	p.carrier = nil
 	linkDone := p.linkDone
@@ -456,26 +487,43 @@ func (o *Orchestrator) runTeardown(ctx context.Context, p *pod) error {
 
 	var errs []error
 	// Remove workstation first: a workstation must never outlive its gatekeeper.
-	if ws != "" {
-		if err := o.removeContainerWithTimeout(baseCtx, ws); err != nil && !cerrdefs.IsNotFound(err) {
+	wsTarget := ""
+	if !wsRemoved {
+		switch {
+		case ws != "":
+			wsTarget = ws
+		case wsCreating && o.ownsRunning(p):
+			// Stop canceled ContainerCreate mid-flight; while o.running
+			// still holds p, no newer pod can share this sandbox name.
+			wsTarget = WorkstationContainer(p.cfg.ID)
+		}
+	}
+	if wsTarget != "" {
+		if err := o.removeContainerWithTimeout(baseCtx, wsTarget); err != nil && !cerrdefs.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("removing the workstation: %w", err))
 		} else {
 			p.mu.Lock()
-			if p.workstation == ws {
-				p.workstation = ""
-				p.workstationReady = false
-			}
+			p.workstationRemoved = true
+			p.workstationReady = false
 			p.mu.Unlock()
 		}
 	}
-	if gk != "" {
-		if err := o.removeContainerWithTimeout(baseCtx, gk); err != nil && !cerrdefs.IsNotFound(err) {
+
+	gkTarget := ""
+	if !gkRemoved {
+		switch {
+		case gk != "":
+			gkTarget = gk
+		case gkCreating && o.ownsRunning(p):
+			gkTarget = GatekeeperContainer(p.cfg.ID)
+		}
+	}
+	if gkTarget != "" {
+		if err := o.removeContainerWithTimeout(baseCtx, gkTarget); err != nil && !cerrdefs.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("removing the gatekeeper: %w", err))
 		} else {
 			p.mu.Lock()
-			if p.gatekeeper == gk {
-				p.gatekeeper = ""
-			}
+			p.gatekeeperRemoved = true
 			p.mu.Unlock()
 		}
 	}
@@ -743,6 +791,14 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 		return "", errors.New("there is no Carrier to carry the sandbox's traffic")
 	}
 
+	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		return "", context.Canceled
+	}
+	p.gkCreating = true
+	p.mu.Unlock()
+
 	created, err := o.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Name: GatekeeperContainer(cfg.ID),
 		Config: &container.Config{
@@ -763,13 +819,12 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 	}
 	gk := created.ID
 	p.mu.Lock()
-	if p.stopping {
-		p.mu.Unlock()
-		_ = o.removeContainerWithTimeout(context.WithoutCancel(ctx), gk)
+	p.gatekeeper = gk
+	stopping := p.stopping
+	p.mu.Unlock()
+	if stopping {
 		return "", context.Canceled
 	}
-	p.gatekeeper = gk
-	p.mu.Unlock()
 
 	// The heartbeat stream is attached before the container starts, so
 	// that its first line is the config.
@@ -1302,6 +1357,11 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 	env = append(env, sandbox.SupervisorConfigEnv+"="+string(supervisorJSON))
 
 	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		return context.Canceled
+	}
+	p.wsCreating = true
 	gk := p.gatekeeper
 	p.mu.Unlock()
 	created, err := o.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
@@ -1322,13 +1382,12 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 	}
 	ws := created.ID
 	p.mu.Lock()
-	if p.stopping {
-		p.mu.Unlock()
-		_ = o.removeContainerWithTimeout(context.WithoutCancel(ctx), ws)
+	p.workstation = ws
+	stopping := p.stopping
+	p.mu.Unlock()
+	if stopping {
 		return context.Canceled
 	}
-	p.workstation = ws
-	p.mu.Unlock()
 
 	if _, err := o.docker.ContainerStart(ctx, ws, client.ContainerStartOptions{}); err != nil {
 		return fmt.Errorf("starting the workstation: %w", err)
