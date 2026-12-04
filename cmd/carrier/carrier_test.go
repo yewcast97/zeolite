@@ -1601,12 +1601,20 @@ func TestAnsweredNameQueriesDoNotStarveTheProbe(t *testing.T) {
 			near, far := net.Pipe()
 			go func() {
 				defer far.Close()
+				var sendMu sync.Mutex
 				buf := make([]byte, 512)
-				n, err := far.Read(buf)
-				if err != nil {
-					return
+				for {
+					n, err := far.Read(buf)
+					if err != nil {
+						return
+					}
+					reply := append([]byte("answer to "), buf[:n]...)
+					go func() {
+						sendMu.Lock()
+						defer sendMu.Unlock()
+						_, _ = far.Write(reply)
+					}()
 				}
-				far.Write(append([]byte("answer to "), buf[:n]...))
 			}()
 			return near, nil
 		}
@@ -1637,19 +1645,47 @@ func TestAnsweredNameQueriesDoNotStarveTheProbe(t *testing.T) {
 		}
 	}
 	// Answered DNS flows must be released promptly.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		r.c.mu.Lock()
-		held := len(r.c.flows)
-		r.c.mu.Unlock()
-		if held == 0 {
-			break
+	waitDrained := func(what string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			r.c.mu.Lock()
+			held := len(r.c.flows)
+			r.c.mu.Unlock()
+			if held == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("after %s, Carrier still holds %d flows", what, held)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("after 8 answered DNS queries, Carrier still holds %d flows", held)
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
+	waitDrained("8 answered DNS queries")
+
+	// Two back-to-back queries on one UDP socket (glibc A + AAAA) must
+	// both receive their replies, and the flow must still end promptly.
+	dual, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: to.Port()}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dual.Write([]byte("A"))
+	dual.Write([]byte("AAAA"))
+	got := map[string]bool{}
+	for range 2 {
+		dual.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 512)
+		n, err := dual.Read(buf)
+		if err != nil {
+			t.Fatalf("dual DNS query on one UDP socket missed a reply (got %v): %v", got, err)
+		}
+		got[string(buf[:n])] = true
+	}
+	dual.Close()
+	if !got["answer to A"] || !got["answer to AAAA"] {
+		t.Fatalf("dual DNS replies = %v, want both A and AAAA answers", got)
+	}
+	waitDrained("dual DNS query")
 
 	// Fill all sandbox TCP flow slots: probes still succeed via their
 	// separate bounded quota, up to maxProbeFlows.

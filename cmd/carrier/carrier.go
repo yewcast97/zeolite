@@ -54,6 +54,11 @@ const (
 	dnsBufferSize = 4 << 10
 	// queryIdle is how long an unanswered name query's socket waits.
 	queryIdle = 10 * time.Second
+	// queryAnsweredIdle is the brief grace window a DNS socket stays
+	// open after all in-flight queries on it have been answered, so
+	// back-to-back A and AAAA lookups sharing one UDP socket (glibc)
+	// receive both replies while answered flows still end promptly.
+	queryAnsweredIdle = 50 * time.Millisecond
 )
 
 // lookEvery is how often the Carrier looks at this Mac's interfaces, and
@@ -761,16 +766,38 @@ func (c *carrier) handleUDP(r *udp.ForwarderRequest) bool {
 			return
 		}
 		c.carriedFlows.Add(1)
+		var inFlight atomic.Int32
+		var lastSent atomic.Int64
 		replyDone := make(chan struct{})
 		go func() {
 			defer close(replyDone)
 			buf := make([]byte, dnsBufferSize)
-			out.SetReadDeadline(time.Now().Add(queryIdle))
-			n, err := out.Read(buf)
-			if err == nil {
-				in.Write(buf[:n])
+			answered := false
+			for {
+				timeout := queryIdle
+				if answered && inFlight.Load() <= 0 {
+					timeout = queryAnsweredIdle
+				}
+				out.SetReadDeadline(time.Now().Add(timeout))
+				n, err := out.Read(buf)
+				if err != nil {
+					if errors.Is(err, os.ErrDeadlineExceeded) && inFlight.Load() > 0 {
+						if sent := lastSent.Load(); sent > 0 && time.Since(time.Unix(0, sent)) < queryIdle {
+							continue
+						}
+					}
+					reset()
+					return
+				}
+				if _, werr := in.Write(buf[:n]); werr != nil {
+					reset()
+					return
+				}
+				answered = true
+				if inFlight.Add(-1) < 0 {
+					inFlight.Store(0)
+				}
 			}
-			reset()
 		}()
 		buf := make([]byte, dnsBufferSize)
 		for {
@@ -784,7 +811,11 @@ func (c *carrier) handleUDP(r *udp.ForwarderRequest) bool {
 			// A retry asked under no lease is not sent on: whoever asked
 			// asks again.
 			if c.leaves(f) {
-				out.Write(buf[:n])
+				inFlight.Add(1)
+				lastSent.Store(time.Now().UnixNano())
+				if _, werr := out.Write(buf[:n]); werr != nil {
+					inFlight.Add(-1)
+				}
 			}
 		}
 	}()
