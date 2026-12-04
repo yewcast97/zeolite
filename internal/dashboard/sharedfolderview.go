@@ -191,7 +191,8 @@ func (v *sharedFolderView) view(c *ui.Context) {
 	if len(given) > 0 {
 		consequence += " Sandboxes using it will get a fresh empty folder on next start."
 	}
-	if ui.AlertDialog(c, &v.confirmDelete, question, consequence, "Cancel", "Delete") == 1 {
+	if ui.AlertDialogWith(c, &v.confirmDelete, question, consequence,
+		ui.AlertButton{Label: "Cancel"}, ui.AlertButton{Label: "Delete", Destructive: true}) == 1 {
 		v.delete()
 	}
 }

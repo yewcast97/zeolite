@@ -427,7 +427,8 @@ func (d *Dashboard) View(c *ui.Context) {
 		if cfg.SharedFolder != "" {
 			consequence += fmt.Sprintf(" Shared Folder “%s” will be kept.", cfg.SharedFolder)
 		}
-		if ui.AlertDialog(c, &d.destroying, question, consequence, "Cancel", "Destroy") == 1 {
+		if ui.AlertDialogWith(c, &d.destroying, question, consequence,
+			ui.AlertButton{Label: "Cancel"}, ui.AlertButton{Label: "Destroy", Destructive: true}) == 1 {
 			d.destroy(cfg.ID)
 		}
 	}

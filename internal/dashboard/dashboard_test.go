@@ -1250,11 +1250,13 @@ func TestStartStopCloneDestroy(t *testing.T) {
 	}
 	h.click("Destroy")
 	h.settle("the question", func() bool { return h.tt.HasText("Destroy “Research copy”?") })
-	if err := h.tt.Click("Destroy"); err != nil {
-		// Two elements say Destroy now: the button under the alert and
-		// the alert's own, which has the focus.
-		h.tt.Key(0, ui.KeyEnter)
+	h.tt.Key(0, ui.KeyEnter)
+	h.settle("Enter to dismiss the alert", func() bool { return !h.d.destroying })
+	if len(h.d.configs) != 2 || h.d.view(h.d.selected).busy {
+		t.Fatal("Enter began destroying the sandbox")
 	}
+	h.click("Destroy")
+	h.click("Destroy")
 	h.settle("the sandbox to be destroyed", func() bool { return len(h.d.configs) == 1 })
 	if h.d.configs[0].ID != "s1" {
 		t.Errorf("the wrong sandbox was destroyed: %+v", h.d.configs)
@@ -2110,16 +2112,6 @@ func (h *harness) onDisk(names ...string) {
 	h.settle("the Shared Folders on the disk", func() bool { return slices.Equal(h.d.folders, names) })
 }
 
-// confirm chooses the button of an open alert that says label. Where
-// the page has a button of that label too, the alert's own has the focus.
-func (h *harness) confirm(label string) {
-	h.t.Helper()
-	if err := h.tt.Click(label); err != nil {
-		h.tt.Key(0, ui.KeyEnter)
-	}
-	h.tt.Frame()
-}
-
 // A Shared Folder has a page: where it is, the sandboxes given it, and
 // Delete, which asks first and is refused while a sandbox mounts it.
 func TestSharedFolderPage(t *testing.T) {
@@ -2168,10 +2160,10 @@ func TestSharedFolderPage(t *testing.T) {
 	if !h.tt.HasText("Permanently deletes all files in this Shared Folder. Sandboxes using it will get a fresh empty folder on next start.") {
 		t.Errorf("the question does not say what goes: %q", h.tt.Texts())
 	}
-	h.click("Cancel")
+	h.tt.Key(0, ui.KeyEnter)
 	h.settle("the question to go", func() bool { return !h.tt.HasText("Delete the Shared Folder “research”?") })
 	if got := h.backend.done(0); len(got) != 0 {
-		t.Fatalf("Cancel asked the backend to %v", got)
+		t.Fatalf("Enter asked the backend to %v", got)
 	}
 
 	// While a sandbox mounts the folder the backend refuses, and the
@@ -2179,7 +2171,7 @@ func TestSharedFolderPage(t *testing.T) {
 	h.backend.removeErr = errors.New("Shared Folder is in use by a running sandbox. Stop those sandboxes first.")
 	h.click("Delete")
 	h.settle("the question", func() bool { return h.tt.HasText("Delete the Shared Folder “research”?") })
-	h.confirm("Delete")
+	h.click("Delete")
 	h.settle("the refusal", func() bool {
 		return h.tt.HasText("The Shared Folder was not deleted: Shared Folder is in use by a running sandbox. Stop those sandboxes first.")
 	})
@@ -2192,7 +2184,7 @@ func TestSharedFolderPage(t *testing.T) {
 	h.backend.removeErr = nil
 	h.click("Delete")
 	h.settle("the question", func() bool { return h.tt.HasText("Delete the Shared Folder “research”?") })
-	h.confirm("Delete")
+	h.click("Delete")
 	h.settle("the folder to be deleted", func() bool { return h.backend.wasRemoved() == "research" && !slices.Contains(h.d.folders, "research") })
 	if !strings.Contains(h.told("About this Shared Folder"), "This folder will be created when a sandbox using it starts.") {
 		t.Errorf("the page of a folder that is not on the disk does not say so: %q", h.tt.Texts())
@@ -2219,7 +2211,7 @@ func TestSharedFolderPage(t *testing.T) {
 	if strings.Contains(strings.Join(h.tt.Texts(), "|"), "fresh empty folder") {
 		t.Error("the question speaks of sandboxes the folder is not given to")
 	}
-	h.confirm("Delete")
+	h.click("Delete")
 	h.settle("the folder to be gone", func() bool { return h.backend.wasRemoved() == "research old" && !slices.Contains(h.tt.Texts(), "old") })
 	if _, ok := sharedFolderOf(h.d.selected); ok || h.d.folderViews["old"] != nil {
 		t.Errorf("after its folder was deleted the page shows %q", h.d.selected)
