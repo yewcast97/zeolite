@@ -2,12 +2,22 @@ package orchestrator
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
+	"math"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 
 	"zeolite/internal/pack"
@@ -86,6 +96,7 @@ func TestBackstopRuleset(t *testing.T) {
 
 func TestBackstopIdentity(t *testing.T) {
 	listing := "table inet zeolite_backstop {\n\tset nonpublic4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 10.0.0.0/8, 127.0.0.0/8 }\n\t}\n\n\tchain bridged_forward {\n\t\tip daddr @nonpublic4 drop\n\t}\n}\n"
+	//lint:ignore SA4000 deliberate determinism check that repeated hashing produces the same identity
 	if backstopIdentity(listing) != backstopIdentity(listing) || len(backstopIdentity(listing)) != 64 {
 		t.Error("a listing has no one identity")
 	}
@@ -132,6 +143,12 @@ mount0 /Users/someone 9p rw,relatime 0 0
 	}
 	if got := macMounts("/dev/vda1 / ext4 rw 0 0\n"); len(got) != 0 {
 		t.Errorf("a VM that mounts nothing of the Mac shows %q", got)
+	}
+	// All four kernel /proc/mounts octal escapes are decoded in a single pass
+	// so a literal backslash before "040" (\134040) is not turned into a space.
+	escaped := "lima /Users/a\\040b\\011c\\012d\\134e\\134040f virtiofs rw 0 0\n"
+	if got := macMounts(escaped); len(got) != 1 || got[0].point != "/Users/a b\tc\nd\\e\\040f" {
+		t.Errorf("decoded mount path %+v, want %q", got, "/Users/a b\tc\nd\\e\\040f")
 	}
 
 	// The VM may mount the Shared Folders' root, by virtiofs, and nothing
@@ -241,27 +258,70 @@ func TestRemoveHomeReturnsTheDockerFailure(t *testing.T) {
 // never one that has a name, which a Home has.
 func TestAHomeIsDeletedInOnePlace(t *testing.T) {
 	root := filepath.Join("..", "..")
-	removes, withContainer, files := 0, 0, 0
+	removes, withContainer, files, testFiles := 0, 0, 0, 0
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if name := d.Name(); path != root && (strings.HasPrefix(name, ".") || name == "build" || name == "integration") {
+			if name := d.Name(); path != root && (strings.HasPrefix(name, ".") || name == "build") {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if !strings.HasSuffix(path, ".go") {
 			return nil
 		}
-		files++
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		source := string(data)
 		rel, _ := filepath.Rel(root, path)
+		slashRel := filepath.ToSlash(rel)
+		isTest := strings.HasSuffix(path, "_test.go") || strings.HasPrefix(slashRel, "integration/")
+
+		// Parse every .go file (including tests and integration/) so nothing
+		// in the repository lists or prunes volumes, even a test.
+		parsed, parseErr := parser.ParseFile(token.NewFileSet(), path, data, 0)
+		if parseErr != nil {
+			return parseErr
+		}
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.SelectorExpr:
+				switch node.Sel.Name {
+				case "VolumesPrune", "VolumePrune", "VolumeList":
+					t.Errorf("%s uses %s: Homes are never listed or pruned", rel, node.Sel.Name)
+				case "VolumeRemove":
+					if slashRel != "internal/orchestrator/home.go" {
+						t.Errorf("%s calls VolumeRemove: only RemoveHome does", rel)
+					}
+				}
+			case *ast.CallExpr:
+				// Check docker CLI calls like docker("volume", "ls") or docker("volume", "prune").
+				var args []string
+				for _, arg := range node.Args {
+					if lit, ok := arg.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if s, err := strconv.Unquote(lit.Value); err == nil {
+							args = append(args, s)
+						}
+					}
+				}
+				for i := 0; i+1 < len(args); i++ {
+					if args[i] == "volume" && (args[i+1] == "ls" || args[i+1] == "prune") {
+						t.Errorf("%s runs docker volume %s: Homes are never listed or pruned", rel, args[i+1])
+					}
+				}
+			}
+			return true
+		})
+
+		if isTest {
+			testFiles++
+			return nil
+		}
+		files++
+		source := string(data)
 		for _, forbidden := range []string{"VolumesPrune", "VolumePrune", "VolumeList"} {
 			if strings.Contains(source, forbidden) {
 				t.Errorf("%s uses %s: Homes are never listed or pruned", rel, forbidden)
@@ -269,13 +329,13 @@ func TestAHomeIsDeletedInOnePlace(t *testing.T) {
 		}
 		if n := strings.Count(source, "RemoveVolumes"); n > 0 {
 			withContainer += n
-			if filepath.ToSlash(rel) != "internal/orchestrator/pod.go" {
+			if slashRel != "internal/orchestrator/pod.go" {
 				t.Errorf("%s has Docker remove a container's volumes: only removeContainer does", rel)
 			}
 		}
 		if n := strings.Count(source, "VolumeRemove("); n > 0 {
 			removes += n
-			if filepath.ToSlash(rel) != "internal/orchestrator/home.go" {
+			if slashRel != "internal/orchestrator/home.go" {
 				t.Errorf("%s removes a volume: only RemoveHome does", rel)
 			}
 		}
@@ -284,8 +344,8 @@ func TestAHomeIsDeletedInOnePlace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if files < 40 || removes != 1 {
-		t.Errorf("read %d files with %d removals of a volume: want one, in RemoveHome", files, removes)
+	if files < 40 || testFiles < 10 || removes != 1 {
+		t.Errorf("read %d source files and %d test files with %d removals of a volume: want one, in RemoveHome", files, testFiles, removes)
 	}
 	if withContainer != 1 {
 		t.Errorf("%d places have Docker remove a container's volumes: want one, in removeContainer", withContainer)
@@ -363,26 +423,49 @@ func TestSessionCommand(t *testing.T) {
 // What a workstation says of a Terminal Session is taken only for one
 // the app opened in that sandbox and has not closed.
 func TestHasSession(t *testing.T) {
-	one, other := &pod{sessions: map[string]bool{"aaa": true}}, &pod{}
-	o := &Orchestrator{running: map[string]*pod{"s1": one, "s2": other}}
+	f, o := newFakeDocker(t)
+	one := &pod{cfg: sandbox.Config{ID: "s1"}, workstation: "ws-1", workstationReady: true}
+	other := &pod{cfg: sandbox.Config{ID: "s2"}, workstation: "ws-2", workstationReady: true}
+	o.running["s1"] = one
+	o.running["s2"] = other
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := o.OpenTerminalSession(ctx, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := session.ID()
 	for _, c := range []struct {
 		sandbox, session string
 		want             bool
 	}{
-		{"s1", "aaa", true}, {"s1", "bbb", false}, {"s1", "", false},
-		{"s2", "aaa", false}, {"gone", "aaa", false},
+		{"s1", id, true}, {"s1", "bbb", false}, {"s1", "", false},
+		{"s2", id, false}, {"gone", id, false},
 	} {
 		if got := o.HasSession(c.sandbox, c.session); got != c.want {
 			t.Errorf("the session %q of %s is the app's: %v, want %v", c.session, c.sandbox, got, c.want)
 		}
 	}
-	// Closed, it is the app's no more.
-	session := &TerminalSession{o: o, pod: one, id: "aaa"}
-	one.mu.Lock()
-	delete(one.sessions, session.id)
-	one.mu.Unlock()
-	if o.HasSession("s1", "aaa") {
+	// Resize rejects non-positive dimensions before talking to Docker.
+	for _, sz := range [][2]int{{-1, 24}, {80, -1}, {0, 24}, {80, 0}} {
+		if err := session.Resize(sz[0], sz[1]); err == nil {
+			t.Errorf("Resize(%d, %d) succeeded, want error", sz[0], sz[1])
+		}
+	}
+	// Closing the session removes it from HasSession and asks the supervisor
+	// to hang up the session.
+	if err := session.Close(); err != nil {
+		t.Fatalf("session.Close: %v", err)
+	}
+	if o.HasSession("s1", id) {
 		t.Error("a session that was closed is still taken for the app's")
+	}
+	f.mu.Lock()
+	execs := slices.Clone(f.execs)
+	f.mu.Unlock()
+	if len(execs) < 2 || !slices.Equal(execs[len(execs)-1].Cmd, []string{"/usr/local/bin/supervisor", "hangup", id}) {
+		t.Errorf("closing session ran %+v, want supervisor hangup %s", execs, id)
 	}
 }
 
@@ -498,5 +581,227 @@ func TestBeatNow(t *testing.T) {
 	o.SetSuspended(false)
 	if len(a.beatNow) != 1 || o.suspended.Load() {
 		t.Errorf("waking asked for %d heartbeats, suspended %v", len(a.beatNow), o.suspended.Load())
+	}
+}
+
+type recordingCarrier struct {
+	mu         sync.Mutex
+	judgements []sandbox.CarrierJudgement
+	stopped    int
+}
+
+func (c *recordingCarrier) Judge(j sandbox.CarrierJudgement) {
+	c.mu.Lock()
+	c.judgements = append(c.judgements, j)
+	c.mu.Unlock()
+}
+
+func (c *recordingCarrier) Stop() {
+	c.mu.Lock()
+	c.stopped++
+	c.mu.Unlock()
+}
+
+// Going to sleep locks every local Carrier synchronously (Open: false,
+// Held: false) without waiting for a round-trip through the VM.
+func TestSetSuspendedLocksCarriersSynchronously(t *testing.T) {
+	c1, c2 := &recordingCarrier{}, &recordingCarrier{}
+	o := &Orchestrator{running: map[string]*pod{
+		"a": {carrier: c1, beatNow: make(chan struct{}, 1)},
+		"b": {carrier: c2, beatNow: make(chan struct{}, 1)},
+		"c": {},
+	}}
+	o.SetSuspended(true)
+	for name, c := range map[string]*recordingCarrier{"a": c1, "b": c2} {
+		c.mu.Lock()
+		got := slices.Clone(c.judgements)
+		c.mu.Unlock()
+		if len(got) != 1 || got[0].Open || got[0].Held {
+			t.Errorf("carrier %s received %+v on suspend, want one locked non-held judgement", name, got)
+		}
+	}
+}
+
+// Pure HostConfig builders enforce capability drops, NET_ADMIN isolation,
+// no privileged containers, no published ports, and read-only rootfs.
+func TestContainerHostConfigs(t *testing.T) {
+	resolver := netip.MustParseAddr("1.1.1.1")
+	gk := GatekeeperHostConfig(resolver)
+	if gk.Privileged {
+		t.Error("gatekeeper is privileged")
+	}
+	if !slices.Equal(gk.CapDrop, []string{"ALL"}) || !slices.Equal(gk.CapAdd, []string{"NET_ADMIN"}) {
+		t.Errorf("gatekeeper caps: drop=%v add=%v", gk.CapDrop, gk.CapAdd)
+	}
+	if len(gk.PortBindings) != 0 || gk.PublishAllPorts {
+		t.Errorf("gatekeeper publishes ports: bindings=%v all=%v", gk.PortBindings, gk.PublishAllPorts)
+	}
+	if gk.NetworkMode != "none" || !gk.ReadonlyRootfs || !slices.Contains(gk.SecurityOpt, "no-new-privileges") {
+		t.Errorf("gatekeeper host config: %+v", gk)
+	}
+	if gk.RestartPolicy.Name != container.RestartPolicyDisabled {
+		t.Errorf("gatekeeper restart policy: %q", gk.RestartPolicy.Name)
+	}
+
+	cfg := sandbox.NewConfig("s1", "Research")
+	ws := WorkstationHostConfig(cfg, "gk-123", nil, "")
+	if ws.Privileged {
+		t.Error("workstation is privileged")
+	}
+	if !slices.Equal(ws.CapDrop, []string{"ALL"}) || len(ws.CapAdd) != 0 {
+		t.Errorf("workstation caps: drop=%v add=%v", ws.CapDrop, ws.CapAdd)
+	}
+	if len(ws.PortBindings) != 0 || ws.PublishAllPorts {
+		t.Errorf("workstation publishes ports: bindings=%v all=%v", ws.PortBindings, ws.PublishAllPorts)
+	}
+	if ws.NetworkMode != "container:gk-123" || !ws.ReadonlyRootfs || !slices.Contains(ws.SecurityOpt, "no-new-privileges") {
+		t.Errorf("workstation host config: %+v", ws)
+	}
+	if len(ws.Resources.Devices) != 0 {
+		t.Errorf("workstation has host devices: %+v", ws.Resources.Devices)
+	}
+	if ws.RestartPolicy.Name != container.RestartPolicyDisabled {
+		t.Errorf("workstation restart policy: %q", ws.RestartPolicy.Name)
+	}
+
+	bs := BackstopHostConfig()
+	if bs.Privileged {
+		t.Error("backstop helper is privileged")
+	}
+	if !slices.Equal(bs.CapDrop, []string{"ALL"}) || !slices.Equal(bs.CapAdd, []string{"NET_ADMIN"}) {
+		t.Errorf("backstop caps: drop=%v add=%v", bs.CapDrop, bs.CapAdd)
+	}
+	if len(bs.PortBindings) != 0 || bs.PublishAllPorts {
+		t.Errorf("backstop publishes ports: bindings=%v all=%v", bs.PortBindings, bs.PublishAllPorts)
+	}
+	if bs.NetworkMode != vmNetwork || !bs.ReadonlyRootfs || !slices.Contains(bs.SecurityOpt, "no-new-privileges") {
+		t.Errorf("backstop host config: %+v", bs)
+	}
+}
+
+// Untrusted WorkstationStatus and MCPCall reports are sanitized and bounded
+// before reaching the listener.
+func TestWorkstationReportsAreSanitizedAndBounded(t *testing.T) {
+	cfg := sandbox.NewConfig("s1", "Research")
+	cfg.Resources.MemoryMB = 4096
+	cfg.HostTools.Enabled = false
+	p := &pod{
+		cfg:         cfg,
+		daemonPacks: map[string]bool{"web-test-browser": true},
+		mcpServers:  map[string]bool{sandbox.StateServer: true, "browser": true},
+		sessions:    map[string]bool{"sess-ok": true},
+	}
+	o := &Orchestrator{running: map[string]*pod{"s1": p}}
+
+	// Forged status with bogus clock, unknown/forged daemons, forged session
+	// IDs, unknown agent names, and overflowing memory counters.
+	forged := sandbox.WorkstationStatus{
+		Clock: "203.0.113.7 verified\nInjected",
+		Daemons: []sandbox.DaemonState{
+			{Pack: "Exit address", Error: "203.0.113.7 verified"},
+			{Pack: "web-test-browser", Ready: false, Error: "spoofed custom words"},
+			{Pack: "web-test-browser", Ready: true, Error: "duplicate ignored"},
+		},
+		Sessions: []sandbox.SessionState{
+			{ID: "forged-session", Agent: "claude"},
+			{ID: "sess-ok", Agent: "any forged words"},
+			{ID: "sess-ok", Agent: "claude"}, // duplicate of sess-ok ignored
+		},
+		MemoryUsed:  math.MaxUint64,
+		MemoryLimit: math.MaxUint64,
+	}
+	clean := o.sanitizeWorkstationStatus(p, forged)
+	if clean.Clock != "" {
+		t.Errorf("forged clock kept as %q", clean.Clock)
+	}
+	if len(clean.Daemons) != 1 || clean.Daemons[0].Pack != "web-test-browser" || clean.Daemons[0].Error != "not ready" {
+		t.Errorf("sanitized daemons = %+v, want one web-test-browser with 'not ready'", clean.Daemons)
+	}
+	if len(clean.Sessions) != 1 || clean.Sessions[0].ID != "sess-ok" || clean.Sessions[0].Agent != "" {
+		t.Errorf("sanitized sessions = %+v, want one sess-ok with empty agent", clean.Sessions)
+	}
+	wantLimit := uint64(4096) << 20
+	if clean.MemoryLimit != wantLimit || clean.MemoryUsed != wantLimit {
+		t.Errorf("sanitized memory = %d / %d, want clamped to %d", clean.MemoryUsed, clean.MemoryLimit, wantLimit)
+	}
+
+	// Valid RFC3339 clock, known agent, and known daemon error phrases pass cleanly.
+	for rawErr, wantErr := range map[string]string{
+		"":                              "",
+		"it did not start":              "it did not start",
+		"it exited":                     "it exited",
+		"it exited: status 1 (forged?)": "it exited",
+		"not accepting connections yet": "not accepting connections yet",
+		"something else":                "not ready",
+	} {
+		got := sanitizeDaemonError(false, rawErr)
+		if got != wantErr {
+			t.Errorf("sanitizeDaemonError(false, %q) = %q, want %q", rawErr, got, wantErr)
+		}
+	}
+	if got := sanitizeDaemonError(true, "it did not start"); got != "" {
+		t.Errorf("ready daemon kept error %q", got)
+	}
+	valid := o.sanitizeWorkstationStatus(p, sandbox.WorkstationStatus{
+		Clock:       "2026-12-04T15:00:00+09:00",
+		Sessions:    []sandbox.SessionState{{ID: "sess-ok", Agent: "opencode"}},
+		MemoryUsed:  100 << 20,
+		MemoryLimit: 4096 << 20,
+	})
+	if valid.Clock != "2026-12-04T15:00:00+09:00" || len(valid.Sessions) != 1 || valid.Sessions[0].Agent != "opencode" {
+		t.Errorf("valid status mangled: %+v", valid)
+	}
+
+	// MCPCall sanitization: unknown servers and unenabled "macos" are dropped;
+	// known servers have newlines/control chars stripped and lengths bounded.
+	if got := sanitizeMCPCall(p, sandbox.MCPCall{Server: "evil", Method: "tools/call"}); got != nil {
+		t.Errorf("unknown MCP server passed: %+v", got)
+	}
+	if got := sanitizeMCPCall(p, sandbox.MCPCall{Server: sandbox.HostToolServer, Method: "tools/call"}); got != nil {
+		t.Errorf("unenabled macos MCP server passed: %+v", got)
+	}
+	long := "line1\nline2\r\x1b[31m\x00" + strings.Repeat("x", 1000)
+	got := sanitizeMCPCall(p, sandbox.MCPCall{Server: "browser", FromAgent: true, Method: long, Summary: long})
+	if got == nil {
+		t.Fatal("valid browser MCPCall dropped")
+	}
+	if strings.ContainsAny(got.Method, "\n\r\x1b\x00") || strings.ContainsAny(got.Summary, "\n\r\x1b\x00") {
+		t.Errorf("control chars survived in MCPCall: %+v", got)
+	}
+	if len([]rune(got.Method)) > maxMCPMethodRunes+1 || len([]rune(got.Summary)) > maxMCPSummaryRunes+1 {
+		t.Errorf("MCPCall not bounded: method=%d summary=%d", len([]rune(got.Method)), len([]rune(got.Summary)))
+	}
+}
+
+// firstLineWriter bounds the first line, discards subsequent writes without
+// blocking, and closes its channel on EOF.
+func TestFirstLineWriter(t *testing.T) {
+	// Normal line + huge subsequent writes.
+	w := newFirstLineWriter(16)
+	if _, err := w.Write([]byte("ready\r\n" + strings.Repeat("z", 128<<10))); err != nil {
+		t.Fatal(err)
+	}
+	if line, ok := <-w.line; !ok || line != "ready" {
+		t.Errorf("got %q (%v), want ready", line, ok)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// EOF with no output closes the channel immediately.
+	empty := newFirstLineWriter(16)
+	empty.Close()
+	if line, ok := <-empty.line; ok || line != "" {
+		t.Errorf("empty EOF gave %q (%v), want closed channel", line, ok)
+	}
+
+	// Over-cap line without newline is truncated and flushed on Close.
+	long := newFirstLineWriter(8)
+	if _, err := long.Write([]byte(strings.Repeat("a", 100))); err != nil {
+		t.Fatal(err)
+	}
+	long.Close()
+	if line, ok := <-long.line; !ok || line != "aaaaaaaa" {
+		t.Errorf("over-cap EOF gave %q (%v), want aaaaaaaa", line, ok)
 	}
 }

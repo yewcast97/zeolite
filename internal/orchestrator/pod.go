@@ -1,7 +1,7 @@
 package orchestrator
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -17,7 +17,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
@@ -38,33 +40,48 @@ const (
 	// runaway agent exhausts its own sandbox and not the VM.
 	workstationPids = 4096
 
-	readyTimeout    = 30 * time.Second
-	timezoneTimeout = 30 * time.Second
+	readyTimeout = 30 * time.Second
 	// gateOpenTimeout is how long a sandbox's gate has to open before
 	// its workstation's image is built by way of it.
 	gateOpenTimeout = 30 * time.Second
+
+	maxTunStderrLine    = 4 << 10
+	maxReportedSessions = 64
+	maxMCPMethodRunes   = 128
+	maxMCPSummaryRunes  = 280
+	maxFallbackMemLimit = uint64(1) << 50
 )
+
+var timezoneTimeout = 30 * time.Second
 
 // pod is a running sandbox.
 type pod struct {
-	cfg         sandbox.Config
-	gatekeeper  string // container ID
-	workstation string // container ID
-	// carrier carries the sandbox's traffic on the Mac, nil until the
-	// gatekeeper started.
-	carrier Carrier
+	cfg sandbox.Config
 	// sharedFolder is the Shared Folder the workstation mounts, as its
 	// path on the Mac, empty for none.
 	sharedFolder string
+	// daemonPacks are the enabled packs that run a DaemonProcess.
+	daemonPacks map[string]bool
+	// mcpServers are the MCP servers configured for this sandbox.
+	mcpServers map[string]bool
 	// stop ends the pod's goroutines and its heartbeat stream.
 	stop context.CancelFunc
+
+	mu          sync.Mutex
+	gatekeeper  string // container ID
+	workstation string // container ID
+	// workstationReady is true once the workstation container has started.
+	workstationReady bool
+	// carrier carries the sandbox's traffic on the Mac, nil until the
+	// gatekeeper started.
+	carrier Carrier
 	// beatNow asks for a heartbeat at once, without waiting for the next.
 	beatNow chan struct{}
+	// linkDone, when non-nil, is closed when the Link handler returns.
+	linkDone chan struct{}
 	// sessions are the IDs of the Terminal Sessions that are open in the
 	// workstation: the ones the app opened there, and has not closed.
 	sessions map[string]bool
-
-	mu       sync.Mutex
 	status   sandbox.Status
 	stopping bool
 	// inUse is the Interface in use as the sandbox's Carrier last
@@ -73,9 +90,35 @@ type pod struct {
 	// gate is what the gatekeeper last said of the gate, and gateSaid is
 	// closed when it says more. gone is closed when the gatekeeper is
 	// heard from no more.
-	gate     sandbox.GateTelemetry
-	gateSaid chan struct{}
-	gone     chan struct{}
+	gate         sandbox.GateTelemetry
+	gateReceived bool
+	gateSaid     chan struct{}
+	gone         chan struct{}
+
+	// teardownMu serializes teardown on this pod so concurrent callers
+	// wait for one in-flight teardown. Once all containers are removed,
+	// tornDown becomes true and later calls are no-ops.
+	teardownMu       sync.Mutex
+	teardownInFlight chan struct{}
+	tornDown         bool
+}
+
+// claimStop atomically marks p as stopping and reports whether this caller
+// is the first to claim stopping.
+func (p *pod) claimStop() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopping {
+		return false
+	}
+	p.stopping = true
+	return true
+}
+
+func (p *pod) isStopping() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stopping
 }
 
 // Carrier is a sandbox's Carrier as the orchestrator uses it: the
@@ -124,27 +167,77 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return errs[0]
 	}
+	if o.cpus > 0 && cfg.Resources.CPUs > float64(o.cpus) {
+		return fmt.Errorf("the sandbox asks for %g CPUs, and the VM has %d", cfg.Resources.CPUs, o.cpus)
+	}
+	daemonPacks := map[string]bool{}
+	mcpServers := map[string]bool{sandbox.StateServer: true}
+	if cfg.HostTools.Enabled {
+		mcpServers[sandbox.HostToolServer] = true
+	}
+	for _, m := range packs {
+		if m.DaemonProcess != nil {
+			daemonPacks[m.Name] = true
+		}
+		if m.MCPBridge != nil {
+			mcpServers[m.MCPBridge.Name] = true
+		}
+	}
+
 	o.mu.Lock()
 	if _, running := o.running[cfg.ID]; running {
 		o.mu.Unlock()
 		return fmt.Errorf("sandbox %s is already running", cfg.Name)
 	}
+	if o.removingHome[cfg.ID] {
+		o.mu.Unlock()
+		return fmt.Errorf("sandbox %s's Home is being deleted", cfg.Name)
+	}
+	if o.running == nil {
+		o.running = map[string]*pod{}
+	}
 	podCtx, stop := context.WithCancel(context.Background())
-	p := &pod{cfg: cfg, stop: stop, sharedFolder: opts.SharedFolder, gateSaid: make(chan struct{}), gone: make(chan struct{})}
+	p := &pod{
+		cfg:          cfg,
+		sharedFolder: opts.SharedFolder,
+		daemonPacks:  daemonPacks,
+		mcpServers:   mcpServers,
+		stop:         stop,
+		gateSaid:     make(chan struct{}),
+		gone:         make(chan struct{}),
+	}
 	o.running[cfg.ID] = p
 	o.mu.Unlock()
 
+	// Link Start's Docker context to podCtx so Stop cancels an in-flight
+	// Start promptly.
+	startCtx, cancelStart := context.WithCancel(ctx)
+	defer cancelStart()
+	stopStart := context.AfterFunc(podCtx, cancelStart)
+	defer stopStart()
+
 	o.setStatus(p, sandbox.Status{State: sandbox.StateStarting})
 	defer func() {
-		if err != nil {
-			o.teardown(context.WithoutCancel(ctx), p)
-			o.setStatus(p, sandbox.Status{State: sandbox.StateError, Error: err.Error()})
+		if err == nil {
+			return
 		}
+		// If Stop or a fault handler already claimed stopping, it owns
+		// teardown and the terminal status: never overwrite StateStopped
+		// with StateError.
+		if !p.claimStop() {
+			return
+		}
+		teardownErr := o.teardown(context.WithoutCancel(ctx), p)
+		why := err.Error()
+		if teardownErr != nil {
+			why = why + "; " + teardownErr.Error()
+		}
+		o.setTerminalStatus(p, sandbox.Status{State: sandbox.StateError, Error: why})
 	}()
 
 	// The backstop is checked first: it stands behind whatever is on a
 	// bridge, which nothing here is asked to be.
-	if err := o.verifyBackstop(ctx); err != nil {
+	if err := o.verifyBackstop(startCtx); err != nil {
 		return err
 	}
 	workstationImage, err := sandboximage.Workstation(o.arch, packs)
@@ -152,14 +245,16 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 		return err
 	}
 	// What an earlier run of this sandbox left, if anything.
-	o.removeContainers(ctx, cfg.ID)
+	if err := o.removeContainersByName(startCtx, cfg.ID); err != nil {
+		return fmt.Errorf("removing leftover containers: %w", err)
+	}
 
-	gatekeeperImage, err := o.ensureGatekeeperImage(ctx)
+	gatekeeperImage, err := o.ensureGatekeeperImage(startCtx)
 	if err != nil {
 		return err
 	}
 	timezone := cfg.Clock.Timezone
-	tz, err := o.startGatekeeper(ctx, podCtx, p, gatekeeperImage.Tag, opts)
+	tz, err := o.startGatekeeper(startCtx, podCtx, p, gatekeeperImage.Tag, opts)
 	if err != nil {
 		return err
 	}
@@ -170,18 +265,21 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 	// The workstation's image is built only now, where it is not there:
 	// in the namespace of a gatekeeper whose ruleset was just verified,
 	// so that its steps leave as the sandbox will, or not at all.
-	if err := o.ensureWorkstationImage(ctx, podCtx, p, workstationImage); err != nil {
+	if err := o.ensureWorkstationImage(startCtx, podCtx, p, workstationImage); err != nil {
 		return err
 	}
 	// The workstation is created against that gatekeeper, in the
 	// namespace it joins.
-	if err := o.startWorkstation(ctx, podCtx, p, workstationImage.Tag, timezone, packs); err != nil {
+	if err := o.startWorkstation(startCtx, podCtx, p, workstationImage.Tag, timezone, packs); err != nil {
 		return err
 	}
 	if opts.Link != nil {
-		if err := o.openLink(ctx, podCtx, p, opts.Link); err != nil {
+		if err := o.serveLink(startCtx, podCtx, p, opts.Link); err != nil {
 			return err
 		}
+	}
+	if p.isStopping() {
+		return context.Canceled
 	}
 	return nil
 }
@@ -201,11 +299,28 @@ func (o *Orchestrator) SharedFolderMounted(path string) bool {
 }
 
 // SetSuspended says that the Mac is about to sleep, or has woken. While
-// it is suspended every gate is locked, at once: heartbeats say that the
-// Host Conditions do not hold, whatever they are. After it wakes they
-// are evaluated afresh.
+// it is suspended every gate is locked, at once: local Carriers are
+// judged locked synchronously, and heartbeats say that the Host
+// Conditions do not hold, whatever they are. After it wakes they are
+// evaluated afresh.
 func (o *Orchestrator) SetSuspended(suspended bool) {
 	o.suspended.Store(suspended)
+	if suspended {
+		o.mu.Lock()
+		pods := make([]*pod, 0, len(o.running))
+		for _, p := range o.running {
+			pods = append(pods, p)
+		}
+		o.mu.Unlock()
+		for _, p := range pods {
+			p.mu.Lock()
+			carrier := p.carrier
+			p.mu.Unlock()
+			if carrier != nil {
+				carrier.Judge(sandbox.CarrierJudgement{Open: false, Held: false})
+			}
+		}
+	}
 	o.BeatNow()
 }
 
@@ -213,11 +328,18 @@ func (o *Orchestrator) SetSuspended(suspended bool) {
 // without waiting for the next: what a heartbeat says has changed.
 func (o *Orchestrator) BeatNow() {
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	pods := make([]*pod, 0, len(o.running))
 	for _, p := range o.running {
-		if p.beatNow != nil {
+		pods = append(pods, p)
+	}
+	o.mu.Unlock()
+	for _, p := range pods {
+		p.mu.Lock()
+		beatNow := p.beatNow
+		p.mu.Unlock()
+		if beatNow != nil {
 			select {
-			case p.beatNow <- struct{}{}:
+			case beatNow <- struct{}{}:
 			default:
 			}
 		}
@@ -265,7 +387,9 @@ func (o *Orchestrator) heartbeat(p *pod, opts StartOptions) sandbox.Heartbeat {
 // process goes with them, and /dev/shm, which is memory, and /tmp, a
 // volume that Docker made with the workstation and removes with it. Its
 // Home, which is on the VM's disk too, and its Shared Folder, which is
-// on the Mac's, stay.
+// on the Mac's, stay. If container removal fails, the sandbox stays
+// registered and enters StateError so SharedFolderMounted remains true,
+// RemoveHome refuses, and Stop can be retried.
 func (o *Orchestrator) Stop(ctx context.Context, sandboxID string) {
 	o.mu.Lock()
 	p := o.running[sandboxID]
@@ -273,32 +397,126 @@ func (o *Orchestrator) Stop(ctx context.Context, sandboxID string) {
 	if p == nil {
 		return
 	}
-	o.teardown(ctx, p)
-	o.setStatus(p, sandbox.Status{State: sandbox.StateStopped})
+	p.claimStop()
+	if err := o.teardown(ctx, p); err != nil {
+		o.setTerminalStatus(p, sandbox.Status{State: sandbox.StateError, Error: err.Error()})
+		return
+	}
+	o.setTerminalStatus(p, sandbox.Status{State: sandbox.StateStopped})
 }
 
-func (o *Orchestrator) teardown(ctx context.Context, p *pod) {
+// teardown stops p's goroutines, removes p's own containers by ID, stops
+// its Carrier, waits for its Link handler to return, and forgets p only
+// if all removals succeeded and o.running still holds p.
+func (o *Orchestrator) teardown(ctx context.Context, p *pod) error {
 	p.mu.Lock()
 	p.stopping = true
 	p.mu.Unlock()
-	p.stop()
-	o.removeContainers(ctx, p.cfg.ID)
-	// With the gatekeeper gone the Packet stream has ended, and the
-	// Carrier with it. It is told all the same.
-	if p.carrier != nil {
-		p.carrier.Stop()
+	if p.stop != nil {
+		p.stop()
 	}
-	o.mu.Lock()
-	delete(o.running, p.cfg.ID)
-	o.mu.Unlock()
+
+	for {
+		p.teardownMu.Lock()
+		if p.tornDown {
+			p.teardownMu.Unlock()
+			return nil
+		}
+		if p.teardownInFlight != nil {
+			wait := p.teardownInFlight
+			p.teardownMu.Unlock()
+			<-wait
+			continue
+		}
+		inFlight := make(chan struct{})
+		p.teardownInFlight = inFlight
+		p.teardownMu.Unlock()
+
+		err := o.runTeardown(ctx, p)
+
+		p.teardownMu.Lock()
+		if err == nil {
+			p.tornDown = true
+		}
+		p.teardownInFlight = nil
+		close(inFlight)
+		p.teardownMu.Unlock()
+		return err
+	}
 }
 
-// removeContainers removes a sandbox's containers, the workstation
-// first.
-func (o *Orchestrator) removeContainers(ctx context.Context, sandboxID string) {
-	for _, name := range []string{WorkstationContainer(sandboxID), GatekeeperContainer(sandboxID)} {
-		o.removeContainer(ctx, name)
+func (o *Orchestrator) runTeardown(ctx context.Context, p *pod) error {
+	baseCtx := context.WithoutCancel(ctx)
+	p.mu.Lock()
+	ws, gk := p.workstation, p.gatekeeper
+	carrier := p.carrier
+	p.carrier = nil
+	linkDone := p.linkDone
+	p.mu.Unlock()
+
+	var errs []error
+	// Remove workstation first: a workstation must never outlive its gatekeeper.
+	if ws != "" {
+		if err := o.removeContainerWithTimeout(baseCtx, ws); err != nil && !cerrdefs.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("removing the workstation: %w", err))
+		} else {
+			p.mu.Lock()
+			if p.workstation == ws {
+				p.workstation = ""
+				p.workstationReady = false
+			}
+			p.mu.Unlock()
+		}
 	}
+	if gk != "" {
+		if err := o.removeContainerWithTimeout(baseCtx, gk); err != nil && !cerrdefs.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("removing the gatekeeper: %w", err))
+		} else {
+			p.mu.Lock()
+			if p.gatekeeper == gk {
+				p.gatekeeper = ""
+			}
+			p.mu.Unlock()
+		}
+	}
+	// With the gatekeeper gone the Packet stream has ended, and the
+	// Carrier with it. It is told all the same.
+	if carrier != nil {
+		carrier.Stop()
+	}
+	// Wait for the Link handler (and any Host Tools it serves) to finish
+	// shutting down before teardown returns.
+	if linkDone != nil {
+		<-linkDone
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	o.mu.Lock()
+	if o.running[p.cfg.ID] == p {
+		delete(o.running, p.cfg.ID)
+	}
+	o.mu.Unlock()
+	return nil
+}
+
+// removeContainersByName removes any leftover containers for sandboxID
+// before a new start, the workstation first. Each removal gets its own
+// bounded deadline and non-NotFound errors are collected and returned.
+func (o *Orchestrator) removeContainersByName(ctx context.Context, sandboxID string) error {
+	var errs []error
+	for _, name := range []string{WorkstationContainer(sandboxID), GatekeeperContainer(sandboxID)} {
+		if err := o.removeContainerWithTimeout(ctx, name); err != nil && !cerrdefs.IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (o *Orchestrator) removeContainerWithTimeout(baseCtx context.Context, target string) error {
+	rCtx, cancel := context.WithTimeout(baseCtx, containerRemoveTimeout)
+	defer cancel()
+	return o.removeContainer(rCtx, target)
 }
 
 // removeContainer removes one container of a sandbox, running or not,
@@ -310,28 +528,55 @@ func (o *Orchestrator) removeContainer(ctx context.Context, name string) error {
 	return err
 }
 
-// setStatus records a pod's status and tells the listener when it changed.
+func (o *Orchestrator) notify(u sandbox.Update) {
+	if o.listen != nil {
+		o.listen(u)
+	}
+}
+
+// setStatus records a live pod's status and tells the listener when it
+// changed. Once the pod is stopping, live status updates are dropped so
+// a late gate report cannot flip a stopped sandbox back to running.
 func (o *Orchestrator) setStatus(p *pod, s sandbox.Status) {
+	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		return
+	}
+	changed := p.status != s
+	p.status = s
+	p.mu.Unlock()
+	if changed {
+		o.notify(sandbox.Update{SandboxID: p.cfg.ID, Status: &s})
+	}
+}
+
+// setTerminalStatus records a stopping pod's final status (StateStopped
+// or StateError) and notifies the listener if it changed.
+func (o *Orchestrator) setTerminalStatus(p *pod, s sandbox.Status) {
 	p.mu.Lock()
 	changed := p.status != s
 	p.status = s
 	p.mu.Unlock()
 	if changed {
-		o.listen(sandbox.Update{SandboxID: p.cfg.ID, Status: &s})
+		o.notify(sandbox.Update{SandboxID: p.cfg.ID, Status: &s})
 	}
 }
 
-func labels(sandboxID, role string) map[string]string {
-	return map[string]string{labelSandbox: sandboxID, labelRole: role}
+func labels(sandboxID, role, instance string) map[string]string {
+	if instance == "" {
+		instance = defaultInstance
+	}
+	return map[string]string{labelSandbox: sandboxID, labelRole: role, labelInstance: instance}
 }
 
 // workstationLabels are the labels of a sandbox's workstation: the
-// sandbox's and its role, and that the sandbox was started with an ACP
-// Bridge, where it was. The label says how the workstation was started,
-// which nothing in it can change: what the workstation itself holds of
-// its config is the agent's to write.
-func workstationLabels(cfg sandbox.Config) map[string]string {
-	l := labels(cfg.ID, roleWorkstation)
+// sandbox's ID, its role, its instance, and that the sandbox was started
+// with an ACP Bridge, where it was. The label says how the workstation
+// was started, which nothing in it can change: what the workstation
+// itself holds of its config is the agent's to write.
+func workstationLabels(cfg sandbox.Config, instance string) map[string]string {
+	l := labels(cfg.ID, roleWorkstation, instance)
 	if cfg.ACPBridge {
 		l[labelACPBridge] = "true"
 	}
@@ -343,6 +588,132 @@ func workstationLabels(cfg sandbox.Config) map[string]string {
 var logConfig = container.LogConfig{
 	Type:   "json-file",
 	Config: map[string]string{"mode": "non-blocking", "max-buffer-size": "1m", "max-size": "5m", "max-file": "1"},
+}
+
+// GatekeeperHostConfig returns the Docker host config for a sandbox's
+// gatekeeper: no Docker network, the sandbox's resolver, NET_ADMIN alone,
+// no new capabilities, a read-only root, and /dev/net/tun.
+func GatekeeperHostConfig(resolver netip.Addr) *container.HostConfig {
+	pids := int64(256)
+	return &container.HostConfig{
+		// No network of Docker's, now or later: the namespace gets
+		// loopback, and the TUN device that tun makes in it.
+		NetworkMode: "none",
+		// Name queries go to the sandbox's resolver, from the
+		// sandbox's own namespace and so through its ruleset. Naming
+		// it keeps Docker from writing the VM's resolver here, and
+		// the search domain keeps the VM's out too.
+		DNS:       []netip.Addr{resolver},
+		DNSSearch: []string{"."},
+		// The sandbox's name for itself is its own address.
+		ExtraHosts:     []string{sandboxHostname + ":" + sandbox.SandboxAddress.String()},
+		CapDrop:        []string{"ALL"},
+		CapAdd:         []string{"NET_ADMIN"},
+		SecurityOpt:    []string{"no-new-privileges"},
+		ReadonlyRootfs: true,
+		Tmpfs:          map[string]string{"/run": "rw,noexec,nosuid,size=1m"},
+		// Docker must never restart it: a restarted gatekeeper has a
+		// new namespace, and whatever joined it would be ungated
+		// until the rules were loaded again.
+		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyDisabled},
+		LogConfig:     logConfig,
+		Resources: container.Resources{
+			Memory:    256 << 20,
+			PidsLimit: &pids,
+			// The node tun makes the device through. The workstation
+			// has none.
+			Devices: []container.DeviceMapping{{PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm"}},
+		},
+	}
+}
+
+// WorkstationHostConfig returns the Docker host config for a sandbox's
+// workstation: joined to its gatekeeper's network namespace, all
+// capabilities dropped, no published ports, a read-only root, and the
+// sandbox's mounts and resource limits.
+func WorkstationHostConfig(cfg sandbox.Config, gatekeeperID string, packs []pack.Manifest, sharedFolder string) *container.HostConfig {
+	pids := int64(workstationPids)
+	return &container.HostConfig{
+		NetworkMode:    container.NetworkMode(namespaceOf(gatekeeperID)),
+		CapDrop:        []string{"ALL"},
+		SecurityOpt:    []string{"no-new-privileges"},
+		ReadonlyRootfs: true,
+		ShmSize:        int64(cfg.Resources.ShmMB) << 20,
+		Mounts:         workstationMounts(cfg.ID, packs, sharedFolder),
+		RestartPolicy:  container.RestartPolicy{Name: container.RestartPolicyDisabled},
+		LogConfig:      logConfig,
+		Resources: container.Resources{
+			NanoCPUs:  int64(cfg.Resources.CPUs * 1e9),
+			Memory:    int64(cfg.Resources.MemoryMB) << 20,
+			PidsLimit: &pids,
+		},
+	}
+}
+
+// firstLineWriter captures the first line written to it (up to max bytes),
+// delivers it once on line, discards everything written afterwards, and
+// closes line on Close so an EOF with no line never hangs the waiter.
+type firstLineWriter struct {
+	mu   sync.Mutex
+	buf  []byte
+	max  int
+	sent bool
+	line chan string
+}
+
+func newFirstLineWriter(max int) *firstLineWriter {
+	return &firstLineWriter{max: max, line: make(chan string, 1)}
+}
+
+func (w *firstLineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sent {
+		return len(p), nil
+	}
+	if i := bytes.IndexByte(p, '\n'); i >= 0 {
+		rem := w.max - len(w.buf)
+		if rem > 0 {
+			chunk := p[:i]
+			if len(chunk) > rem {
+				chunk = chunk[:rem]
+			}
+			w.buf = append(w.buf, chunk...)
+		}
+		if len(w.buf) > 0 && w.buf[len(w.buf)-1] == '\r' {
+			w.buf = w.buf[:len(w.buf)-1]
+		}
+		w.line <- string(w.buf)
+		w.buf = nil
+		w.sent = true
+		return len(p), nil
+	}
+	rem := w.max - len(w.buf)
+	if rem > 0 {
+		chunk := p
+		if len(chunk) > rem {
+			chunk = chunk[:rem]
+		}
+		w.buf = append(w.buf, chunk...)
+	}
+	return len(p), nil
+}
+
+func (w *firstLineWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.sent {
+		if len(w.buf) > 0 {
+			if w.buf[len(w.buf)-1] == '\r' {
+				w.buf = w.buf[:len(w.buf)-1]
+			}
+			w.line <- string(w.buf)
+			w.buf = nil
+		}
+		w.sent = true
+		close(w.line)
+	}
+	return nil
 }
 
 // tunReady is how long tun has to make the sandbox's device.
@@ -372,7 +743,6 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 		return "", errors.New("there is no Carrier to carry the sandbox's traffic")
 	}
 
-	pids := int64(256)
 	created, err := o.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Name: GatekeeperContainer(cfg.ID),
 		Config: &container.Config{
@@ -381,58 +751,36 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 			// shares its network: its name, its hosts file and its
 			// resolver file. None says anything of the Mac or the VM.
 			Hostname:    sandboxHostname,
-			Labels:      labels(cfg.ID, roleGatekeeper),
+			Labels:      labels(cfg.ID, roleGatekeeper, o.instanceName()),
 			OpenStdin:   true,
 			StdinOnce:   true,
 			AttachStdin: true,
 		},
-		HostConfig: &container.HostConfig{
-			// No network of Docker's, now or later: the namespace gets
-			// loopback, and the TUN device that tun makes in it.
-			NetworkMode: "none",
-			// Name queries go to the sandbox's resolver, from the
-			// sandbox's own namespace and so through its ruleset. Naming
-			// it keeps Docker from writing the VM's resolver here, and
-			// the search domain keeps the VM's out too.
-			DNS:       []netip.Addr{resolver},
-			DNSSearch: []string{"."},
-			// The sandbox's name for itself is its own address.
-			ExtraHosts:     []string{sandboxHostname + ":" + sandbox.SandboxAddress.String()},
-			CapDrop:        []string{"ALL"},
-			CapAdd:         []string{"NET_ADMIN"},
-			SecurityOpt:    []string{"no-new-privileges"},
-			ReadonlyRootfs: true,
-			Tmpfs:          map[string]string{"/run": "rw,noexec,nosuid,size=1m"},
-			// Docker must never restart it: a restarted gatekeeper has a
-			// new namespace, and whatever joined it would be ungated
-			// until the rules were loaded again.
-			RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyDisabled},
-			LogConfig:     logConfig,
-			Resources: container.Resources{
-				Memory:    256 << 20,
-				PidsLimit: &pids,
-				// The node tun makes the device through. The workstation
-				// has none.
-				Devices: []container.DeviceMapping{{PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm"}},
-			},
-		},
+		HostConfig: GatekeeperHostConfig(resolver),
 	})
 	if err != nil {
 		return "", fmt.Errorf("creating the gatekeeper: %w", err)
 	}
-	p.gatekeeper = created.ID
+	gk := created.ID
+	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		_ = o.removeContainerWithTimeout(context.WithoutCancel(ctx), gk)
+		return "", context.Canceled
+	}
+	p.gatekeeper = gk
+	p.mu.Unlock()
 
 	// The heartbeat stream is attached before the container starts, so
 	// that its first line is the config.
-	stream, err := o.docker.ContainerAttach(ctx, p.gatekeeper, client.ContainerAttachOptions{Stream: true, Stdin: true})
+	stream, err := o.docker.ContainerAttach(ctx, gk, client.ContainerAttachOptions{Stream: true, Stdin: true})
 	if err != nil {
 		return "", fmt.Errorf("attaching to the gatekeeper: %w", err)
 	}
-	go func() {
-		<-podCtx.Done()
+	context.AfterFunc(podCtx, func() {
 		stream.Close() // the end of the stream locks the gate for good
-	}()
-	if _, err := o.docker.ContainerStart(ctx, p.gatekeeper, client.ContainerStartOptions{}); err != nil {
+	})
+	if _, err := o.docker.ContainerStart(ctx, gk, client.ContainerStartOptions{}); err != nil {
 		return "", fmt.Errorf("starting the gatekeeper: %w", err)
 	}
 
@@ -454,8 +802,11 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 	// From here on the gatekeeper reports, and expects heartbeats.
 	ready := make(chan sandbox.GateReady, 4)
 	failed := make(chan string, 1)
-	go o.followGatekeeper(podCtx, p, ready, failed)
-	p.beatNow = make(chan struct{}, 1)
+	go o.followGatekeeper(podCtx, p, gk, ready, failed)
+	beatNow := make(chan struct{}, 1)
+	p.mu.Lock()
+	p.beatNow = beatNow
+	p.mu.Unlock()
 	go func() {
 		ticker := time.NewTicker(sandbox.HeartbeatInterval)
 		defer ticker.Stop()
@@ -466,15 +817,16 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 			}
 			select {
 			case <-ticker.C:
-			case <-p.beatNow:
+			case <-beatNow:
 			case <-podCtx.Done():
 				return
 			}
 		}
 	}()
 
-	waitReady := func(timeout time.Duration, want func(sandbox.GateReady) bool) (sandbox.GateReady, error) {
-		deadline := time.After(timeout)
+	waitReady := func(timeout time.Duration, timeoutMsg string, want func(sandbox.GateReady) bool) (sandbox.GateReady, error) {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
 		for {
 			select {
 			case r := <-ready:
@@ -483,52 +835,60 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 				}
 			case msg := <-failed:
 				return sandbox.GateReady{}, errors.New("the gatekeeper failed: " + msg)
-			case <-deadline:
-				return sandbox.GateReady{}, errors.New("the gatekeeper did not become ready")
+			case <-timer.C:
+				return sandbox.GateReady{}, errors.New(timeoutMsg)
+			case <-podCtx.Done():
+				return sandbox.GateReady{}, podCtx.Err()
 			case <-ctx.Done():
 				return sandbox.GateReady{}, ctx.Err()
 			}
 		}
 	}
-	first, err := waitReady(readyTimeout, func(sandbox.GateReady) bool { return true })
+	first, err := waitReady(readyTimeout, "the gatekeeper did not become ready", func(sandbox.GateReady) bool { return true })
 	if err != nil {
 		return "", err
 	}
-	if err := o.verifyGatekeeper(ctx, p.gatekeeper, first.RulesetHash, "lo"); err != nil {
+	if err := o.verifyGatekeeper(ctx, gk, first.RulesetHash, "lo"); err != nil {
 		return "", err
 	}
 
 	// The TUN device, made by tun in the gatekeeper's namespace. What
 	// tun writes on standard output is the Packet stream; that the
 	// device is there it says on standard error.
-	said, saidLine := io.Pipe()
-	packets, err := openExecStream(ctx, o.docker, p.gatekeeper, "0", "", saidLine, sandboximage.TunPath)
+	made := newFirstLineWriter(maxTunStderrLine)
+	packets, err := openExecStream(ctx, o.docker, gk, "0", "", made, sandboximage.TunPath)
 	if err != nil {
 		return "", fmt.Errorf("starting tun: %w", err)
 	}
-	made := make(chan string, 1)
-	go func() {
-		lines := bufio.NewScanner(said)
-		first := true
-		for lines.Scan() {
-			if first {
-				made <- lines.Text()
-				first = false
-			}
-		}
-	}()
+	context.AfterFunc(podCtx, func() {
+		packets.Close()
+	})
+	tunTimer := time.NewTimer(tunReady)
+	defer tunTimer.Stop()
 	select {
-	case line := <-made:
+	case line, ok := <-made.line:
+		if !ok {
+			packets.Close()
+			return "", errors.New("the sandbox's TUN device was not made: tun exited without reporting ready")
+		}
 		if line != sandbox.TUNReady {
 			packets.Close()
 			return "", fmt.Errorf("the sandbox's TUN device was not made: %s", line)
 		}
-	case <-time.After(tunReady):
+	case <-tunTimer.C:
 		packets.Close()
 		return "", errors.New("the sandbox's TUN device was not made in time")
+	case <-podCtx.Done():
+		packets.Close()
+		return "", podCtx.Err()
 	case <-ctx.Done():
 		packets.Close()
 		return "", ctx.Err()
+	}
+
+	if p.isStopping() {
+		packets.Close()
+		return "", context.Canceled
 	}
 
 	// The Carrier, on the Mac, takes the stream from here on.
@@ -547,7 +907,7 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 			p.mu.Unlock()
 			// The gatekeeper is told at once.
 			select {
-			case p.beatNow <- struct{}{}:
+			case beatNow <- struct{}{}:
 			default:
 			}
 		},
@@ -557,15 +917,24 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 		return "", fmt.Errorf("starting the sandbox's Carrier: %w", err)
 	}
 	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		carrier.Stop()
+		packets.Close()
+		return "", context.Canceled
+	}
 	p.carrier = carrier
 	p.mu.Unlock()
+	if o.suspended.Load() {
+		carrier.Judge(sandbox.CarrierJudgement{Open: false, Held: false})
+	}
 
-	if err := o.verifyGatekeeper(ctx, p.gatekeeper, first.RulesetHash, "lo", sandbox.TUNDevice); err != nil {
+	if err := o.verifyGatekeeper(ctx, gk, first.RulesetHash, "lo", sandbox.TUNDevice); err != nil {
 		return "", err
 	}
 
 	if gkConfig.TimezoneProbeURL != "" {
-		r, err := waitReady(timezoneTimeout, func(r sandbox.GateReady) bool { return r.Timezone != "" })
+		r, err := waitReady(timezoneTimeout, "timed out waiting for the timezone probe", func(r sandbox.GateReady) bool { return r.Timezone != "" })
 		if err != nil {
 			return "", fmt.Errorf("reading the timezone of the exit address: %w", err)
 		}
@@ -581,32 +950,37 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 // there, in the namespace of the sandbox it is built for: its steps
 // have loopback and the sandbox's TUN device, and what they send goes
 // to the sandbox's Carrier, by the Interface in use and under the
-// lease, as what the workstation sends will. They are refused while the
-// gate is locked, so the gate is waited for first: a sandbox whose gate
-// does not open builds no image, and one whose gate locks meanwhile
-// loses the build, which the next start takes up again from the steps
-// that were done.
+// lease, as what the workstation sends will. Docker runs build steps
+// with its default capabilities (unlike the workstation itself, which
+// runs with none), while their traffic is still refused while the gate
+// is locked, so the gate is waited for first: a sandbox whose gate does
+// not open builds no image, and one whose gate locks meanwhile loses
+// the build, which the next start takes up again from the steps that
+// were done.
 //
 // The image's base is another matter: Docker pulls it by itself, from
 // the VM, by no Allowed Interface.
 func (o *Orchestrator) ensureWorkstationImage(ctx, podCtx context.Context, p *pod, img sandboximage.Image) error {
-	exists, err := o.imageExists(ctx, img.Tag)
-	if err != nil || exists {
-		return err
-	}
-	if err := awaitOpenGate(ctx, p, gateOpenTimeout); err != nil {
-		return fmt.Errorf("the sandbox's image is built by way of its gate: %w", err)
-	}
 	// A build ends with its sandbox: its steps would have no way out.
 	building, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(podCtx, cancel)()
-	if err := o.buildImage(building, img, namespaceOf(p.gatekeeper)); err != nil {
-		p.mu.Lock()
-		gate := p.gate
-		p.mu.Unlock()
-		if !gate.Open {
-			return fmt.Errorf("%w\nthe sandbox's gate, by way of which its image is built, is locked: %s", err, lockedFor(gate))
+	gateOpened := false
+	before := func() error {
+		if err := awaitOpenGate(building, p, gateOpenTimeout); err != nil {
+			return fmt.Errorf("the sandbox's image is built by way of its gate: %w", err)
+		}
+		gateOpened = true
+		return nil
+	}
+	if err := o.ensureImage(building, img, before, namespaceOf(p.gatekeeper)); err != nil {
+		if gateOpened {
+			p.mu.Lock()
+			gate := p.gate
+			p.mu.Unlock()
+			if !gate.Open {
+				return fmt.Errorf("%w\nthe sandbox's gate, by way of which its image is built, is locked: %s", err, lockedFor(gate))
+			}
 		}
 		return err
 	}
@@ -654,10 +1028,7 @@ func lockedFor(gate sandbox.GateTelemetry) string {
 // sandbox's Packet stream went with it, and so did its device: nothing
 // of the sandbox can leave, and nothing is gained by keeping it.
 func (o *Orchestrator) carrierEnded(p *pod, err error) {
-	p.mu.Lock()
-	stopping := p.stopping
-	p.mu.Unlock()
-	if stopping {
+	if !p.claimStop() {
 		return
 	}
 	why := "the sandbox's Carrier stopped"
@@ -666,12 +1037,23 @@ func (o *Orchestrator) carrierEnded(p *pod, err error) {
 	}
 	// A Carrier ends when its Packet stream does, which is what the end
 	// of the gatekeeper looks like from the Mac: that is then what
-	// happened.
-	if inspected, inspectErr := o.docker.ContainerInspect(context.Background(), p.gatekeeper, client.ContainerInspectOptions{}); inspectErr != nil || inspected.Container.State == nil || !inspected.Container.State.Running {
-		why = "the gatekeeper stopped"
+	// happened. Only report the gatekeeper stopped when inspection
+	// confirms it is absent or not running (not on a daemon error).
+	p.mu.Lock()
+	gk := p.gatekeeper
+	p.mu.Unlock()
+	if gk != "" {
+		inspectCtx, cancel := context.WithTimeout(context.Background(), dockerCallTimeout)
+		inspected, inspectErr := o.docker.ContainerInspect(inspectCtx, gk, client.ContainerInspectOptions{})
+		cancel()
+		if cerrdefs.IsNotFound(inspectErr) || (inspectErr == nil && (inspected.Container.State == nil || !inspected.Container.State.Running)) {
+			why = "the gatekeeper stopped"
+		}
 	}
-	o.teardown(context.Background(), p)
-	o.setStatus(p, sandbox.Status{State: sandbox.StateError, Error: why})
+	if teardownErr := o.teardown(context.Background(), p); teardownErr != nil {
+		why += "; " + teardownErr.Error()
+	}
+	o.setTerminalStatus(p, sandbox.Status{State: sandbox.StateError, Error: why})
 }
 
 // verifyGatekeeper asks, in the gatekeeper's namespace and now, whether
@@ -708,8 +1090,8 @@ func (o *Orchestrator) verifyGatekeeper(ctx context.Context, containerID, rulese
 
 // followGatekeeper turns the gatekeeper's reports into Updates until the
 // gatekeeper stops, which ends the sandbox.
-func (o *Orchestrator) followGatekeeper(ctx context.Context, p *pod, ready chan<- sandbox.GateReady, failed chan<- string) {
-	o.tail(ctx, p.gatekeeper, func(line []byte) {
+func (o *Orchestrator) followGatekeeper(ctx context.Context, p *pod, gatekeeperID string, ready chan<- sandbox.GateReady, failed chan<- string) {
+	tailErr := o.tail(ctx, gatekeeperID, func(line []byte) {
 		var r sandbox.GateReport
 		if json.Unmarshal(line, &r) != nil {
 			return
@@ -724,16 +1106,28 @@ func (o *Orchestrator) followGatekeeper(ctx context.Context, p *pod, ready chan<
 			// What the gatekeeper says of the gate, and which Interface
 			// in use it has taken note of, is the Carrier's to know.
 			p.mu.Lock()
+			if p.stopping {
+				p.mu.Unlock()
+				return
+			}
 			carrier := p.carrier
 			said := p.gateSaid
-			p.gate, p.gateSaid = *r.Gate, make(chan struct{})
+			wsReady := p.workstationReady
+			p.gate, p.gateReceived, p.gateSaid = *r.Gate, true, make(chan struct{})
 			p.mu.Unlock()
 			close(said)
 			if carrier != nil {
-				carrier.Judge(sandbox.CarrierJudgement{Open: r.Gate.Open, LeaseFor: r.Gate.LeaseFor, Held: r.Gate.Held, Interface: r.Gate.Interface, InterfaceChange: r.Gate.InterfaceChange})
+				j := sandbox.CarrierJudgement{Open: r.Gate.Open, LeaseFor: r.Gate.LeaseFor, Held: r.Gate.Held, Interface: r.Gate.Interface, InterfaceChange: r.Gate.InterfaceChange}
+				if o.suspended.Load() {
+					j = sandbox.CarrierJudgement{Open: false, Held: false}
+				}
+				carrier.Judge(j)
 			}
-			o.listen(sandbox.Update{SandboxID: p.cfg.ID, Gate: r.Gate})
-			if p.workstation != "" {
+			if p.isStopping() {
+				return
+			}
+			o.notify(sandbox.Update{SandboxID: p.cfg.ID, Gate: r.Gate})
+			if wsReady {
 				o.setStatus(p, gateStatus(*r.Gate))
 			}
 		case r.Error != "":
@@ -744,22 +1138,36 @@ func (o *Orchestrator) followGatekeeper(ctx context.Context, p *pod, ready chan<
 		}
 	})
 	close(p.gone)
-	p.mu.Lock()
-	stopping := p.stopping
-	p.mu.Unlock()
-	if stopping || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return
 	}
-	// The gatekeeper is gone and its namespace with it: the workstation
-	// has no interface left but lo. Nothing can be gained by keeping it.
+	failMsg := "it stopped"
+	if tailErr != nil {
+		failMsg += ": " + tailErr.Error()
+	}
 	select {
-	case failed <- "it stopped":
+	case failed <- failMsg:
 	default:
 	}
-	if p.workstation != "" {
-		o.teardown(context.Background(), p)
-		o.setStatus(p, sandbox.Status{State: sandbox.StateError, Error: "the gatekeeper stopped"})
+	// The gatekeeper is gone (taking the TUN device with it, even though
+	// the namespace lives while the workstation is still in it): the
+	// workstation has no way out, and nothing is gained by keeping it.
+	p.mu.Lock()
+	wsReady := p.workstationReady
+	if !wsReady || p.stopping {
+		p.mu.Unlock()
+		return
 	}
+	p.stopping = true
+	p.mu.Unlock()
+	why := "the gatekeeper stopped"
+	if tailErr != nil {
+		why += ": " + tailErr.Error()
+	}
+	if teardownErr := o.teardown(context.Background(), p); teardownErr != nil {
+		why += "; " + teardownErr.Error()
+	}
+	o.setTerminalStatus(p, sandbox.Status{State: sandbox.StateError, Error: why})
 }
 
 // gateStatus is the sandbox's status as its gate's telemetry tells it.
@@ -805,23 +1213,39 @@ func workstationMounts(sandboxID string, packs []pack.Manifest, sharedFolder str
 	return mounts
 }
 
-// openLink opens the sandbox's Link and has it served. The Link is the
+// serveLink opens the sandbox's Link and has it served. The Link is the
 // standard streams of the supervisor's link, run in the workstation as
 // the agent's user: it is carried by the Docker API, as the Packet
 // stream is, so nothing listens for it on the Mac and no port of the
-// sandbox is published. It ends with the sandbox; if it ends before,
-// the sandbox goes on, and what asks something of the app there is told
-// that the Link is not open.
-func (o *Orchestrator) openLink(ctx, podCtx context.Context, p *pod, serve func(io.ReadWriteCloser)) error {
-	stream, err := openExecStream(ctx, o.docker, p.workstation, sandboximage.WorkstationUser, "", io.Discard, sandboximage.SupervisorPath, "link")
+// sandbox is published. It ends with the sandbox; teardown waits until
+// serve returns so any Host Tools finish shutting down before Stop
+// completes.
+func (o *Orchestrator) serveLink(ctx, podCtx context.Context, p *pod, serve func(io.ReadWriteCloser)) error {
+	p.mu.Lock()
+	ws := p.workstation
+	p.mu.Unlock()
+	stream, err := openExecStream(ctx, o.docker, ws, sandboximage.WorkstationUser, "", io.Discard, sandboximage.SupervisorPath, "link")
 	if err != nil {
 		return fmt.Errorf("opening the sandbox's Link: %w", err)
 	}
-	go func() {
-		<-podCtx.Done()
+	done := make(chan struct{})
+	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
 		stream.Close()
+		return context.Canceled
+	}
+	p.linkDone = done
+	p.mu.Unlock()
+	stopClose := context.AfterFunc(podCtx, func() {
+		stream.Close()
+	})
+	go func() {
+		defer close(done)
+		defer stopClose()
+		defer stream.Close()
+		serve(endsWithItsSandbox{stream, podCtx.Done()})
 	}()
-	go serve(endsWithItsSandbox{stream, podCtx.Done()})
 	return nil
 }
 
@@ -863,7 +1287,6 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 	for _, name := range slices.Sorted(maps.Keys(registries)) {
 		env = append(env, name+"="+registries[name])
 	}
-	mounts := workstationMounts(cfg.ID, packs, sharedFolder)
 	for _, m := range packs {
 		for k, v := range m.RuntimeLayer.Env {
 			env = append(env, k+"="+v)
@@ -878,30 +1301,18 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 	supervisorJSON, _ := json.Marshal(supervisor)
 	env = append(env, sandbox.SupervisorConfigEnv+"="+string(supervisorJSON))
 
-	pids := int64(workstationPids)
+	p.mu.Lock()
+	gk := p.gatekeeper
+	p.mu.Unlock()
 	created, err := o.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Name: WorkstationContainer(cfg.ID),
 		Config: &container.Config{
 			Image:  image,
 			User:   sandboximage.WorkstationUser,
 			Env:    env,
-			Labels: workstationLabels(cfg),
+			Labels: workstationLabels(cfg, o.instanceName()),
 		},
-		HostConfig: &container.HostConfig{
-			NetworkMode:    container.NetworkMode(namespaceOf(p.gatekeeper)),
-			CapDrop:        []string{"ALL"},
-			SecurityOpt:    []string{"no-new-privileges"},
-			ReadonlyRootfs: true,
-			ShmSize:        int64(cfg.Resources.ShmMB) << 20,
-			Mounts:         mounts,
-			RestartPolicy:  container.RestartPolicy{Name: container.RestartPolicyDisabled},
-			LogConfig:      logConfig,
-			Resources: container.Resources{
-				NanoCPUs:  int64(cfg.Resources.CPUs * 1e9),
-				Memory:    int64(cfg.Resources.MemoryMB) << 20,
-				PidsLimit: &pids,
-			},
-		},
+		HostConfig: WorkstationHostConfig(cfg, gk, packs, sharedFolder),
 	})
 	if err != nil {
 		if sharedFolder != "" && strings.Contains(err.Error(), sharedFolder) {
@@ -909,22 +1320,189 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 		}
 		return fmt.Errorf("creating the workstation: %w", err)
 	}
-	if _, err := o.docker.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+	ws := created.ID
+	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		_ = o.removeContainerWithTimeout(context.WithoutCancel(ctx), ws)
+		return context.Canceled
+	}
+	p.workstation = ws
+	p.mu.Unlock()
+
+	if _, err := o.docker.ContainerStart(ctx, ws, client.ContainerStartOptions{}); err != nil {
 		return fmt.Errorf("starting the workstation: %w", err)
 	}
-	p.workstation = created.ID
+	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		return context.Canceled
+	}
+	p.workstationReady = true
+	gate, haveGate := p.gate, p.gateReceived
+	p.mu.Unlock()
+	if haveGate {
+		o.setStatus(p, gateStatus(gate))
+	}
 
-	go o.tail(podCtx, p.workstation, func(line []byte) {
+	go o.followWorkstation(podCtx, p, ws)
+	return nil
+}
+
+// followWorkstation reads, validates and forwards the workstation's
+// reports until the workstation stops. If the workstation stops
+// unexpectedly while the pod is not stopping, the pod is torn down and
+// enters StateError.
+func (o *Orchestrator) followWorkstation(ctx context.Context, p *pod, workstationID string) {
+	tailErr := o.tail(ctx, workstationID, func(line []byte) {
+		if p.isStopping() {
+			return
+		}
 		var r sandbox.SupervisorReport
 		if json.Unmarshal(line, &r) != nil {
 			return
 		}
 		switch {
 		case r.Status != nil:
-			o.listen(sandbox.Update{SandboxID: cfg.ID, Workstation: r.Status})
+			clean := o.sanitizeWorkstationStatus(p, *r.Status)
+			if !p.isStopping() {
+				o.notify(sandbox.Update{SandboxID: p.cfg.ID, Workstation: &clean})
+			}
 		case r.MCPCall != nil:
-			o.listen(sandbox.Update{SandboxID: cfg.ID, MCPCall: r.MCPCall})
+			clean := sanitizeMCPCall(p, *r.MCPCall)
+			if clean != nil && !p.isStopping() {
+				o.notify(sandbox.Update{SandboxID: p.cfg.ID, MCPCall: clean})
+			}
 		}
 	})
-	return nil
+	if ctx.Err() != nil {
+		return
+	}
+	if !p.claimStop() {
+		return
+	}
+	why := "the workstation stopped"
+	if tailErr != nil {
+		why += ": " + tailErr.Error()
+	}
+	if teardownErr := o.teardown(context.Background(), p); teardownErr != nil {
+		why += "; " + teardownErr.Error()
+	}
+	o.setTerminalStatus(p, sandbox.Status{State: sandbox.StateError, Error: why})
+}
+
+// sanitizeWorkstationStatus validates and bounds an untrusted report from
+// a workstation so every word the Card displays is the app's own.
+func (o *Orchestrator) sanitizeWorkstationStatus(p *pod, raw sandbox.WorkstationStatus) sandbox.WorkstationStatus {
+	var clean sandbox.WorkstationStatus
+	if t, err := time.Parse(time.RFC3339, raw.Clock); err == nil {
+		clean.Clock = t.Format(time.RFC3339)
+	}
+	if len(raw.Daemons) > 0 && len(p.daemonPacks) > 0 {
+		seen := make(map[string]bool, len(p.daemonPacks))
+		for _, d := range raw.Daemons {
+			if !p.daemonPacks[d.Pack] || seen[d.Pack] {
+				continue
+			}
+			seen[d.Pack] = true
+			clean.Daemons = append(clean.Daemons, sandbox.DaemonState{
+				Pack:  strings.Clone(d.Pack),
+				Ready: d.Ready,
+				Error: sanitizeDaemonError(d.Ready, d.Error),
+			})
+		}
+	}
+	if len(raw.Sessions) > 0 {
+		seen := map[string]bool{}
+		for _, s := range raw.Sessions {
+			if len(clean.Sessions) >= maxReportedSessions {
+				break
+			}
+			if seen[s.ID] || !o.HasSession(p.cfg.ID, s.ID) {
+				continue
+			}
+			seen[s.ID] = true
+			agent := ""
+			if known, ok := sandbox.KnownAgent(s.Agent); ok {
+				agent = known.Executable
+			}
+			clean.Sessions = append(clean.Sessions, sandbox.SessionState{
+				ID:    strings.Clone(s.ID),
+				Agent: agent,
+			})
+		}
+	}
+	if raw.MemoryLimit > 0 {
+		maxLimit := maxFallbackMemLimit
+		if p.cfg.Resources.MemoryMB > 0 {
+			maxLimit = uint64(p.cfg.Resources.MemoryMB) << 20
+		}
+		limit := raw.MemoryLimit
+		if limit > maxLimit {
+			limit = maxLimit
+		}
+		used := raw.MemoryUsed
+		if used > limit {
+			used = limit
+		}
+		clean.MemoryUsed = used
+		clean.MemoryLimit = limit
+	}
+	return clean
+}
+
+// sanitizeDaemonError maps an untrusted daemon error string strictly to
+// fixed app-owned phrases.
+func sanitizeDaemonError(ready bool, raw string) string {
+	if ready {
+		return ""
+	}
+	switch {
+	case raw == "":
+		return ""
+	case raw == "it did not start":
+		return "it did not start"
+	case raw == "it exited" || strings.HasPrefix(raw, "it exited:"):
+		return "it exited"
+	case raw == "not accepting connections yet":
+		return "not accepting connections yet"
+	default:
+		return "not ready"
+	}
+}
+
+// sanitizeMCPCall validates and bounds an untrusted MCPCall report,
+// dropping calls whose server is not one of the sandbox's own servers.
+func sanitizeMCPCall(p *pod, raw sandbox.MCPCall) *sandbox.MCPCall {
+	if !p.mcpServers[raw.Server] {
+		return nil
+	}
+	return &sandbox.MCPCall{
+		Time:      raw.Time,
+		Server:    strings.Clone(raw.Server),
+		FromAgent: raw.FromAgent,
+		Method:    sanitizeLineText(raw.Method, maxMCPMethodRunes),
+		Summary:   sanitizeLineText(raw.Summary, maxMCPSummaryRunes),
+	}
+}
+
+// sanitizeLineText replaces whitespace control characters with spaces,
+// drops other control characters, and bounds the result to maxRunes.
+func sanitizeLineText(s string, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
+		} else if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			continue
+		}
+		if count >= maxRunes {
+			b.WriteRune('…')
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
 }

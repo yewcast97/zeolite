@@ -28,11 +28,11 @@ type ACPAgent struct {
 	sharedFolder string
 }
 
-// acpAgentCommand is the command that starts an agent in a workstation
+// acpStartArgs are the arguments that start an agent in a workstation
 // for an ACP Bridge: the supervisor's, with the command by which the
 // agent speaks the protocol and then what its client added, each a
 // word of its own.
-func acpAgentCommand(agent sandbox.Agent, args []string) []string {
+func acpStartArgs(agent sandbox.Agent, args []string) []string {
 	command := append([]string{sandboximage.SupervisorPath, "acp"}, agent.ACP...)
 	return append(command, args...)
 }
@@ -47,21 +47,16 @@ func acpAgentCommand(agent sandbox.Agent, args []string) []string {
 // says of it: the sandbox was started with an ACP Bridge where its
 // workstation has the label that says so, and its Shared Folder is
 // where the workstation mounts it from. A sandbox that does not run,
-// one that was started without an ACP Bridge, and an agent that is not
-// known to speak the protocol are refused, in words for the user.
+// one that was started without an ACP Bridge, and an unknown agent are
+// refused, in words for the user.
 func StartACPAgent(ctx context.Context, endpoint, sandboxID, agent string, args []string) (*ACPAgent, error) {
 	known, ok := sandbox.KnownAgent(agent)
 	if !ok {
-		var names []string
+		names := make([]string, 0, len(sandbox.KnownAgents))
 		for _, a := range sandbox.KnownAgents {
-			if len(a.ACP) > 0 {
-				names = append(names, a.Executable)
-			}
+			names = append(names, a.Executable)
 		}
 		return nil, fmt.Errorf("%q is no agent that can be started here: name one of %s", agent, strings.Join(names, ", "))
-	}
-	if len(known.ACP) == 0 {
-		return nil, fmt.Errorf("%s is not known to speak the Agent Client Protocol", known.Title)
 	}
 	if !sandbox.ValidID(sandboxID) {
 		return nil, fmt.Errorf("%q is no sandbox's ID", sandboxID)
@@ -93,7 +88,7 @@ func startACPAgent(ctx context.Context, docker *client.Client, sandboxID string,
 		return nil, errors.New("the sandbox is not running: start it in zeolite")
 	}
 	if workstation.Config.Labels[labelACPBridge] != "true" {
-		return nil, errors.New("the sandbox was not started with an ACP Bridge: give it one in its Setup, which starts it again")
+		return nil, errors.New("the sandbox was not started with an ACP Bridge: give it one in its Setup and restart the sandbox")
 	}
 	sharedFolder := ""
 	for _, m := range workstation.Mounts {
@@ -107,7 +102,7 @@ func startACPAgent(ctx context.Context, docker *client.Client, sandboxID string,
 	// The agent starts in the Shared Folder, as the agent's user, with
 	// the workstation's own environment and none of this Mac's. What the
 	// supervisor says on its standard error is not read.
-	stream, err := openExecStream(ctx, docker, workstation.ID, sandboximage.WorkstationUser, sandbox.SharedFolderPath, io.Discard, acpAgentCommand(agent, args)...)
+	stream, err := openExecStream(ctx, docker, workstation.ID, sandboximage.WorkstationUser, sandbox.SharedFolderPath, io.Discard, acpStartArgs(agent, args)...)
 	if err != nil {
 		return nil, fmt.Errorf("starting %s in the sandbox's workstation: %w", agent.Title, err)
 	}

@@ -3,6 +3,7 @@ package pack
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -45,6 +46,54 @@ func TestBuiltinPacksAreValid(t *testing.T) {
 	}
 }
 
+// manifestReferencesAgent reports any known agent term found in m's
+// metadata, runtime layer, daemon command, or MCP bridge.
+func manifestReferencesAgent(m Manifest) []string {
+	var texts []string
+	texts = append(texts, m.Name, m.Title, m.Description)
+	texts = append(texts, m.RuntimeLayer.Packages...)
+	texts = append(texts, m.RuntimeLayer.Run...)
+	for k, v := range m.RuntimeLayer.Env {
+		texts = append(texts, k, v)
+	}
+	for k, v := range m.RuntimeLayer.Files {
+		texts = append(texts, k, v)
+	}
+	if m.DaemonProcess != nil {
+		texts = append(texts, m.DaemonProcess.Command...)
+	}
+	if m.MCPBridge != nil {
+		texts = append(texts, m.MCPBridge.Name)
+		texts = append(texts, m.MCPBridge.Command...)
+		for k, v := range m.MCPBridge.Env {
+			texts = append(texts, k, v)
+		}
+	}
+	combined := strings.Join(texts, "\n")
+
+	var hits []string
+	for _, a := range sandbox.KnownAgents {
+		terms := []string{a.Executable, a.Title}
+		if len(a.ACP) > 0 && a.ACP[0] != a.Executable {
+			terms = append(terms, a.ACP[0])
+		}
+		if a.Registry.File != "" {
+			terms = append(terms, a.Registry.File)
+		}
+		if a.Registry.Variable != "" {
+			terms = append(terms, a.Registry.Variable)
+		}
+		for _, term := range terms {
+			pat := regexp.MustCompile(`(?i)(^|[^a-z0-9])` + regexp.QuoteMeta(term) + `([^a-z0-9]|$)`)
+			if pat.MatchString(combined) {
+				hits = append(hits, a.Title+" ("+term+")")
+				break
+			}
+		}
+	}
+	return hits
+}
+
 // No built-in pack installs an agent: an agent is its user's to install
 // in the workstation, where the app finds it.
 func TestNoBuiltinPackInstallsAnAgent(t *testing.T) {
@@ -53,10 +102,24 @@ func TestNoBuiltinPackInstallsAnAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range r.All() {
-		for _, a := range sandbox.KnownAgents {
-			if m.Name == a.Executable || strings.EqualFold(m.Title, a.Title) {
-				t.Errorf("the built-in pack %s is the agent %s", m.Name, a.Title)
-			}
+		if hits := manifestReferencesAgent(m); len(hits) > 0 {
+			t.Errorf("the built-in pack %s references an agent: %v", m.Name, hits)
+		}
+	}
+	// The check catches a pack that installs or runs a known agent even
+	// under an unrelated pack name and title.
+	for _, sample := range []string{
+		"name: helper\ntitle: Helper\nruntimeLayer: {run: ['npm install -g claude-agent-acp']}\n",
+		"name: helper\ntitle: Helper\nruntimeLayer: {packages: [opencode]}\n",
+		"name: helper\ntitle: Helper\ndaemonProcess: {command: [codex, --serve], readinessPort: 8080}\n",
+		"name: helper\ntitle: Helper\nruntimeLayer: {files: {'/etc/cfg': '.claude.json'}}\n",
+	} {
+		m, err := Parse([]byte(sample))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hits := manifestReferencesAgent(m); len(hits) == 0 {
+			t.Errorf("the agent check missed %q", sample)
 		}
 	}
 }
@@ -84,11 +147,29 @@ func TestParseRejects(t *testing.T) {
 		{"no title", "name: x\n", "title"},
 		{"a package with a shell character", "name: x\ntitle: X\nruntimeLayer: {packages: ['curl; rm -rf /']}\n", "package name"},
 		{"an env the app owns", "name: x\ntitle: X\nruntimeLayer: {env: {TZ: UTC}}\n", "set by the app"},
+		{"HOME in runtimeLayer.env", "name: x\ntitle: X\nruntimeLayer: {env: {HOME: /other}}\n", "set by the app"},
+		{"NPM_CONFIG_PREFIX in runtimeLayer.env", "name: x\ntitle: X\nruntimeLayer: {env: {NPM_CONFIG_PREFIX: /other}}\n", "set by the app"},
+		{"NUL in runtimeLayer.env value", "name: x\ntitle: X\nruntimeLayer: {env: {FOO: \"a\\x00b\"}}\n", "control character"},
+		{"control char in title", "name: x\ntitle: \"X\\nY\"\n", "control character"},
+		{"control char in description", "name: x\ntitle: X\ndescription: \"desc\\r\"\n", "control character"},
+		{"NUL in runtimeLayer.run", "name: x\ntitle: X\nruntimeLayer: {run: [\"echo \\x00\"]}\n", "control character"},
 		{"a relative volume path", "name: x\ntitle: X\nruntimeLayer: {volumes: [{name: ue, path: opt/ue}]}\n", "absolute path"},
+		{"a volume shadowing Home", "name: x\ntitle: X\nruntimeLayer: {volumes: [{name: ue, path: /workspace}]}\n", "shadows"},
+		{"a volume under Home", "name: x\ntitle: X\nruntimeLayer: {volumes: [{name: ue, path: /workspace/sub}]}\n", "shadows"},
+		{"a volume shadowing Shared Folder", "name: x\ntitle: X\nruntimeLayer: {volumes: [{name: ue, path: /workspace/shared}]}\n", "shadows"},
+		{"a volume shadowing /tmp", "name: x\ntitle: X\nruntimeLayer: {volumes: [{name: ue, path: /tmp}]}\n", "shadows"},
+		{"a volume under /tmp", "name: x\ntitle: X\nruntimeLayer: {volumes: [{name: ue, path: /tmp/sub}]}\n", "shadows"},
+		{"a volume path with control char", "name: x\ntitle: X\nruntimeLayer: {volumes: [{name: ue, path: \"/opt/a\\nb\"}]}\n", "control character"},
 		{"a sandbox's Home for a volume", "name: x\ntitle: X\nruntimeLayer: {volumes: [{name: zeolite-s1-home, path: /opt/home}]}\n", "Homes"},
 		{"a daemon without a command", "name: x\ntitle: X\ndaemonProcess: {readinessPort: 80}\n", "command"},
+		{"a daemon with empty command[0]", "name: x\ntitle: X\ndaemonProcess: {command: [''], readinessPort: 80}\n", "command is empty"},
+		{"a daemon with NUL in command", "name: x\ntitle: X\ndaemonProcess: {command: [x, \"a\\x00b\"], readinessPort: 80}\n", "NUL"},
 		{"a daemon without a port", "name: x\ntitle: X\ndaemonProcess: {command: [x]}\n", "readinessPort"},
+		{"an mcpBridge with empty command[0]", "name: x\ntitle: X\nmcpBridge: {name: srv, command: ['']}\n", "command is empty"},
+		{"an mcpBridge with HOME env", "name: x\ntitle: X\nmcpBridge: {name: srv, command: [x], env: {HOME: /tmp}}\n", "set by the app"},
 		{"an image file with a relative path", "name: x\ntitle: X\nruntimeLayer: {files: {'lib/x.py': y}}\n", "absolute path"},
+		{"an image file path with newline", "name: x\ntitle: X\nruntimeLayer: {files: {\"/usr/local/a\\nb\": y}}\n", "control character"},
+		{"an image file path with NUL", "name: x\ntitle: X\nruntimeLayer: {files: {\"/usr/local/a\\x00b\": y}}\n", "control character"},
 		{"a stream without a daemon", "name: x\ntitle: X\nviewportStream: {type: cdp_screencast, port: 9222}\n", "daemonProcess"},
 		{"an unknown stream type", "name: x\ntitle: X\nviewportStream: {type: rdp}\n", "stream type"},
 		{"a stream type the app never showed", "name: x\ntitle: X\ndaemonProcess: {command: [x], readinessPort: 5900}\nviewportStream: {type: vnc, port: 5900}\n", "stream type"},

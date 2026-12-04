@@ -18,12 +18,15 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"embed"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 
 	"zeolite/internal/pack"
+	"zeolite/internal/sandbox"
 )
 
 //go:embed bin/*
@@ -44,8 +47,9 @@ const (
 	// its packets. It is in the gatekeeper's image.
 	TunPath        = "/usr/local/bin/tun"
 	SupervisorPath = "/usr/local/bin/supervisor"
+	workstationUID = "1000"
 	// WorkstationUser is the user everything in a workstation runs as.
-	WorkstationUser = "1000:1000"
+	WorkstationUser = workstationUID + ":" + workstationUID
 )
 
 const gatekeeperDockerfile = `FROM debian:bookworm-slim
@@ -77,13 +81,14 @@ RUN apt-get update \
       python3 python3-dev python3-pip python3-venv socat tzdata unzip vim-tiny xz-utils \
  && rm -rf /var/lib/apt/lists/* \
  && userdel --remove node \
- && useradd --uid 1000 --home-dir /workspace --no-create-home --shell /bin/bash agent
-COPY supervisor ` + SupervisorPath + `
-COPY profile ` + profilePath + `
+ && useradd --uid ` + workstationUID + ` --home-dir ` + sandbox.HomePath + ` --no-create-home --shell /bin/bash agent
 `
 
 // The workstation's root is read-only, so what its user installs goes
 // under the home: npm's global packages are sent there.
+//
+// The supervisor and profile are copied after the packs' layers so that
+// rebuilding the supervisor does not invalidate cached pack layers.
 //
 // The home is the sandbox's Home, a volume mounted at /workspace. Docker
 // gives an empty volume the owner and the mode of the image's folder it
@@ -94,16 +99,18 @@ COPY profile ` + profilePath + `
 //
 // /tmp is a volume too, made with each workstation: the same step
 // leaves the image's empty, and anyone's to write as /tmp is.
-const workstationDockerfileEnd = `RUN rm -rf /workspace && install -d -o 1000 -g 1000 -m 0755 /workspace
-RUN rm -rf /tmp && install -d -m 1777 /tmp
-ENV HOME=/workspace LANG=C.UTF-8 NPM_CONFIG_PREFIX=` + npmPrefix + `
+const workstationDockerfileEnd = `COPY supervisor ` + SupervisorPath + `
+COPY profile ` + profilePath + `
+RUN rm -rf ` + sandbox.HomePath + ` && install -d -o ` + workstationUID + ` -g ` + workstationUID + ` -m 0755 ` + sandbox.HomePath + `
+RUN rm -rf ` + sandbox.TmpPath + ` && install -d -m 1777 ` + sandbox.TmpPath + `
+ENV HOME=` + sandbox.HomePath + ` LANG=C.UTF-8 NPM_CONFIG_PREFIX=` + npmPrefix + `
 USER ` + WorkstationUser + `
-WORKDIR /workspace
+WORKDIR ` + sandbox.HomePath + `
 ENTRYPOINT ["` + SupervisorPath + `", "run"]
 `
 
 // npmPrefix is where npm puts global packages in a workstation.
-const npmPrefix = "/workspace/.npm-global"
+const npmPrefix = sandbox.HomePath + "/.npm-global"
 
 // profilePath is the file every login shell of a workstation reads.
 const profilePath = "/etc/profile.d/zeolite.sh"
@@ -185,6 +192,7 @@ func Workstation(arch string, packs []pack.Manifest) (Image, error) {
 
 	var b strings.Builder
 	var files []contextFile
+	added := map[string]bool{}
 	b.WriteString(workstationDockerfile)
 	for _, p := range packs {
 		layer := p.RuntimeLayer
@@ -199,11 +207,18 @@ func Workstation(arch string, packs []pack.Manifest) (Image, error) {
 		sort.Strings(paths)
 		for _, path := range paths {
 			// In the context a file is named by its content, so that two
-			// packs cannot collide and a changed file changes the tag.
-			sum := sha256.Sum256([]byte(layer.Files[path]))
-			name := "file-" + hex.EncodeToString(sum[:8])
-			files = append(files, contextFile{name, 0o644, []byte(layer.Files[path])})
-			fmt.Fprintf(&b, "COPY %s %s\n", name, quote(path))
+			// packs cannot collide, identical contents share one tar entry,
+			// and a changed file changes the tag.
+			content := []byte(layer.Files[path])
+			sum := sha256.Sum256(content)
+			name := "file-" + hex.EncodeToString(sum[:16])
+			if !added[name] {
+				added[name] = true
+				files = append(files, contextFile{name, 0o644, content})
+			}
+			// JSON form of COPY, so spaces and shell characters in the
+			// destination path cannot split or expand.
+			fmt.Fprintf(&b, "COPY %s\n", jsonArray(name, path))
 		}
 		if len(layer.Packages) > 0 {
 			fmt.Fprintf(&b, "RUN apt-get update \\\n && apt-get install -y --no-install-recommends %s \\\n && rm -rf /var/lib/apt/lists/*\n",
@@ -212,7 +227,7 @@ func Workstation(arch string, packs []pack.Manifest) (Image, error) {
 		for _, command := range layer.Run {
 			// The JSON form of RUN, so that the command reaches the
 			// shell as the manifest wrote it.
-			fmt.Fprintf(&b, "RUN [\"/bin/sh\", \"-c\", %s]\n", quote(command))
+			fmt.Fprintf(&b, "RUN %s\n", jsonArray("/bin/sh", "-c", command))
 		}
 	}
 	b.WriteString(workstationDockerfileEnd)
@@ -230,10 +245,18 @@ type contextFile struct {
 func build(repository, dockerfile string, files ...contextFile) (Image, error) {
 	files = append([]contextFile{{"Dockerfile", 0o644, []byte(dockerfile)}}, files...)
 	sum := sha256.New()
+	var hdr [8]byte
+	writeUint64 := func(v uint64) {
+		binary.BigEndian.PutUint64(hdr[:], v)
+		sum.Write(hdr[:])
+	}
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	for _, f := range files {
+		writeUint64(uint64(len(f.name)))
 		sum.Write([]byte(f.name))
+		writeUint64(uint64(f.mode))
+		writeUint64(uint64(len(f.data)))
 		sum.Write(f.data)
 		if err := tw.WriteHeader(&tar.Header{Name: f.name, Mode: f.mode, Size: int64(len(f.data))}); err != nil {
 			return Image{}, err
@@ -261,24 +284,27 @@ func normalize(arch string) string {
 	return arch
 }
 
-// quote writes s as a JSON string, which is what a Dockerfile's exec
-// form takes.
-func quote(s string) string {
+// jsonString encodes s as a JSON string without escaping HTML characters,
+// for Dockerfile instructions in JSON form.
+func jsonString(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+// jsonArray encodes words as a JSON array with ", " between elements,
+// for Dockerfile COPY and RUN instructions in JSON form.
+func jsonArray(words ...string) string {
 	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '"', '\\':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			b.WriteRune(r)
+	b.WriteByte('[')
+	for i, w := range words {
+		if i > 0 {
+			b.WriteString(", ")
 		}
+		b.WriteString(jsonString(w))
 	}
-	b.WriteByte('"')
+	b.WriteByte(']')
 	return b.String()
 }

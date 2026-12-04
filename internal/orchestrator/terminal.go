@@ -5,8 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
-	"time"
 
 	"github.com/moby/moby/client"
 
@@ -41,7 +41,14 @@ func (o *Orchestrator) OpenTerminalSession(ctx context.Context, sandboxID string
 	o.mu.Lock()
 	p := o.running[sandboxID]
 	o.mu.Unlock()
-	if p == nil || p.workstation == "" {
+	if p == nil {
+		return nil, fmt.Errorf("the sandbox is not running")
+	}
+	p.mu.Lock()
+	ws := p.workstation
+	ready := p.workstationReady
+	p.mu.Unlock()
+	if !ready || ws == "" {
 		return nil, fmt.Errorf("the sandbox is not running")
 	}
 	raw := make([]byte, 8)
@@ -49,7 +56,7 @@ func (o *Orchestrator) OpenTerminalSession(ctx context.Context, sandboxID string
 	id := hex.EncodeToString(raw)
 
 	size := client.ConsoleSize{Height: 24, Width: 80}
-	created, err := o.docker.ExecCreate(ctx, p.workstation, client.ExecCreateOptions{
+	created, err := o.docker.ExecCreate(ctx, ws, client.ExecCreateOptions{
 		User:         sandboximage.WorkstationUser,
 		TTY:          true,
 		AttachStdin:  true,
@@ -73,7 +80,7 @@ func (o *Orchestrator) OpenTerminalSession(ctx context.Context, sandboxID string
 	}
 	p.sessions[id] = true
 	p.mu.Unlock()
-	return &TerminalSession{o: o, pod: p, container: p.workstation, id: id, execID: created.ID, stream: attached.HijackedResponse}, nil
+	return &TerminalSession{o: o, pod: p, container: ws, id: id, execID: created.ID, stream: attached.HijackedResponse}, nil
 }
 
 // HasSession reports whether a Terminal Session of this ID is open in a
@@ -100,7 +107,12 @@ func (s *TerminalSession) Write(p []byte) (int, error) { return s.stream.Conn.Wr
 
 // Resize tells the shell's TTY the size of the terminal that shows it.
 func (s *TerminalSession) Resize(cols, rows int) error {
-	_, err := s.o.docker.ExecResize(context.Background(), s.execID, client.ExecResizeOptions{
+	if cols <= 0 || rows <= 0 {
+		return fmt.Errorf("terminal size %dx%d must be positive", cols, rows)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dockerCallTimeout)
+	defer cancel()
+	_, err := s.o.docker.ExecResize(ctx, s.execID, client.ExecResizeOptions{
 		Height: uint(rows),
 		Width:  uint(cols),
 	})
@@ -116,9 +128,14 @@ func (s *TerminalSession) Close() error {
 		delete(s.pod.sessions, s.id)
 		s.pod.mu.Unlock()
 		s.stream.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), dockerCallTimeout)
 		defer cancel()
-		_, _, err = s.o.exec(ctx, s.container, sandboximage.WorkstationUser, nil, sandboximage.SupervisorPath, "hangup", s.id)
+		out, code, execErr := s.o.exec(ctx, s.container, sandboximage.WorkstationUser, nil, sandboximage.SupervisorPath, "hangup", s.id)
+		if execErr != nil {
+			err = execErr
+		} else if code != 0 {
+			err = fmt.Errorf("hanging up session %s: exit %d: %s", s.id, code, strings.TrimSpace(out))
+		}
 	})
 	return err
 }

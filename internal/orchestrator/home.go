@@ -28,11 +28,24 @@ func (o *Orchestrator) RemoveHome(ctx context.Context, sandboxID string) error {
 		return fmt.Errorf("%q is not a sandbox's ID", sandboxID)
 	}
 	o.mu.Lock()
-	_, running := o.running[sandboxID]
-	o.mu.Unlock()
-	if running {
+	if _, running := o.running[sandboxID]; running {
+		o.mu.Unlock()
 		return fmt.Errorf("the sandbox is running: stop it before its Home is deleted")
 	}
+	if o.removingHome[sandboxID] {
+		o.mu.Unlock()
+		return fmt.Errorf("the sandbox's Home is already being deleted")
+	}
+	if o.removingHome == nil {
+		o.removingHome = map[string]bool{}
+	}
+	o.removingHome[sandboxID] = true
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		delete(o.removingHome, sandboxID)
+		o.mu.Unlock()
+	}()
 	if _, err := o.docker.VolumeRemove(ctx, HomeVolume(sandboxID), client.VolumeRemoveOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
 		return err
 	}

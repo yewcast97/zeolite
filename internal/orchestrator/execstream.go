@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"sync"
 
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
@@ -20,9 +21,10 @@ import (
 type execStream struct {
 	// id is the exec's, by which Docker says whether the command ended
 	// and how.
-	id     string
-	stream client.HijackedResponse
-	out    *io.PipeReader
+	id        string
+	stream    client.HijackedResponse
+	out       *io.PipeReader
+	closeOnce sync.Once
 }
 
 // openExecStream runs a command in a container, as a user and in a
@@ -48,6 +50,9 @@ func openExecStream(ctx context.Context, docker *client.Client, container, user,
 	pr, pw := io.Pipe()
 	go func() {
 		_, err := stdcopy.StdCopy(pw, errOut, attached.Reader)
+		if c, ok := errOut.(io.Closer); ok {
+			c.Close()
+		}
 		pw.CloseWithError(err)
 	}()
 	return &execStream{id: created.ID, stream: attached.HijackedResponse, out: pr}, nil
@@ -59,8 +64,12 @@ func (s *execStream) Write(p []byte) (int, error) { return s.stream.Conn.Write(p
 // Close ends the connection: the command's standard input ends, and
 // what it still writes goes nowhere.
 func (s *execStream) Close() error {
-	s.stream.Close()
-	return s.out.Close()
+	var err error
+	s.closeOnce.Do(func() {
+		s.stream.Close()
+		err = s.out.Close()
+	})
+	return err
 }
 
 // DialWorkstation connects to a port on the 127.0.0.1 of a sandbox's
@@ -70,10 +79,17 @@ func (o *Orchestrator) DialWorkstation(ctx context.Context, sandboxID string, po
 	o.mu.Lock()
 	p := o.running[sandboxID]
 	o.mu.Unlock()
-	if p == nil || p.workstation == "" {
+	if p == nil {
 		return nil, fmt.Errorf("the sandbox is not running")
 	}
-	stream, err := openExecStream(ctx, o.docker, p.workstation, sandboximage.WorkstationUser, "", io.Discard, "socat", "-", "TCP4:127.0.0.1:"+strconv.Itoa(port))
+	p.mu.Lock()
+	ws := p.workstation
+	ready := p.workstationReady
+	p.mu.Unlock()
+	if !ready || ws == "" {
+		return nil, fmt.Errorf("the sandbox is not running")
+	}
+	stream, err := openExecStream(ctx, o.docker, ws, sandboximage.WorkstationUser, "", io.Discard, "socat", "-", "TCP4:127.0.0.1:"+strconv.Itoa(port))
 	if err != nil {
 		return nil, fmt.Errorf("connecting to the workstation: %w", err)
 	}

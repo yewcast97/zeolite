@@ -1,7 +1,6 @@
 package orchestrator
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"sort"
@@ -29,6 +28,15 @@ type macMount struct {
 	point, fstype string
 }
 
+// mountPathUnescaper decodes the four octal escapes the Linux kernel uses
+// in /proc/mounts in a single left-to-right pass.
+var mountPathUnescaper = strings.NewReplacer(
+	`\040`, " ",
+	`\011`, "\t",
+	`\012`, "\n",
+	`\134`, `\`,
+)
+
 // macMounts reads the mounts of a mount table, in the format of
 // /proc/mounts, that are folders of the Mac.
 func macMounts(table string) []macMount {
@@ -36,8 +44,7 @@ func macMounts(table string) []macMount {
 	for _, line := range strings.Split(table, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 3 && macMountTypes[fields[2]] {
-			// The kernel writes a space in a path as \040.
-			mounts = append(mounts, macMount{point: strings.ReplaceAll(fields[1], `\040`, " "), fstype: fields[2]})
+			mounts = append(mounts, macMount{point: mountPathUnescaper.Replace(fields[1]), fstype: fields[2]})
 		}
 	}
 	sort.Slice(mounts, func(i, j int) bool { return mounts[i].point < mounts[j].point })
@@ -99,17 +106,19 @@ func firstLine(s string) string {
 	return line
 }
 
-// runOnce runs a command in a throwaway container that has no network
+// runOnce runs a command in a short-lived container that has no network
 // and no capabilities, with one mount, and returns what it printed.
 func (o *Orchestrator) runOnce(ctx context.Context, command []string, m mount.Mount) (string, error) {
 	image, err := o.ensureGatekeeperImage(ctx)
 	if err != nil {
 		return "", err
 	}
+	pids := int64(32)
 	created, err := o.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{
 			Image:      image.Tag,
 			Entrypoint: command,
+			Labels:     map[string]string{labelInstance: o.instanceName()},
 		},
 		HostConfig: &container.HostConfig{
 			NetworkMode:    "none",
@@ -117,12 +126,18 @@ func (o *Orchestrator) runOnce(ctx context.Context, command []string, m mount.Mo
 			CapDrop:        []string{"ALL"},
 			SecurityOpt:    []string{"no-new-privileges"},
 			ReadonlyRootfs: true,
+			LogConfig:      logConfig,
+			Resources:      container.Resources{Memory: 64 << 20, PidsLimit: &pids},
 		},
 	})
 	if err != nil {
 		return "", err
 	}
-	defer o.docker.ContainerRemove(context.WithoutCancel(ctx), created.ID, client.ContainerRemoveOptions{Force: true})
+	defer func() {
+		rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), containerRemoveTimeout)
+		defer cancel()
+		o.docker.ContainerRemove(rCtx, created.ID, client.ContainerRemoveOptions{Force: true})
+	}()
 	if _, err := o.docker.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
 		return "", err
 	}
@@ -141,8 +156,8 @@ func (o *Orchestrator) runOnce(ctx context.Context, command []string, m mount.Mo
 		return "", err
 	}
 	defer logs.Close()
-	var out, errOut bytes.Buffer
-	if _, err := stdcopy.StdCopy(&out, &errOut, logs); err != nil {
+	out, errOut := &cappedBuffer{cap: maxExecOutput}, &cappedBuffer{cap: maxExecOutput}
+	if _, err := stdcopy.StdCopy(out, errOut, logs); err != nil {
 		return "", err
 	}
 	if status != 0 {

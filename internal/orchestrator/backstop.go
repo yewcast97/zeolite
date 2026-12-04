@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
@@ -30,7 +31,36 @@ import (
 const (
 	backstopContainer = "zeolite-backstop"
 	backstopTable     = "zeolite_backstop"
+	roleBackstop      = "backstop"
 )
+
+// BackstopHelperContainer names the helper container through which this
+// instance loads and verifies the Backstop ruleset. Non-default instances
+// get a container of their own so one instance's Close does not remove
+// another's helper.
+func (o *Orchestrator) BackstopHelperContainer() string {
+	instance := o.instanceName()
+	if instance == defaultInstance {
+		return backstopContainer
+	}
+	return backstopContainer + "-" + instance
+}
+
+// BackstopHostConfig returns the Docker host config for the Backstop's
+// helper container: the VM's network and NET_ADMIN alone, with a read-only
+// root and bounded memory and processes.
+func BackstopHostConfig() *container.HostConfig {
+	pids := int64(32)
+	return &container.HostConfig{
+		NetworkMode:    vmNetwork,
+		CapDrop:        []string{"ALL"},
+		CapAdd:         []string{"NET_ADMIN"},
+		SecurityOpt:    []string{"no-new-privileges"},
+		ReadonlyRootfs: true,
+		LogConfig:      logConfig,
+		Resources:      container.Resources{Memory: 64 << 20, PidsLimit: &pids},
+	}
+}
 
 // backstopRuleset is the table. What comes in from a container bridge is
 // judged; everything else passes untouched.
@@ -38,8 +68,9 @@ const (
 //   - No bridge reaches an address that is not public: not the Mac, which
 //     the VM reaches at a private address, nor the VM, the LAN or another
 //     container. IPv6 is dropped too.
-//   - A bridge reaches public IPv4 addresses and the VM's resolver: what
-//     an image build needs.
+//   - A bridge reaches only public IPv4 addresses and the VM's resolver;
+//     no sandbox or image build of the app's runs on a bridge, and this
+//     limits anything else that does.
 func backstopRuleset() string {
 	var nonPublic []string
 	for _, p := range sandbox.NonPublicPrefixes {
@@ -87,36 +118,31 @@ func (o *Orchestrator) LoadBackstop(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	o.docker.ContainerRemove(ctx, backstopContainer, client.ContainerRemoveOptions{Force: true})
-	pids := int64(32)
+	helper := o.BackstopHelperContainer()
+	if _, err := o.docker.ContainerRemove(ctx, helper, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("removing the previous helper container: %w", err)
+	}
 	created, err := o.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Name: backstopContainer,
+		Name: helper,
 		Config: &container.Config{
 			Image:      image.Tag,
 			Entrypoint: []string{"sleep", "infinity"},
+			Labels:     map[string]string{labelInstance: o.instanceName(), labelRole: roleBackstop},
 		},
-		HostConfig: &container.HostConfig{
-			NetworkMode:    vmNetwork,
-			CapDrop:        []string{"ALL"},
-			CapAdd:         []string{"NET_ADMIN"},
-			SecurityOpt:    []string{"no-new-privileges"},
-			ReadonlyRootfs: true,
-			LogConfig:      logConfig,
-			Resources:      container.Resources{Memory: 64 << 20, PidsLimit: &pids},
-		},
+		HostConfig: BackstopHostConfig(),
 	})
 	if err != nil {
-		return fmt.Errorf("creating the backstop helper: %w", err)
+		return fmt.Errorf("creating the helper container: %w", err)
 	}
 	if _, err := o.docker.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		return fmt.Errorf("starting the backstop helper: %w", err)
+		return fmt.Errorf("starting the helper container: %w", err)
 	}
 	if err := o.backstopNft(ctx, backstopRuleset()); err != nil {
-		return fmt.Errorf("loading the backstop: %w", err)
+		return fmt.Errorf("applying the ruleset: %w", err)
 	}
 	hash, err := o.backstopHash(ctx)
 	if err != nil {
-		return fmt.Errorf("loading the backstop: %w", err)
+		return fmt.Errorf("reading the ruleset: %w", err)
 	}
 	o.mu.Lock()
 	o.backstop = hash
@@ -145,7 +171,7 @@ func (o *Orchestrator) verifyBackstop(ctx context.Context) error {
 
 // backstopHash identifies the live table.
 func (o *Orchestrator) backstopHash(ctx context.Context) (string, error) {
-	out, code, err := o.exec(ctx, backstopContainer, "0", nil, "nft", "-s", "list", "table", "inet", backstopTable)
+	out, code, err := o.exec(ctx, o.BackstopHelperContainer(), "0", nil, "nft", "-s", "list", "table", "inet", backstopTable)
 	if err != nil {
 		return "", err
 	}
@@ -157,12 +183,14 @@ func (o *Orchestrator) backstopHash(ctx context.Context) (string, error) {
 
 // removeBackstopHelper removes the helper container. The table stays.
 func (o *Orchestrator) removeBackstopHelper(ctx context.Context) {
-	o.docker.ContainerRemove(ctx, backstopContainer, client.ContainerRemoveOptions{Force: true})
+	rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), containerRemoveTimeout)
+	defer cancel()
+	o.docker.ContainerRemove(rCtx, o.BackstopHelperContainer(), client.ContainerRemoveOptions{Force: true})
 }
 
 // backstopNft runs an nft script in the VM's network namespace.
 func (o *Orchestrator) backstopNft(ctx context.Context, script string) error {
-	out, code, err := o.exec(ctx, backstopContainer, "0", []byte(script), "nft", "-f", "-")
+	out, code, err := o.exec(ctx, o.BackstopHelperContainer(), "0", []byte(script), "nft", "-f", "-")
 	if err != nil {
 		return err
 	}

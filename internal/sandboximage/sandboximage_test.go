@@ -3,6 +3,7 @@ package sandboximage
 import (
 	"archive/tar"
 	"bytes"
+	"encoding/json"
 	"io"
 	"os"
 	"os/exec"
@@ -219,5 +220,112 @@ func TestTheProfileBeginsAPromptOnALineOfItsOwn(t *testing.T) {
 	}
 	if want := beginLine + ";status=$?|\x1b]133;L\a|7"; string(out) != want {
 		t.Errorf("at a prompt the shell does and prints %q, want %q", out, want)
+	}
+}
+
+// Pack file COPY instructions use valid JSON form, duplicate file contents
+// emit one tar entry, HTML operators in RUN are not escaped, and supervisor
+// is copied after the packs' layers.
+func TestWorkstationJSONInstructionsAndTarDeduplication(t *testing.T) {
+	p := pack.Manifest{
+		Name:  "tools",
+		Title: "Tools",
+		RuntimeLayer: pack.RuntimeLayer{
+			Files: map[string]string{
+				"/usr/local/lib/my tool/$a.py": "same content",
+				"/usr/local/lib/copy.py":       "same content",
+			},
+			Run: []string{"echo a && echo b > /dev/null\r\x01"},
+		},
+	}
+	img, err := Workstation("arm64", []pack.Manifest{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	df := dockerfile(img)
+	// Every pack COPY and RUN instruction is valid JSON, and HTML characters
+	// such as && and > are left unescaped.
+	var copyLines, runLines []string
+	for _, line := range strings.Split(df, "\n") {
+		switch {
+		case strings.HasPrefix(line, "COPY ["):
+			copyLines = append(copyLines, line)
+			var arr []string
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "COPY ")), &arr); err != nil || len(arr) != 2 {
+				t.Errorf("invalid JSON COPY line %q: %v", line, err)
+			}
+		case strings.HasPrefix(line, "RUN ["):
+			runLines = append(runLines, line)
+			var arr []string
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "RUN ")), &arr); err != nil || len(arr) != 3 {
+				t.Errorf("invalid JSON RUN line %q: %v", line, err)
+			}
+			if arr[2] != "echo a && echo b > /dev/null\r\x01" {
+				t.Errorf("RUN command decoded to %q", arr[2])
+			}
+			if strings.Contains(line, `\u0026`) || strings.Contains(line, `\u003e`) {
+				t.Errorf("RUN line HTML-escaped shell operators: %s", line)
+			}
+		}
+	}
+	if len(copyLines) != 2 {
+		t.Fatalf("got %d JSON COPY lines, want 2:\n%s", len(copyLines), df)
+	}
+	if len(runLines) != 1 {
+		t.Fatalf("got %d JSON RUN lines, want 1:\n%s", len(runLines), df)
+	}
+	// Identical pack file contents emit only one tar entry.
+	tr := tar.NewReader(bytes.NewReader(img.Context))
+	seen := map[string]int{}
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[h.Name]++
+		if seen[h.Name] > 1 {
+			t.Errorf("duplicate tar entry %q", h.Name)
+		}
+	}
+	fileEntries := 0
+	for name := range seen {
+		if strings.HasPrefix(name, "file-") {
+			fileEntries++
+		}
+	}
+	if fileEntries != 1 {
+		t.Errorf("got %d content tar entries for two identical files, want 1", fileEntries)
+	}
+	// Supervisor is copied after pack layers and before USER 1000:1000.
+	supIdx := strings.Index(df, "COPY supervisor "+SupervisorPath)
+	runIdx := strings.Index(df, "RUN [")
+	userIdx := strings.Index(df, "USER "+WorkstationUser)
+	if supIdx < 0 || runIdx < 0 || userIdx < 0 || !(runIdx < supIdx && supIdx < userIdx) {
+		t.Errorf("COPY supervisor should come after pack layers and before USER:\n%s", df)
+	}
+}
+
+// The image tag hash frames file name and data lengths and includes file mode.
+func TestImageTagFramesLengthsAndMode(t *testing.T) {
+	a, err := build("repo", "FROM scratch\n", contextFile{"ab", 0o644, []byte("c")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := build("repo", "FROM scratch\n", contextFile{"a", 0o644, []byte("bc")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Tag == b.Tag {
+		t.Errorf("tag collision between %q and %q across name/data boundary", a.Tag, b.Tag)
+	}
+	execMode, err := build("repo", "FROM scratch\n", contextFile{"ab", 0o755, []byte("c")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Tag == execMode.Tag {
+		t.Errorf("changing file mode left tag unchanged: %q", a.Tag)
 	}
 }

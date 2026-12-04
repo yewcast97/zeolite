@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -35,7 +36,8 @@ type fakeDocker struct {
 	// of them exited with, once its input ended.
 	containers map[string]string
 	execs      []execAsked
-	execEnded  bool
+	execByID   map[string]execAsked
+	execEnded  map[string]bool
 	execExit   int
 }
 
@@ -65,7 +67,12 @@ var apiVersion = regexp.MustCompile(`^/v[0-9.]+`)
 
 func newFakeDocker(t *testing.T) (*fakeDocker, *Orchestrator) {
 	t.Helper()
-	f := &fakeDocker{built: map[string]string{}, containers: map[string]string{}}
+	f := &fakeDocker{
+		built:      map[string]string{},
+		containers: map[string]string{},
+		execByID:   map[string]execAsked{},
+		execEnded:  map[string]bool{},
+	}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Api-Version", "1.52")
 		w.Header().Set("Content-Type", "application/json")
@@ -109,30 +116,46 @@ func newFakeDocker(t *testing.T) (*fakeDocker, *Orchestrator) {
 			asked := execAsked{Container: strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/exec")}
 			json.NewDecoder(r.Body).Decode(&asked)
 			f.mu.Lock()
+			id := fmt.Sprintf("exec%d", len(f.execs)+1)
 			f.execs = append(f.execs, asked)
-			f.execEnded = false
+			f.execByID[id] = asked
+			f.execEnded[id] = false
 			f.mu.Unlock()
 			w.WriteHeader(http.StatusCreated)
-			json.NewEncoder(w).Encode(map[string]string{"Id": "exec1"})
-		case path == "/exec/exec1/start":
-			// The command's streams: what it is sent comes back as what
-			// it printed, until its input ends.
+			json.NewEncoder(w).Encode(map[string]string{"Id": id})
+		case strings.HasPrefix(path, "/exec/") && strings.HasSuffix(path, "/start"):
+			id := strings.TrimSuffix(strings.TrimPrefix(path, "/exec/"), "/start")
 			io.Copy(io.Discard, r.Body)
+			f.mu.Lock()
+			asked := f.execByID[id]
+			f.mu.Unlock()
 			conn, rw, err := w.(http.Hijacker).Hijack()
 			if err != nil {
 				t.Error(err)
 				return
 			}
 			defer conn.Close()
-			io.WriteString(conn, "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
-			io.Copy(framedOutput{conn}, rw)
+			if asked.Tty {
+				io.WriteString(conn, "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+				io.Copy(conn, rw)
+			} else {
+				io.WriteString(conn, "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+				if asked.AttachStdin {
+					io.Copy(framedOutput{conn}, rw)
+				}
+			}
 			f.mu.Lock()
-			f.execEnded = true
+			f.execEnded[id] = true
 			f.mu.Unlock()
-		case path == "/exec/exec1/json":
+		case strings.HasPrefix(path, "/exec/") && strings.HasSuffix(path, "/resize"):
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(path, "/exec/") && strings.HasSuffix(path, "/json"):
+			id := strings.TrimSuffix(strings.TrimPrefix(path, "/exec/"), "/json")
 			f.mu.Lock()
-			defer f.mu.Unlock()
-			json.NewEncoder(w).Encode(map[string]any{"ID": "exec1", "Running": !f.execEnded, "ExitCode": f.execExit})
+			ended := f.execEnded[id]
+			exitCode := f.execExit
+			f.mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]any{"ID": id, "Running": !ended, "ExitCode": exitCode})
 		default:
 			t.Errorf("the orchestrator asked Docker for %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotImplemented)

@@ -116,6 +116,39 @@ var (
 // otherwise mount another sandbox's Home.
 const reservedVolumePrefix = "zeolite-"
 
+// reservedPackEnv are environment variables set by the workstation image
+// that a pack may not override, in addition to sandbox.ReservedEnvironment.
+var reservedPackEnv = map[string]bool{
+	"HOME":              true,
+	"NPM_CONFIG_PREFIX": true,
+}
+
+// hasControl reports whether s holds any ASCII control character (including NUL) or DEL.
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDisallowedRunControl reports whether a shell script holds NUL or any
+// control character other than newline and tab.
+func hasDisallowedRunControl(s string) bool {
+	for _, r := range s {
+		if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// within reports whether clean absolute path p equals dir or lies under dir.
+func within(p, dir string) bool {
+	return p == dir || strings.HasPrefix(p, dir+"/")
+}
+
 func (m Manifest) validate() error {
 	var errs []error
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
@@ -125,6 +158,11 @@ func (m Manifest) validate() error {
 	}
 	if strings.TrimSpace(m.Title) == "" {
 		bad("title is empty")
+	} else if hasControl(m.Title) {
+		bad("title holds a control character")
+	}
+	if hasControl(m.Description) {
+		bad("description holds a control character")
 	}
 
 	for _, p := range m.RuntimeLayer.Packages {
@@ -132,12 +170,20 @@ func (m Manifest) validate() error {
 			bad("runtimeLayer.packages: %q is not a package name", p)
 		}
 	}
+	for _, cmd := range m.RuntimeLayer.Run {
+		if hasDisallowedRunControl(cmd) {
+			bad("runtimeLayer.run: command holds a control character")
+		}
+	}
 	checkEnv := func(where string, env map[string]string) {
-		for k := range env {
+		for k, v := range env {
 			if !sandbox.EnvironmentName(k) {
 				bad("%s: %q is not a variable name", where, k)
-			} else if sandbox.ReservedEnvironment[k] {
+			} else if sandbox.ReservedEnvironment[k] || reservedPackEnv[k] {
 				bad("%s: %s is set by the app for every sandbox", where, k)
+			}
+			if hasControl(v) {
+				bad("%s: %s holds a control character", where, k)
 			}
 		}
 	}
@@ -148,26 +194,45 @@ func (m Manifest) validate() error {
 		} else if strings.HasPrefix(v.Name, reservedVolumePrefix) {
 			bad("runtimeLayer.volumes: %q begins with %s, as the sandboxes' Homes do: a pack mounts none of them", v.Name, reservedVolumePrefix)
 		}
-		if !path.IsAbs(v.Path) || path.Clean(v.Path) != v.Path || v.Path == "/" {
+		if hasControl(v.Path) {
+			bad("runtimeLayer.volumes: %q holds a control character", v.Path)
+		} else if !path.IsAbs(v.Path) || path.Clean(v.Path) != v.Path || v.Path == "/" {
 			bad("runtimeLayer.volumes: %q is not a clean absolute path", v.Path)
+		} else if within(v.Path, sandbox.HomePath) || within(v.Path, sandbox.SharedFolderPath) || within(v.Path, sandbox.TmpPath) {
+			bad("runtimeLayer.volumes: %q shadows a path the sandbox owns (%s, %s, %s)", v.Path, sandbox.HomePath, sandbox.SharedFolderPath, sandbox.TmpPath)
 		}
 	}
 
 	for name := range m.RuntimeLayer.Files {
-		if !path.IsAbs(name) || path.Clean(name) != name || strings.HasSuffix(name, "/") {
+		if hasControl(name) {
+			bad("runtimeLayer.files: %q holds a control character", name)
+		} else if !path.IsAbs(name) || path.Clean(name) != name || strings.HasSuffix(name, "/") {
 			bad("runtimeLayer.files: %q is not a clean absolute path", name)
 		}
 	}
 
+	checkCommand := func(where string, cmd []string) {
+		if len(cmd) == 0 || strings.TrimSpace(cmd[0]) == "" {
+			bad("%s is empty", where)
+			return
+		}
+		if hasControl(cmd[0]) {
+			bad("%s: executable holds a control character", where)
+		}
+		for _, arg := range cmd {
+			if strings.ContainsRune(arg, 0) {
+				bad("%s: argument holds a NUL character", where)
+				break
+			}
+		}
+	}
 	port := func(where string, p int) {
 		if p < 1 || p > 65535 {
 			bad("%s must be a port from 1 to 65535", where)
 		}
 	}
 	if d := m.DaemonProcess; d != nil {
-		if len(d.Command) == 0 {
-			bad("daemonProcess.command is empty")
-		}
+		checkCommand("daemonProcess.command", d.Command)
 		port("daemonProcess.readinessPort", d.ReadinessPort)
 	}
 	if b := m.MCPBridge; b != nil {
@@ -180,9 +245,7 @@ func (m Manifest) validate() error {
 		if b.Name == sandbox.StateServer {
 			bad("mcpBridge.name %q is the server by which an agent tells its user of its state: a pack's has another name", b.Name)
 		}
-		if len(b.Command) == 0 {
-			bad("mcpBridge.command is empty")
-		}
+		checkCommand("mcpBridge.command", b.Command)
 		checkEnv("mcpBridge.env", b.Env)
 	}
 

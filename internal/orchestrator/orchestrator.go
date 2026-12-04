@@ -1,6 +1,6 @@
 // Package orchestrator is everything that talks to Docker: it builds the
 // sandbox images, creates and removes a sandbox's containers in the
-// order that keeps the gate closed, keeps and deletes its Home, sends
+// order that keeps the gate locked, keeps and deletes its Home, sends
 // the heartbeat, tails what the containers report, and opens Terminal
 // Sessions.
 package orchestrator
@@ -9,6 +9,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -27,16 +30,31 @@ import (
 	"zeolite/internal/sandboximage"
 )
 
-// Labels on everything the orchestrator creates. By them it finds its
-// own containers again; a Home carries its sandbox's, for whoever looks
-// for one whose sandbox was lost, and is never found by it here.
+// Labels on the containers and volumes the orchestrator creates.
+// Sandbox containers carry labelSandbox, labelRole and labelInstance (and
+// labelACPBridge on a workstation started with an ACP Bridge), by which
+// an instance finds its own orphans without touching another instance's
+// sandboxes. The Backstop's helper container carries labelInstance and
+// labelRole. A Home and a workstation's /tmp carry labelSandbox, for
+// whoever looks for a Home whose sandbox was lost, and are never listed
+// here.
 const (
-	labelSandbox = "zeolite.sandbox" // the sandbox's ID
-	labelRole    = "zeolite.role"    // gatekeeper or workstation
+	labelSandbox  = "zeolite.sandbox"  // the sandbox's ID
+	labelRole     = "zeolite.role"     // gatekeeper, workstation, or backstop
+	labelInstance = "zeolite.instance" // the app instance that owns the container
 	// labelACPBridge is on the workstation of a sandbox that was started
 	// with an ACP Bridge.
 	labelACPBridge = "zeolite.acp-bridge"
+
+	defaultInstance = "default"
+
+	dockerCallTimeout = 10 * time.Second
+	maxTailLine       = 1 << 20
 )
+
+// containerRemoveTimeout bounds a single container removal so one slow
+// removal cannot starve another container's removal or hang Stop.
+var containerRemoveTimeout = 30 * time.Second
 
 // ColimaEndpoint is the Docker endpoint of the Colima profile the app
 // uses: a VM of its own, which mounts no folder of the Mac but the
@@ -48,13 +66,16 @@ func ColimaEndpoint() string {
 
 // Orchestrator runs sandboxes on one Docker daemon.
 type Orchestrator struct {
-	docker *client.Client
-	arch   string
+	docker   *client.Client
+	arch     string
+	cpus     int
+	instance string
 	// listen is told every Update, from whatever goroutine has one.
 	listen func(sandbox.Update)
 
-	mu      sync.Mutex
-	running map[string]*pod
+	mu           sync.Mutex
+	running      map[string]*pod
+	removingHome map[string]bool
 	// backstop identifies the backstop this run loaded, empty before it
 	// did.
 	backstop string
@@ -63,9 +84,39 @@ type Orchestrator struct {
 	suspended atomic.Bool
 }
 
-// New connects to the Docker daemon at endpoint. listen is called with
-// every Update, from other goroutines.
+// instanceKey normalizes an instance identifier into a safe container-name
+// and label token. Empty and "default" map to defaultInstance; valid short
+// IDs are kept verbatim; anything else (such as a data directory path) is
+// hashed to 16 hex digits.
+func instanceKey(instance string) string {
+	if instance == "" || instance == defaultInstance {
+		return defaultInstance
+	}
+	if sandbox.ValidID(instance) {
+		return instance
+	}
+	sum := sha256.Sum256([]byte(instance))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (o *Orchestrator) instanceName() string {
+	if o.instance == "" {
+		return defaultInstance
+	}
+	return o.instance
+}
+
+// New connects to the Docker daemon at endpoint under the default instance.
+// listen is called with every Update, from other goroutines.
 func New(ctx context.Context, endpoint string, listen func(sandbox.Update)) (*Orchestrator, error) {
+	return NewForInstance(ctx, endpoint, defaultInstance, listen)
+}
+
+// NewForInstance connects to the Docker daemon at endpoint, scoping
+// container labels, orphan cleanup and the Backstop's helper container to
+// instance so separate app instances and test runs do not disturb each
+// other's running sandboxes.
+func NewForInstance(ctx context.Context, endpoint, instance string, listen func(sandbox.Update)) (*Orchestrator, error) {
 	docker, err := client.New(client.WithHost(endpoint))
 	if err != nil {
 		return nil, err
@@ -76,10 +127,13 @@ func New(ctx context.Context, endpoint string, listen func(sandbox.Update)) (*Or
 		return nil, fmt.Errorf("the Docker daemon at %s does not answer: %w", endpoint, err)
 	}
 	return &Orchestrator{
-		docker:  docker,
-		arch:    info.Info.Architecture,
-		listen:  listen,
-		running: map[string]*pod{},
+		docker:       docker,
+		arch:         info.Info.Architecture,
+		cpus:         info.Info.NCPU,
+		instance:     instanceKey(instance),
+		listen:       listen,
+		running:      map[string]*pod{},
+		removingHome: map[string]bool{},
 	}, nil
 }
 
@@ -104,15 +158,19 @@ func (o *Orchestrator) Close(ctx context.Context) {
 func GatekeeperContainer(sandboxID string) string  { return "zeolite-" + sandboxID + "-gatekeeper" }
 func WorkstationContainer(sandboxID string) string { return "zeolite-" + sandboxID + "-workstation" }
 
-// RemoveOrphans removes what a previous run of the app left behind:
-// every container of a sandbox, and with a workstation its /tmp. A
-// sandbox whose app died is locked for
-// good, its heartbeat stream having ended, and has no way out, its
-// Packet stream having ended too: nothing of it is worth keeping.
+// RemoveOrphans removes what a previous run of this instance left behind:
+// every sandbox container labelled with this instance, and with each
+// workstation its /tmp. Containers belonging to other instances are left
+// untouched. A sandbox whose app died is locked for good, its heartbeat
+// stream having ended, and has no way out, its Packet stream having ended
+// too: nothing of it is worth keeping.
 func (o *Orchestrator) RemoveOrphans(ctx context.Context) error {
+	instance := o.instanceName()
 	containers, err := o.docker.ContainerList(ctx, client.ContainerListOptions{
-		All:     true,
-		Filters: client.Filters{}.Add("label", labelSandbox),
+		All: true,
+		Filters: client.Filters{}.
+			Add("label", labelSandbox).
+			Add("label", labelInstance+"="+instance),
 	})
 	if err != nil {
 		return err
@@ -121,10 +179,10 @@ func (o *Orchestrator) RemoveOrphans(ctx context.Context) error {
 	// Workstations first: a workstation must never outlive its gatekeeper.
 	for _, role := range []string{roleWorkstation, roleGatekeeper} {
 		for _, c := range containers.Items {
-			if c.Labels[labelRole] != role {
+			if c.Labels[labelRole] != role || c.Labels[labelInstance] != instance {
 				continue
 			}
-			if err := o.removeContainer(ctx, c.ID); err != nil && !cerrdefs.IsNotFound(err) {
+			if err := o.removeContainerWithTimeout(ctx, c.ID); err != nil && !cerrdefs.IsNotFound(err) {
 				errs = append(errs, err)
 			}
 		}
@@ -144,9 +202,11 @@ func (o *Orchestrator) RemoveOrphans(ctx context.Context) error {
 //
 // A workstation's image is built in the namespace of the sandbox it is
 // built for: its steps are a Capability Pack's, and whoever wrote the
-// packages it installs. What they send goes into the sandbox's TUN
-// device and to its Carrier, behind its ruleset and under its lease, or
-// nowhere.
+// packages it installs. Docker runs build-step containers with its
+// default capabilities (unlike the workstation itself, which runs with
+// none), while their network is still the sandbox's namespace alone:
+// what they send goes into the sandbox's TUN device and to its Carrier,
+// behind its ruleset and under its lease, or nowhere.
 const vmNetwork = "host"
 
 // namespaceOf names the network namespace of a container, for what
@@ -160,16 +220,22 @@ func (o *Orchestrator) ensureGatekeeperImage(ctx context.Context) (sandboximage.
 	if err != nil {
 		return sandboximage.Image{}, err
 	}
-	return image, o.ensureImage(ctx, image, vmNetwork)
+	return image, o.ensureImage(ctx, image, nil, vmNetwork)
 }
 
 // ensureImage builds an image unless one with its tag exists. The tag
-// names the image's content, so an existing one is the right one. Its
-// steps run on network.
-func (o *Orchestrator) ensureImage(ctx context.Context, img sandboximage.Image, network string) error {
+// names the image's content, so an existing one is the right one. When
+// the image is not there, before (if non-nil) runs before the build
+// starts. Its steps run on network.
+func (o *Orchestrator) ensureImage(ctx context.Context, img sandboximage.Image, before func() error, network string) error {
 	exists, err := o.imageExists(ctx, img.Tag)
 	if err != nil || exists {
 		return err
+	}
+	if before != nil {
+		if err := before(); err != nil {
+			return err
+		}
 	}
 	return o.buildImage(ctx, img, network)
 }
@@ -288,35 +354,65 @@ func (o *Orchestrator) exec(ctx context.Context, container, user string, stdin [
 	case <-ctx.Done():
 		return "", 0, ctx.Err()
 	}
-	inspected, err := o.docker.ExecInspect(ctx, created.ID, client.ExecInspectOptions{})
-	if err != nil {
-		return "", 0, err
+	for {
+		inspected, err := o.docker.ExecInspect(ctx, created.ID, client.ExecInspectOptions{})
+		if err != nil {
+			return "", 0, err
+		}
+		if !inspected.Running {
+			if inspected.ExitCode != 0 && out.Len() == 0 {
+				return errOut.String(), inspected.ExitCode, nil
+			}
+			return out.String(), inspected.ExitCode, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", 0, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
-	if inspected.ExitCode != 0 && out.Len() == 0 {
-		return errOut.String(), inspected.ExitCode, nil
-	}
-	return out.String(), inspected.ExitCode, nil
 }
 
 // tail reads the JSON lines a container writes to its standard output,
-// calling line with each, until the container stops or ctx ends.
+// calling line with each, until the container stops or ctx ends. Lines
+// longer than maxTailLine are skipped so that one oversized line cannot
+// end the stream.
 func (o *Orchestrator) tail(ctx context.Context, container string, line func([]byte)) error {
 	logs, err := o.docker.ContainerLogs(ctx, container, client.ContainerLogsOptions{ShowStdout: true, Follow: true})
 	if err != nil {
 		return err
 	}
 	defer logs.Close()
+	stopClose := context.AfterFunc(ctx, func() { logs.Close() })
+	defer stopClose()
 	// The stream interleaves standard output and error in frames.
 	pr, pw := io.Pipe()
 	go func() {
 		_, err := stdcopy.StdCopy(pw, io.Discard, logs)
 		pw.CloseWithError(err)
 	}()
-	scanner := bufio.NewScanner(pr)
-	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for scanner.Scan() {
-		line(scanner.Bytes())
+	defer pr.Close()
+	r := bufio.NewReaderSize(pr, 64<<10)
+	for {
+		got, err := sandbox.ReadLine(r, maxTailLine)
+		if errors.Is(err, sandbox.ErrLineTooLong) {
+			if skipErr := sandbox.SkipLine(r); skipErr != nil {
+				if errors.Is(skipErr, io.EOF) {
+					return nil
+				}
+				return skipErr
+			}
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if len(got) > 0 && got[len(got)-1] == '\r' {
+			got = got[:len(got)-1]
+		}
+		line(got)
 	}
-	pr.Close()
-	return scanner.Err()
 }

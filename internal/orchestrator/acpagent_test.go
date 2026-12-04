@@ -2,10 +2,16 @@ package orchestrator
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -39,15 +45,15 @@ var (
 // ACP Bridge, and has none where it was not.
 func TestAWorkstationSaysThatItWasStartedWithAnACPBridge(t *testing.T) {
 	cfg := sandbox.NewConfig("s1", "Research")
-	if got := workstationLabels(cfg); len(got) != 2 || got[labelSandbox] != "s1" || got[labelRole] != roleWorkstation {
+	if got := workstationLabels(cfg, defaultInstance); len(got) != 3 || got[labelSandbox] != "s1" || got[labelRole] != roleWorkstation || got[labelInstance] != defaultInstance {
 		t.Errorf("a workstation without an ACP Bridge is labelled %v", got)
 	}
 	cfg.ACPBridge = true
-	if got := workstationLabels(cfg); len(got) != 3 || got["zeolite.acp-bridge"] != "true" {
+	if got := workstationLabels(cfg, "inst-a"); len(got) != 4 || got["zeolite.acp-bridge"] != "true" || got[labelInstance] != "inst-a" {
 		t.Errorf("a workstation with an ACP Bridge is labelled %v", got)
 	}
 	// The gatekeeper never has it.
-	if got := labels("s1", roleGatekeeper); len(got) != 2 {
+	if got := labels("s1", roleGatekeeper, defaultInstance); len(got) != 3 || got[labelInstance] != defaultInstance {
 		t.Errorf("a gatekeeper is labelled %v", got)
 	}
 }
@@ -154,9 +160,77 @@ func TestAnAgentIsStartedOnlyForAnACPBridge(t *testing.T) {
 	// Each known agent's command is the supervisor's, then the agent's
 	// own.
 	for _, agent := range sandbox.KnownAgents {
-		got := acpAgentCommand(agent, []string{"x"})
+		got := acpStartArgs(agent, []string{"x"})
 		if want := append(append([]string{"/usr/local/bin/supervisor", "acp"}, agent.ACP...), "x"); !slices.Equal(got, want) {
 			t.Errorf("%s is started by %q, want %q", agent.Title, got, want)
 		}
 	}
+}
+
+// acpagent.go passes the ACP stream's bytes on untouched without reading or
+// parsing protocol messages: only internal/acpbridge interprets what crosses.
+func TestACPAgentPassesBytesUntouched(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "acpagent.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, imp := range file.Imports {
+		p, _ := strconv.Unquote(imp.Path.Value)
+		if p == "encoding/json" || p == "bufio" || p == "zeolite/internal/acpbridge" {
+			t.Errorf("acpagent.go imports %s: it must only pass bytes untouched", p)
+		}
+	}
+	// Verify Read and Write on *ACPAgent forward directly to a.stream.
+	checked := map[string]bool{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv == nil || (fn.Name.Name != "Read" && fn.Name.Name != "Write") {
+			continue
+		}
+		if len(fn.Body.List) != 1 {
+			t.Errorf("ACPAgent.%s has %d statements, want single forwarding return", fn.Name.Name, len(fn.Body.List))
+			continue
+		}
+		ret, ok := fn.Body.List[0].(*ast.ReturnStmt)
+		if !ok || len(ret.Results) != 1 {
+			t.Errorf("ACPAgent.%s does not return a single call", fn.Name.Name)
+			continue
+		}
+		call, ok := ret.Results[0].(*ast.CallExpr)
+		sel, okSel := call.Fun.(*ast.SelectorExpr)
+		if !ok || !okSel || sel.Sel.Name != fn.Name.Name {
+			t.Errorf("ACPAgent.%s does not forward directly to a.stream.%s", fn.Name.Name, fn.Name.Name)
+			continue
+		}
+		checked[fn.Name.Name] = true
+	}
+	if !checked["Read"] || !checked["Write"] {
+		t.Fatalf("did not verify both Read and Write on ACPAgent: %v", checked)
+	}
+
+	// Runtime check: arbitrary binary/non-JSON bytes cross byte-for-byte.
+	f, _ := newFakeDocker(t)
+	f.mu.Lock()
+	f.containers[WorkstationContainer("s1")] = workstationJSON("s1", true, map[string]string{labelACPBridge: "true"}, homeMount, sharedMount)
+	f.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	endpoint := "tcp://" + strings.TrimPrefix(f.server.URL, "http://")
+	a, err := StartACPAgent(ctx, endpoint, "s1", "opencode", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte{0x00, 0xff, '\r', '\n', 'n', 'o', 't', '-', 'j', 's', 'o', 'n', 0x1b, 0x07}
+	if _, err := a.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(a, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Errorf("bytes changed across ACPAgent: got %x, want %x", got, payload)
+	}
+	a.Close()
+	a.Wait(ctx)
 }
