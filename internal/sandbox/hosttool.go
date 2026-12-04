@@ -20,11 +20,14 @@ const (
 const (
 	// HostToolMaxArgs and HostToolMaxArgBytes bound a request's command
 	// line and what it adds to the environment, together.
+	// HostToolMaxDirBytes bounds the length of Dir.
 	HostToolMaxArgs     = 256
 	HostToolMaxArgBytes = 64 << 10
+	HostToolMaxDirBytes = 4 << 10
 	// HostToolDefaultSeconds is how long a run may take when its request
 	// does not say, and HostToolMaxSeconds the most a request may ask
-	// for: less than an agent's MCP client waits for an answer.
+	// for: less than the MCP wait configured for the agents whose
+	// registries take one.
 	HostToolDefaultSeconds = 600
 	HostToolMaxSeconds     = 1500
 	// HostToolMaxOutput is how much of what a run printed, on each of
@@ -69,13 +72,14 @@ type HostToolResult struct {
 
 // hostToolFixedEnvironment are the variables every Host Tool is given.
 // A request does not set them: they keep a tool's files in the Host Tool
-// Scratch, and its programs those the Wall lets it run. The last two
-// name the Shell Startup File to bash and to zsh, where the sandbox is
-// given the GPU.
+// Scratch, its programs those the Wall lets it run, and, where the
+// sandbox is given the GPU, keep Metal's shader cache out of this Mac
+// and name the Shell Startup File to bash and to zsh.
 var hostToolFixedEnvironment = map[string]bool{
 	"HOME": true, "TMPDIR": true, "PATH": true, "XDG_CACHE_HOME": true, "TZ": true, "LANG": true,
 	"DEVELOPER_DIR": true, "SDKROOT": true, HostToolCacheEnv: true,
-	"BASH_ENV": true, "ZDOTDIR": true,
+	"CYCLES_METAL_DISABLE_BINARY_ARCHIVES": true,
+	"BASH_ENV":                             true, "ZDOTDIR": true,
 }
 
 // HostToolCacheEnv names the variable by which the GPU Shim is told
@@ -117,7 +121,10 @@ func (r HostToolRequest) Check() error {
 		}
 		size += len(name) + len(value) + 2
 	}
-	if len(r.Env) > HostToolMaxArgs || size > HostToolMaxArgBytes {
+	if len(r.Env) > HostToolMaxArgs {
+		return fmt.Errorf("env has more than %d variables", HostToolMaxArgs)
+	}
+	if size > HostToolMaxArgBytes {
 		return fmt.Errorf("argv and env together are larger than %d bytes", HostToolMaxArgBytes)
 	}
 	if r.Seconds < 0 || r.Seconds > HostToolMaxSeconds {
@@ -132,6 +139,8 @@ func checkHostToolDir(dir string) error {
 	switch {
 	case dir == "":
 		return nil
+	case len(dir) > HostToolMaxDirBytes:
+		return fmt.Errorf("dir is longer than %d bytes", HostToolMaxDirBytes)
 	case strings.ContainsRune(dir, 0):
 		return errors.New("dir holds a NUL character")
 	case path.IsAbs(dir):

@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"encoding/json"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -58,6 +59,10 @@ func TestInvalidFields(t *testing.T) {
 		want   Field
 	}{
 		{"empty name", func(c *Config) { c.Name = "  " }, FieldName},
+		{"name with newline", func(c *Config) { c.Name = "Research\n" }, FieldName},
+		{"name with escape sequence", func(c *Config) { c.Name = "Research\x1b[31m" }, FieldName},
+		{"name with NUL", func(c *Config) { c.Name = "a\x00b" }, FieldName},
+		{"name with tab", func(c *Config) { c.Name = "a\tb" }, FieldName},
 		{"upper-case ID", func(c *Config) { c.ID = "S1" }, FieldID},
 		{"no Interface", func(c *Config) { c.AllowedInterfaces = nil }, FieldAllowedInterfaces},
 		{"an Interface with a space in its name", func(c *Config) { c.AllowedInterfaces[0].Name = "en 0" }, FieldAllowedInterfaces},
@@ -110,6 +115,12 @@ func TestInvalidFields(t *testing.T) {
 		}, FieldHostConditions},
 		{"no timezone", func(c *Config) { c.Clock.Timezone = "" }, FieldTimezone},
 		{"this Mac's timezone, whatever it is", func(c *Config) { c.Clock.Timezone = "Local" }, FieldTimezone},
+		{"lower-case europe/berlin", func(c *Config) { c.Clock.Timezone = "europe/berlin" }, FieldTimezone},
+		{"mixed-case Europe/berlin", func(c *Config) { c.Clock.Timezone = "Europe/berlin" }, FieldTimezone},
+		{"lower-case utc", func(c *Config) { c.Clock.Timezone = "utc" }, FieldTimezone},
+		{"Factory pseudo-zone", func(c *Config) { c.Clock.Timezone = "Factory" }, FieldTimezone},
+		{"posixrules file", func(c *Config) { c.Clock.Timezone = "posixrules" }, FieldTimezone},
+		{"localtime file", func(c *Config) { c.Clock.Timezone = "localtime" }, FieldTimezone},
 		{"unknown timezone", func(c *Config) { c.Clock.Timezone = "Mars/Olympus" }, FieldTimezone},
 		{"auto timezone without a probe", func(c *Config) { c.Clock.Timezone = TimezoneAuto }, FieldTimezoneProbeURL},
 		{"auto timezone with a private probe", func(c *Config) {
@@ -118,6 +129,8 @@ func TestInvalidFields(t *testing.T) {
 		{"too little shm", func(c *Config) { c.Resources.ShmMB = 1024 }, FieldShm},
 		{"memory not above shm", func(c *Config) { c.Resources.MemoryMB = c.Resources.ShmMB }, FieldMemory},
 		{"no CPUs", func(c *Config) { c.Resources.CPUs = 0 }, FieldCPUs},
+		{"NaN CPUs", func(c *Config) { c.Resources.CPUs = math.NaN() }, FieldCPUs},
+		{"Inf CPUs", func(c *Config) { c.Resources.CPUs = math.Inf(1) }, FieldCPUs},
 		{"pack twice", func(c *Config) { c.Packs = []string{"web-test-browser", "web-test-browser"} }, FieldPacks},
 		{"a Shared Folder named as a path", func(c *Config) { c.SharedFolder = "../research" }, FieldSharedFolder},
 		{"a Shared Folder with a capital", func(c *Config) { c.SharedFolder = "Research" }, FieldSharedFolder},
@@ -232,5 +245,18 @@ func TestANewSandboxNamesNoWayOut(t *testing.T) {
 	fresh.Gate.ProbeURLs[0] = "https://probe.example.com/ip"
 	if got := NewConfig("s2", "Next").Gate.ProbeURLs[0]; got != DefaultProbeURLs[0] || got == fresh.Gate.ProbeURLs[0] {
 		t.Errorf("the next new sandbox starts with the probe URL %q", got)
+	}
+}
+
+func TestExitAddressExpectationWordingIsUnified(t *testing.T) {
+	none := gated()
+	none.AllowedInterfaces[0].ExpectedExitAddresses = nil
+	many := gated()
+	many.AllowedInterfaces[0].AnyExitAddress = true
+	for _, c := range []Config{none, many} {
+		errs := c.Validate()
+		if len(errs) != 1 || !strings.Contains(errs[0].Message, "exit address expectation") {
+			t.Errorf("validation = %v, want message naming exit address expectation", errs)
+		}
 	}
 }

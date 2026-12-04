@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -32,16 +33,26 @@ import (
 // What one sandbox may hold of the Carrier at once. Beyond them a new
 // connection hears nothing, as one the Carrier refuses does.
 const (
-	// maxFlows is how many connections and name queries are carried, or
-	// being made, at once.
+	// maxFlows is how many sandbox connections and name queries are
+	// carried, or being made, at once.
 	maxFlows = 1024
+	// maxProbeFlows is a separate bounded quota for the gatekeeper's
+	// probes, so sandbox flows cannot starve probes while forged Probe
+	// Source Ports remain bounded.
+	maxProbeFlows = 128
 	// maxQueued is how many packets wait for the Packet stream.
 	maxQueued = 4096
 	// bufferSize and maxBufferSize are how much one connection holds
 	// each way: at first, and at most.
-	bufferSize    = 1 << 20
-	maxBufferSize = 4 << 20
-	// queryIdle is how long a name query's socket waits for more.
+	bufferSize    = 32 << 10
+	maxBufferSize = 128 << 10
+	// writeChunk bounds one sandbox-to-far-end write so little is ever
+	// in flight across a Hold boundary; readChunk bounds far-end reads.
+	writeChunk = 8 << 10
+	readChunk  = 32 << 10
+	// dnsBufferSize bounds one UDP DNS packet buffer.
+	dnsBufferSize = 4 << 10
+	// queryIdle is how long an unanswered name query's socket waits.
 	queryIdle = 10 * time.Second
 )
 
@@ -65,18 +76,42 @@ type flow struct {
 	// probe's flow waits for no lease: it is how the gate opens.
 	probes bool
 	// reset ends the flow at once, with a reset and not an orderly end.
-	// It is set once the flow's two ends are there.
-	mu    sync.Mutex
-	reset func()
+	// interruptWrite wakes a non-probe writer blocked on out.Write when
+	// the gate enters Hold. cancelDial cancels an in-flight non-probe
+	// TCP dial when the gate enters Hold.
+	mu             sync.Mutex
+	reset          func()
+	interruptWrite func()
+	cancelDial     context.CancelFunc
 }
 
 func (f *flow) end() {
 	f.cancel()
 	f.mu.Lock()
 	reset := f.reset
+	cancelDial := f.cancelDial
 	f.mu.Unlock()
+	if cancelDial != nil {
+		cancelDial()
+	}
 	if reset != nil {
 		reset()
+	}
+}
+
+func (f *flow) pauseOutbound() {
+	if f.probes {
+		return
+	}
+	f.mu.Lock()
+	wake := f.interruptWrite
+	cancelDial := f.cancelDial
+	f.mu.Unlock()
+	if cancelDial != nil {
+		cancelDial()
+	}
+	if wake != nil {
+		wake()
 	}
 }
 
@@ -92,8 +127,10 @@ type carrier struct {
 	// with stand-in addresses: those are carried to by such an Interface
 	// in use, and by no other.
 	standIns map[string]bool
-	// maxFlows is how many flows the sandbox may have at once.
-	maxFlows int
+	// maxFlows is how many sandbox flows the sandbox may have at once,
+	// and maxProbeFlows the separate cap for probe flows.
+	maxFlows      int
+	maxProbeFlows int
 
 	// look reads this Mac's interfaces, dialBound makes a bound socket,
 	// and report tells the app the Interface in use. Tests put their own
@@ -110,23 +147,28 @@ type carrier struct {
 	change  uint64
 	changed time.Time
 	// inUse is the Interface in use: first, once the gatekeeper has
-	// acknowledged the change that made it so, and nothing until then.
+	// acknowledged the change that made it so (or once LeaseDuration +
+	// proceedMargin has passed with no word from the gatekeeper), and
+	// nothing until then.
 	inUse chosen
 	// open is whether the gate was last judged open, under this
-	// Interface in use, and openUntil until when the lease it was judged
-	// open by runs, by this Mac's clock; held whether it was judged
+	// Interface in use, openUntil / openWallUntil until when the lease
+	// runs by the monotonic and wall clocks; held whether it was judged
 	// locked with a Hold that lasts, and judged when.
-	open      bool
-	openUntil time.Time
-	held      bool
-	judged    time.Time
+	open          bool
+	openUntil     time.Time
+	openWallUntil time.Time
+	held          bool
+	judged        time.Time
 	// told is closed when the gate is judged again: what waits for an
 	// open gate then looks once more.
 	told chan struct{}
 	now  func() time.Time
 	// own are this Mac's own addresses, as last looked at.
-	own   map[netip.Addr]bool
-	flows map[*flow]struct{}
+	own          map[netip.Addr]bool
+	flows        map[*flow]struct{}
+	sandboxFlows int
+	probeFlows   int
 
 	// What was carried, and what was not.
 	carriedFlows, refusedFlows, droppedPackets atomic.Int64
@@ -141,17 +183,18 @@ func newCarrier(cfg sandbox.CarrierConfig) (*carrier, error) {
 		return nil, errors.New("no Interface is allowed")
 	}
 	c := &carrier{
-		allowed:   cfg.AllowedInterfaces,
-		resolver:  resolver,
-		exits:     map[netip.Addr]bool{},
-		standIns:  map[string]bool{},
-		maxFlows:  maxFlows,
-		look:      lookAtInterfaces,
-		dialBound: dialBound,
-		report:    func(sandbox.CarrierReport) {},
-		flows:     map[*flow]struct{}{},
-		told:      make(chan struct{}),
-		now:       time.Now,
+		allowed:       cfg.AllowedInterfaces,
+		resolver:      resolver,
+		exits:         map[netip.Addr]bool{},
+		standIns:      map[string]bool{},
+		maxFlows:      maxFlows,
+		maxProbeFlows: maxProbeFlows,
+		look:          lookAtInterfaces,
+		dialBound:     dialBound,
+		report:        func(sandbox.CarrierReport) {},
+		flows:         map[*flow]struct{}{},
+		told:          make(chan struct{}),
+		now:           time.Now,
 	}
 	for _, exit := range cfg.ExpectedExitAddresses {
 		addr, err := sandbox.ParsePublicIPv4(exit)
@@ -177,13 +220,58 @@ func (c *carrier) takeFlows() []*flow {
 		taken = append(taken, f)
 	}
 	c.flows = map[*flow]struct{}{}
+	c.sandboxFlows = 0
+	c.probeFlows = 0
 	return taken
+}
+
+// snapshotFlows copies the current set of flows under c.mu.
+func (c *carrier) snapshotFlowsLocked() []*flow {
+	list := make([]*flow, 0, len(c.flows))
+	for f := range c.flows {
+		list = append(list, f)
+	}
+	return list
 }
 
 func endAll(flows []*flow) {
 	for _, f := range flows {
 		f.end()
 	}
+}
+
+func pauseAllOutbound(flows []*flow) {
+	for _, f := range flows {
+		f.pauseOutbound()
+	}
+}
+
+// expiredSince reports whether more than limit has elapsed since then
+// by either the monotonic clock or the wall clock (Round(0)), treating
+// a backward wall-clock step as expired (fail closed).
+func expiredSince(now, then time.Time, limit time.Duration) bool {
+	mono := now.Sub(then)
+	wall := now.Round(0).Sub(then.Round(0))
+	return mono > limit || wall > limit || wall < 0
+}
+
+// leaseRemainingLocked returns how long the Carrier's current open
+// lease has left to run, consulting both monotonic and wall clocks so a
+// Mac sleep or backward wall-clock step expires the lease immediately.
+func (c *carrier) leaseRemainingLocked(now time.Time) time.Duration {
+	if !c.open {
+		return 0
+	}
+	if now.Round(0).Sub(c.judged.Round(0)) < 0 {
+		return 0
+	}
+	monoRem := c.openUntil.Sub(now)
+	wallRem := c.openWallUntil.Sub(now.Round(0))
+	rem := min(monoRem, wallRem)
+	if rem <= 0 {
+		return 0
+	}
+	return rem
 }
 
 // lookNow looks at this Mac's interfaces once. When the first usable
@@ -202,18 +290,18 @@ func (c *carrier) lookNow(now time.Time) {
 	case first != c.first:
 		c.first, c.inUse, c.changed = first, chosen{}, now
 		c.change++
-		c.open, c.held, c.openUntil = false, false, time.Time{}
+		c.open, c.held, c.openUntil, c.openWallUntil = false, false, time.Time{}, time.Time{}
 		ended = c.takeFlows()
 		report = &sandbox.CarrierReport{Interface: first.name, InterfaceChange: c.change}
 	case c.inUse != c.first && now.Sub(c.changed) > sandbox.LeaseDuration+proceedMargin:
 		// No word of the gatekeeper's: the old lease has run out by now.
 		c.inUse = c.first
 	}
-	// A gate nobody has judged for as long as a lease lasts is not open,
-	// and holds nothing: what the Carrier holds for the sandbox must not
-	// leave.
-	if (c.open || c.held) && now.Sub(c.judged) > sandbox.LeaseDuration {
-		c.open, c.held, c.openUntil = false, false, time.Time{}
+	// A gate nobody has judged for as long as a lease lasts (by either
+	// monotonic or wall clock) is not open, and holds nothing: what the
+	// Carrier holds for the sandbox must not leave.
+	if (c.open || c.held) && expiredSince(now, c.judged, sandbox.LeaseDuration) {
+		c.open, c.held, c.openUntil, c.openWallUntil = false, false, time.Time{}, time.Time{}
 		ended = append(ended, c.takeFlows()...)
 	}
 	c.mu.Unlock()
@@ -228,7 +316,7 @@ func (c *carrier) watch(ctx context.Context) {
 	ticker := time.NewTicker(lookEvery)
 	defer ticker.Stop()
 	for {
-		c.lookNow(time.Now())
+		c.lookNow(c.now())
 		select {
 		case <-ctx.Done():
 			return
@@ -241,13 +329,14 @@ func (c *carrier) watch(ctx context.Context) {
 // change the Carrier reported takes the Interface into use. A gate that
 // is neither open nor held ends every flow: bytes the Carrier already
 // holds would otherwise leave after the lock. One that is locked with a
-// Hold that lasts ends none: the flows are kept, and what the sandbox
-// sends on them waits, until a judgement says the gate is open again or
-// says neither.
+// Hold that lasts ends none: the flows are kept, any blocked outbound
+// writes and in-flight non-probe dials are interrupted at once, and
+// what the sandbox sends on them waits, until a judgement says the gate
+// is open again or says neither.
 //
 // An open gate is open for as long as its lease had to run when the
-// gatekeeper said so, counted from now: past that, with no judgement
-// since, the Carrier knows of no lease.
+// gatekeeper said so (clamped to LeaseDuration), counted from now: past
+// that, with no judgement since, the Carrier knows of no lease.
 func (c *carrier) judge(j sandbox.CarrierJudgement, now time.Time) {
 	c.mu.Lock()
 	current := j.InterfaceChange == c.change && j.Interface == c.first.name
@@ -255,20 +344,31 @@ func (c *carrier) judge(j sandbox.CarrierJudgement, now time.Time) {
 		c.inUse = c.first
 	}
 	was := c.open || c.held
-	c.open, c.openUntil = j.Open && current, time.Time{}
+	c.open, c.openUntil, c.openWallUntil = j.Open && current, time.Time{}, time.Time{}
 	if c.open {
-		c.openUntil = now.Add(j.LeaseFor)
+		leaseFor := j.LeaseFor
+		if leaseFor < 0 {
+			leaseFor = 0
+		}
+		if leaseFor > sandbox.LeaseDuration {
+			leaseFor = sandbox.LeaseDuration
+		}
+		c.openUntil = now.Add(leaseFor)
+		c.openWallUntil = now.Round(0).Add(leaseFor)
 	}
 	c.held = j.Held && current && !c.open
 	c.judged = now
-	var ended []*flow
+	var ended, paused []*flow
 	if was && !c.open && !c.held {
 		ended = c.takeFlows()
+	} else if !c.open && c.held {
+		paused = c.snapshotFlowsLocked()
 	}
 	close(c.told)
 	c.told = make(chan struct{})
 	c.mu.Unlock()
 	endAll(ended)
+	pauseAllOutbound(paused)
 }
 
 // leaves is whether what the sandbox sends on a flow may leave this Mac
@@ -277,68 +377,212 @@ func (c *carrier) judge(j sandbox.CarrierJudgement, now time.Time) {
 // whatever the ruleset let through to the Carrier: under a Hold that is
 // what belongs to the connections the sandbox has.
 func (c *carrier) leaves(f *flow) bool {
-	leaves, _ := c.leavesOrTold(f)
+	leaves, _, _ := c.leaseState(f)
 	return leaves
 }
 
-// leavesOrTold is leaves, and with it what is closed when the gate is
-// next judged.
-func (c *carrier) leavesOrTold(f *flow) (bool, <-chan struct{}) {
+// leaseState returns whether f may leave now, how much lease remains
+// (zero for probes, which need no lease), and the channel closed on the
+// next judgement.
+func (c *carrier) leaseState(f *flow) (bool, time.Duration, <-chan struct{}) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return f.probes || c.open && c.now().Before(c.openUntil), c.told
+	if f.probes {
+		return true, 0, c.told
+	}
+	rem := c.leaseRemainingLocked(c.now())
+	return rem > 0, rem, c.told
 }
 
 // proceed waits until what the sandbox sends on a flow may leave: for
 // the next judgement that says the gate is open. It fails when ctx ends
 // first, as it does when the flow is ended.
 func (c *carrier) proceed(ctx context.Context, f *flow) error {
+	_, _, err := c.proceedWithLease(ctx, f)
+	return err
+}
+
+// proceedWithLease waits until f may leave, returning the remaining
+// lease duration (for non-probe flows) and the judgement-change channel
+// observed at that check.
+func (c *carrier) proceedWithLease(ctx context.Context, f *flow) (time.Duration, <-chan struct{}, error) {
 	for {
-		leaves, told := c.leavesOrTold(f)
+		leaves, rem, told := c.leaseState(f)
 		if leaves {
-			return nil
+			return rem, told, nil
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return 0, nil, ctx.Err()
 		case <-told:
 		}
 	}
 }
 
+// leaseDialContext returns a context for a non-probe TCP dial that is
+// canceled immediately if the Carrier enters Hold or its open lease
+// runs out without renewal.
+func (c *carrier) leaseDialContext(f *flow) (context.Context, context.CancelFunc) {
+	if f.probes {
+		return f.ctx, func() {}
+	}
+	dialCtx, cancel := context.WithCancel(f.ctx)
+	f.mu.Lock()
+	f.cancelDial = cancel
+	f.mu.Unlock()
+
+	done := make(chan struct{})
+	stop := func() {
+		f.mu.Lock()
+		f.cancelDial = nil
+		f.mu.Unlock()
+		close(done)
+		cancel()
+	}
+
+	leaves, rem, told := c.leaseState(f)
+	if !leaves {
+		cancel()
+		return dialCtx, stop
+	}
+
+	go func() {
+		timer := time.NewTimer(rem)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-dialCtx.Done():
+				return
+			case <-told:
+				var ok bool
+				ok, rem, told = c.leaseState(f)
+				if !ok {
+					cancel()
+					return
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(rem)
+			case <-timer.C:
+				var ok bool
+				ok, rem, told = c.leaseState(f)
+				if !ok {
+					cancel()
+					return
+				}
+				timer.Reset(rem)
+			}
+		}
+	}()
+	return dialCtx, stop
+}
+
 // admit makes room for one more flow, from a port of the sandbox's
-// namespace, or says that there is none.
+// namespace, or says that there is none. Probes have their own bounded
+// quota so sandbox traffic cannot starve the gatekeeper's probes.
 func (c *carrier) admit(from uint16) (*flow, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.flows) >= c.maxFlows {
-		return nil, false
+	isProbe := sandbox.ProbeSourcePort(from)
+	if isProbe {
+		if c.probeFlows >= c.maxProbeFlows {
+			return nil, false
+		}
+	} else {
+		if c.sandboxFlows >= c.maxFlows {
+			return nil, false
+		}
 	}
-	f := &flow{probes: sandbox.ProbeSourcePort(from)}
+	f := &flow{probes: isProbe}
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	c.flows[f] = struct{}{}
+	if isProbe {
+		c.probeFlows++
+	} else {
+		c.sandboxFlows++
+	}
 	return f, true
 }
 
 func (c *carrier) forget(f *flow) {
 	f.cancel()
 	c.mu.Lock()
-	delete(c.flows, f)
+	if _, ok := c.flows[f]; ok {
+		delete(c.flows, f)
+		if f.probes {
+			c.probeFlows--
+		} else {
+			c.sandboxFlows--
+		}
+	}
 	c.mu.Unlock()
 }
 
-// relay copies one way until the source ends or either side fails.
-// before, where there is one, is asked before each write, and may wait.
-func relay(dst io.Writer, src io.Reader, before func() error) error {
-	buf := make([]byte, 128<<10)
+// copyFromSandbox moves bytes from the sandbox to out in small pieces.
+// For non-probe flows, every piece is written with a write deadline
+// derived from the remaining lease (relative to time.Now(), never raw
+// openUntil), and any unwritten remainder waits in proceed across a
+// Hold or lease renewal without resetting the flow on deadline exceeded.
+// It reports whether an error came from reading the sandbox side (in).
+func (c *carrier) copyFromSandbox(out net.Conn, in io.Reader, f *flow) (readErr bool, err error) {
+	buf := make([]byte, writeChunk)
+	for {
+		n, rerr := in.Read(buf)
+		pending := buf[:n]
+		for len(pending) > 0 {
+			if f.probes {
+				wn, werr := out.Write(pending)
+				pending = pending[wn:]
+				if werr != nil {
+					return false, werr
+				}
+				continue
+			}
+			rem, told, perr := c.proceedWithLease(f.ctx, f)
+			if perr != nil {
+				return false, perr
+			}
+			// Convert remaining lease duration relative to the OS clock
+			// (fake-clock tests use a 1970 clock on real OS sockets).
+			_ = out.SetWriteDeadline(time.Now().Add(rem))
+			select {
+			case <-told:
+				// A judgement arrived right as we armed the deadline;
+				// re-check before handing bytes to the kernel.
+				continue
+			default:
+			}
+			wn, werr := out.Write(pending)
+			pending = pending[wn:]
+			if werr != nil {
+				if errors.Is(werr, os.ErrDeadlineExceeded) {
+					continue
+				}
+				return false, werr
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return false, nil
+			}
+			return true, rerr
+		}
+	}
+}
+
+// copyToSandbox moves bytes from the far end to the sandbox until the
+// far end closes or either side fails.
+func copyToSandbox(dst io.Writer, src io.Reader) error {
+	buf := make([]byte, readChunk)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			if before != nil {
-				if berr := before(); berr != nil {
-					return berr
-				}
-			}
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return werr
 			}
@@ -357,8 +601,10 @@ func relay(dst io.Writer, src io.Reader, before func() error) error {
 // does not carry, and what fails on this Mac, is silence.
 //
 // A connection of the sandbox's own is made, and what the sandbox sends
-// on it is sent on, only while the Carrier knows of a lease: what comes
-// meanwhile waits here, and what the far end sends still arrives.
+// on it is sent on in small bounded writes, only while the Carrier knows
+// of a lease: an in-flight dial or write is interrupted if the lease
+// ends or a Hold begins, unwritten bytes and sandbox resets wait here
+// until the gate opens again, and what the far end sends still arrives.
 func (c *carrier) handleTCP(r *tcp.ForwarderRequest) {
 	id := r.ID()
 	dst := netip.AddrPortFrom(netip.AddrFrom4(id.LocalAddress.As4()), id.LocalPort)
@@ -374,13 +620,20 @@ func (c *carrier) handleTCP(r *tcp.ForwarderRequest) {
 		r.Complete(false)
 		return
 	}
-	out, err := c.connect(f.ctx, "tcp4", dst)
+	dialCtx, stopDial := c.leaseDialContext(f)
+	out, err := c.connect(dialCtx, "tcp4", dst)
+	stopDial()
 	if err != nil {
 		c.refusedFlows.Add(1)
 		r.Complete(errors.Is(err, syscall.ECONNREFUSED))
 		return
 	}
 	defer out.Close()
+	if !c.leaves(f) {
+		c.refusedFlows.Add(1)
+		r.Complete(false)
+		return
+	}
 	var wq waiter.Queue
 	ep, terr := r.CreateEndpoint(&wq)
 	if terr != nil {
@@ -402,6 +655,9 @@ func (c *carrier) handleTCP(r *tcp.ForwarderRequest) {
 	}
 	f.mu.Lock()
 	f.reset = reset
+	if !f.probes {
+		f.interruptWrite = func() { _ = out.SetWriteDeadline(time.Unix(1, 0)) }
+	}
 	f.mu.Unlock()
 	// The Interface in use may have changed, or the gate locked, while
 	// the connection was made: it is then one of the flows that ended.
@@ -410,12 +666,25 @@ func (c *carrier) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 	c.carriedFlows.Add(1)
+	var sandboxAborted atomic.Bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		leave := func() error { return c.proceed(f.ctx, f) }
+		fromIn, err := c.copyFromSandbox(out, in, f)
+		if err != nil {
+			if fromIn && f.ctx.Err() == nil && !c.leaves(f) {
+				// Sandbox reset under Hold: abort the sandbox endpoint
+				// locally, but hold the reset back from the far end
+				// until the gate opens again (or locks).
+				sandboxAborted.Store(true)
+				ep.Abort()
+				_ = c.proceed(f.ctx, f)
+			}
+			reset()
+			return
+		}
 		// The end of what the sandbox sends is sent on as its bytes are.
-		if relay(out, in, leave) != nil || leave() != nil {
+		if c.proceed(f.ctx, f) != nil {
 			reset()
 			return
 		}
@@ -423,8 +692,10 @@ func (c *carrier) handleTCP(r *tcp.ForwarderRequest) {
 			t.CloseWrite()
 		}
 	}()
-	if relay(in, out, nil) != nil {
-		reset()
+	if copyToSandbox(in, out) != nil {
+		if !sandboxAborted.Load() {
+			reset()
+		}
 	} else {
 		in.CloseWrite()
 	}
@@ -448,15 +719,14 @@ func (c *carrier) awaitLease(f *flow) bool {
 	return c.proceed(ctx, f) == nil
 }
 
-// handleUDP carries a name query: UDP to the sandbox's resolver, port
-// 53, and nothing else.
+// handleUDP carries a name query: filter.go admits only UDP packets to
+// the sandbox's resolver on port 53. A non-probe flow waits up to
+// dialTimeout in awaitLease if the gate is not yet open; once a reply
+// is delivered to the sandbox, the flow ends immediately so answered
+// queries do not hold slots or buffers.
 func (c *carrier) handleUDP(r *udp.ForwarderRequest) bool {
 	id := r.ID()
 	dst := netip.AddrPortFrom(netip.AddrFrom4(id.LocalAddress.As4()), id.LocalPort)
-	if dst.Port() != 53 || dst.Addr() != c.resolver {
-		c.refusedFlows.Add(1)
-		return false
-	}
 	f, ok := c.admit(id.RemotePort)
 	if !ok {
 		c.refusedFlows.Add(1)
@@ -491,27 +761,27 @@ func (c *carrier) handleUDP(r *udp.ForwarderRequest) bool {
 			return
 		}
 		c.carriedFlows.Add(1)
+		replyDone := make(chan struct{})
 		go func() {
-			buf := make([]byte, 65535)
-			for {
-				out.SetReadDeadline(time.Now().Add(queryIdle))
-				n, err := out.Read(buf)
-				if err != nil {
-					reset()
-					return
-				}
+			defer close(replyDone)
+			buf := make([]byte, dnsBufferSize)
+			out.SetReadDeadline(time.Now().Add(queryIdle))
+			n, err := out.Read(buf)
+			if err == nil {
 				in.Write(buf[:n])
 			}
+			reset()
 		}()
-		buf := make([]byte, 65535)
+		buf := make([]byte, dnsBufferSize)
 		for {
 			in.SetReadDeadline(time.Now().Add(queryIdle))
 			n, err := in.Read(buf)
 			if err != nil {
 				reset()
+				<-replyDone
 				return
 			}
-			// A query asked under no lease is not sent on: whoever asked
+			// A retry asked under no lease is not sent on: whoever asked
 			// asks again.
 			if c.leaves(f) {
 				out.Write(buf[:n])
@@ -548,7 +818,7 @@ func (c *carrier) carry(ctx context.Context, fromSandbox io.Reader, toSandbox io
 	s.SetTransportProtocolOption(tcp.ProtocolNumber, &receive)
 	send := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: bufferSize, Max: maxBufferSize}
 	s.SetTransportProtocolOption(tcp.ProtocolNumber, &send)
-	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(s, 0, maxFlows, c.handleTCP).HandlePacket)
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(s, bufferSize, maxFlows+maxProbeFlows, c.handleTCP).HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udp.NewForwarder(s, c.handleUDP).HandlePacket)
 
 	ended := make(chan error, 2)

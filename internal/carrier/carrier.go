@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"zeolite/internal/sandbox"
 )
@@ -36,9 +37,17 @@ import (
 //go:embed bin/*
 var embedded embed.FS
 
-// sandboxExec is the system's program that starts another under a
-// Seatbelt profile.
-const sandboxExec = "/usr/bin/sandbox-exec"
+const (
+	// sandboxExec is the system's program that starts another under a
+	// Seatbelt profile.
+	sandboxExec = "/usr/bin/sandbox-exec"
+	// carrierMaxLine bounds one line read from the Carrier's stderr or
+	// report stream; longer lines are skipped so draining never stalls.
+	carrierMaxLine = 64 << 10
+	// defaultStopGrace is how long Stop waits for a Carrier to exit
+	// after its control pipe and Packet stream close before killing it.
+	defaultStopGrace = 2 * time.Second
+)
 
 // Program is the Carrier's program on this Mac's disk, with its wall.
 type Program struct {
@@ -87,13 +96,17 @@ func Install(dataDir string) (*Program, error) {
 
 // Carrier is one sandbox's Carrier, running.
 type Carrier struct {
-	cmd     *exec.Cmd
-	control *os.File
-	stream  io.Closer
+	cmd       *exec.Cmd
+	control   *os.File
+	stream    io.Closer
+	stopGrace time.Duration
 
-	mu      sync.Mutex
-	stopped bool
-	done    chan struct{}
+	closeControlOnce sync.Once
+	mu               sync.Mutex
+	stopped          bool
+	pending          []byte
+	wakeup           chan struct{}
+	done             chan struct{}
 }
 
 // Events are what a Carrier tells the app. Each is called from a
@@ -138,10 +151,17 @@ func (p *Program) Start(cfg sandbox.CarrierConfig, stream io.ReadWriteCloser, ev
 			var said io.ReadCloser
 			if said, err = cmd.StderrPipe(); err == nil {
 				if err = cmd.Start(); err == nil {
-					c := &Carrier{cmd: cmd, control: controlWrite, stream: stream, done: make(chan struct{})}
+					c := &Carrier{
+						cmd:       cmd,
+						control:   controlWrite,
+						stream:    stream,
+						stopGrace: defaultStopGrace,
+						wakeup:    make(chan struct{}, 1),
+						done:      make(chan struct{}),
+					}
 					controlRead.Close()
 					reportsWrite.Close()
-					go c.run(first, stream, toCarrier, fromCarrier, said, reportsRead, events)
+					go c.run(append(first, '\n'), stream, toCarrier, fromCarrier, said, reportsRead, events)
 					return c, nil
 				}
 			}
@@ -153,10 +173,72 @@ func (p *Program) Start(cfg sandbox.CarrierConfig, stream io.ReadWriteCloser, ev
 	return nil, fmt.Errorf("starting the Carrier: %w", err)
 }
 
+func (c *Carrier) closeControl() {
+	c.closeControlOnce.Do(func() {
+		_ = c.control.Close()
+	})
+}
+
+func (c *Carrier) signalWakeup() {
+	select {
+	case c.wakeup <- struct{}{}:
+	default:
+	}
+}
+
+// writeControl serializes all writes to the Carrier's control pipe off
+// the caller's lock: first (CarrierConfig) is always written as line 1
+// before any judgement from Judge() can reach the pipe.
+func (c *Carrier) writeControl(first []byte, done chan<- struct{}) {
+	defer close(done)
+	if _, err := c.control.Write(first); err != nil {
+		return
+	}
+	for {
+		c.mu.Lock()
+		line := c.pending
+		c.pending = nil
+		stopped := c.stopped
+		c.mu.Unlock()
+		if stopped {
+			c.closeControl()
+			return
+		}
+		if len(line) > 0 {
+			if _, err := c.control.Write(line); err != nil {
+				return
+			}
+			continue
+		}
+		<-c.wakeup
+	}
+}
+
+// readLines reads bounded lines from r using sandbox.ReadLine, skipping
+// overlong lines via sandbox.SkipLine so draining never stalls.
+func readLines(r io.Reader, handle func([]byte)) {
+	br := bufio.NewReader(r)
+	for {
+		line, err := sandbox.ReadLine(br, carrierMaxLine)
+		if errors.Is(err, sandbox.ErrLineTooLong) {
+			if sandbox.SkipLine(br) != nil {
+				return
+			}
+			continue
+		}
+		if err != nil {
+			return
+		}
+		handle(line)
+	}
+}
+
 // run moves the Packet stream between the sandbox and the Carrier, and
 // hears the Carrier, until its process is gone.
 func (c *Carrier) run(first []byte, stream io.ReadWriteCloser, toCarrier io.WriteCloser, fromCarrier, said io.Reader, reports *os.File, events Events) {
-	c.control.Write(append(first, '\n'))
+	writerDone := make(chan struct{})
+	go c.writeControl(first, writerDone)
+
 	var copies sync.WaitGroup
 	copies.Add(4)
 	go func() {
@@ -173,53 +255,59 @@ func (c *Carrier) run(first []byte, stream io.ReadWriteCloser, toCarrier io.Writ
 	}()
 	go func() {
 		defer copies.Done()
-		lines := bufio.NewScanner(said)
-		for lines.Scan() {
+		readLines(said, func(line []byte) {
 			if events.Said != nil {
-				events.Said(lines.Text())
+				events.Said(string(line))
 			}
-		}
+		})
 	}()
 	go func() {
 		defer copies.Done()
 		defer reports.Close()
-		lines := bufio.NewScanner(reports)
-		for lines.Scan() {
+		readLines(reports, func(line []byte) {
 			var r sandbox.CarrierReport
-			if json.Unmarshal(lines.Bytes(), &r) == nil && events.Report != nil {
+			if json.Unmarshal(line, &r) == nil && events.Report != nil {
 				events.Report(r)
 			}
-		}
+		})
 	}()
 	copies.Wait()
 	err := c.cmd.Wait()
 	c.mu.Lock()
-	if c.stopped {
+	wasStopped := c.stopped
+	c.stopped = true
+	c.mu.Unlock()
+	c.signalWakeup()
+	c.closeControl()
+	<-writerDone
+	if wasStopped {
 		err = nil
 	}
-	c.mu.Unlock()
-	c.control.Close()
 	close(c.done)
 	if events.Ended != nil {
 		events.Ended(err)
 	}
 }
 
-// Judge passes on what the gatekeeper last said of the gate.
+// Judge passes on what the gatekeeper last said of the gate without
+// blocking on the Carrier's control pipe.
 func (c *Carrier) Judge(j sandbox.CarrierJudgement) {
 	line, err := json.Marshal(j)
 	if err != nil {
 		return
 	}
+	line = append(line, '\n')
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.stopped {
-		c.control.Write(append(line, '\n'))
+		c.pending = line
 	}
+	c.mu.Unlock()
+	c.signalWakeup()
 }
 
-// Stop ends the Carrier: it resets every connection it holds and exits.
-// The sandbox's Packet stream is closed.
+// Stop ends the Carrier: it resets every connection it holds and exits,
+// killing the process if it does not exit within a grace period. The
+// sandbox's Packet stream is closed.
 func (c *Carrier) Stop() {
 	c.mu.Lock()
 	if c.stopped {
@@ -228,9 +316,19 @@ func (c *Carrier) Stop() {
 		return
 	}
 	c.stopped = true
+	grace := c.stopGrace
 	c.mu.Unlock()
 	// The end of what the app tells it is how the Carrier is told to end.
-	c.control.Close()
+	c.signalWakeup()
+	c.closeControl()
 	c.stream.Close()
-	<-c.done
+	select {
+	case <-c.done:
+		return
+	case <-time.After(grace):
+		if c.cmd != nil && c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+		}
+		<-c.done
+	}
 }

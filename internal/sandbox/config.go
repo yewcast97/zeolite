@@ -7,7 +7,7 @@ import "regexp"
 
 // Config is everything the user sets for one sandbox.
 type Config struct {
-	// ID names the sandbox's containers and network. It never changes.
+	// ID names the sandbox's containers and Home. It never changes.
 	ID   string `json:"id"`
 	Name string `json:"name"`
 
@@ -131,10 +131,12 @@ func (a AllowedInterface) Expectations() int {
 // GateConfig says how a sandbox's exit address is read.
 type GateConfig struct {
 	// ProbeURLs are HTTPS endpoints that answer with the caller's address
-	// as plain text. They are asked together: the first to answer with an
-	// address that is expected at the Interface in use keeps the gate
-	// open, and one that answers with another address locks it. The Host
-	// Watchdog asks the same ones for this Mac's physical exit addresses.
+	// as plain text. The gatekeeper asks the first round of an Interface
+	// in use together and spreads each round after it across two seconds:
+	// an answer with an address that is expected at the Interface in use
+	// keeps the gate open, and one with another address locks it. The
+	// Host Watchdog asks the same ones together for this Mac's physical
+	// exit addresses.
 	ProbeURLs []string `json:"probeURLs"`
 	// ProbePin, when set, is the base64 SHA-256 of the public key the
 	// probe endpoints must present.

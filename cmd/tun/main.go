@@ -4,11 +4,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+
+	"golang.org/x/sys/unix"
 
 	"zeolite/internal/sandbox"
 )
 
 func main() {
+	signal.Ignore(unix.SIGPIPE)
 	if len(os.Args) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: tun")
 		os.Exit(2)

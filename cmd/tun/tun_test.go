@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +110,77 @@ func TestTunEndsWhenEitherSideDoes(t *testing.T) {
 	}
 }
 
+// tunAllowedUnix lists the exact golang.org/x/sys/unix selectors each
+// file may use: main.go ignores SIGPIPE; device_linux.go opens and
+// configures the TUN device via ioctls and never connects, binds,
+// listens or sends.
+var (
+	tunMainUnix = map[string]bool{
+		"SIGPIPE": true,
+	}
+	tunDeviceUnix = map[string]bool{
+		"AF_INET": true, "Close": true, "IFF_NO_PI": true, "IFF_TUN": true, "IFF_UP": true,
+		"IFNAMSIZ": true, "IoctlIfreq": true, "NewIfreq": true, "O_CLOEXEC": true, "O_RDWR": true,
+		"Open": true, "RTF_UP": true, "SIOCADDRT": true, "SIOCGIFFLAGS": true, "SIOCSIFADDR": true,
+		"SIOCSIFFLAGS": true, "SIOCSIFMTU": true, "SIOCSIFNETMASK": true, "SOCK_CLOEXEC": true,
+		"SOCK_DGRAM": true, "SYS_IOCTL": true, "SetNonblock": true, "Socket": true, "Syscall": true,
+		"TUNSETIFF": true,
+	}
+)
+
+// tunConnectionViolations checks one parsed Go file of cmd/tun for any
+// network import or disallowed golang.org/x/sys/unix selector.
+func tunConnectionViolations(file *ast.File, allowDevice bool) []string {
+	var bad []string
+	unixNames := map[string]bool{}
+	for _, imp := range file.Imports {
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		switch {
+		case importPath == "net" || strings.HasPrefix(importPath, "net/") || importPath == "os/exec" || importPath == "syscall" || importPath == "crypto/tls":
+			bad = append(bad, "imports "+importPath)
+		case importPath == "golang.org/x/sys/unix":
+			local := path.Base(importPath)
+			if imp.Name != nil {
+				local = imp.Name.Name
+			}
+			if local == "." {
+				bad = append(bad, "dot-imports golang.org/x/sys/unix")
+			} else if local != "_" {
+				unixNames[local] = true
+			}
+		}
+	}
+	allowed := tunMainUnix
+	if allowDevice {
+		allowed = tunDeviceUnix
+	}
+	sockets := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pkg, _ := sel.X.(*ast.Ident)
+		if pkg == nil || !unixNames[pkg.Name] {
+			return true
+		}
+		if !allowed[sel.Sel.Name] {
+			bad = append(bad, "uses unix."+sel.Sel.Name)
+		}
+		if sel.Sel.Name == "Socket" {
+			sockets++
+			if !allowDevice || sockets > 1 {
+				bad = append(bad, "extra unix.Socket")
+			}
+		}
+		return true
+	})
+	return bad
+}
+
 // tun moves packets and opens no connection: it has no code that could.
 func TestTunOpensNoConnection(t *testing.T) {
 	names, err := filepath.Glob("*.go")
@@ -118,19 +192,47 @@ func TestTunOpensNoConnection(t *testing.T) {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		files++
-		for _, imp := range file.Imports {
-			switch path := strings.Trim(imp.Path.Value, `"`); {
-			case path == "net" || strings.HasPrefix(path, "net/") || path == "os/exec" || path == "syscall":
-				t.Errorf("%s imports %s", name, path)
-			}
+		for _, problem := range tunConnectionViolations(file, name == "device_linux.go") {
+			t.Errorf("%s %s", name, problem)
 		}
 	}
 	if files < 4 {
 		t.Fatalf("read %d files: the test would prove little", files)
+	}
+
+	// The guard must catch planted unix.Socket / unix.Connect / aliased unix calls.
+	for desc, sample := range map[string]struct {
+		code        string
+		allowDevice bool
+	}{
+		"unix.Connect in device_linux.go": {
+			code:        `package main; import "golang.org/x/sys/unix"; func f() { _ = unix.Connect(0, nil) }`,
+			allowDevice: true,
+		},
+		"aliased unix.Connect": {
+			code:        `package main; import u "golang.org/x/sys/unix"; func f() { _ = u.Connect(0, nil) }`,
+			allowDevice: true,
+		},
+		"unix.Socket outside device_linux.go": {
+			code:        `package main; import "golang.org/x/sys/unix"; func f() { _, _ = unix.Socket(0, 0, 0) }`,
+			allowDevice: false,
+		},
+		"second unix.Socket in device_linux.go": {
+			code:        `package main; import "golang.org/x/sys/unix"; func f() { _, _ = unix.Socket(0, 0, 0); _, _ = unix.Socket(0, 0, 0) }`,
+			allowDevice: true,
+		},
+	} {
+		file, err := parser.ParseFile(token.NewFileSet(), "x.go", sample.code, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := tunConnectionViolations(file, sample.allowDevice); len(got) == 0 {
+			t.Errorf("the guard missed %s", desc)
+		}
 	}
 }

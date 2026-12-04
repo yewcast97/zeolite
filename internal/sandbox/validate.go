@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -81,6 +85,8 @@ func (c Config) Validate() []FieldError {
 	}
 	if name := strings.TrimSpace(c.Name); name == "" {
 		add(FieldName, "Give the sandbox a name")
+	} else if strings.ContainsFunc(c.Name, unicode.IsControl) {
+		add(FieldName, "The name cannot hold control characters")
 	} else if utf8.RuneCountInString(name) > 64 {
 		add(FieldName, "The name is longer than 64 characters")
 	}
@@ -103,9 +109,9 @@ func (c Config) Validate() []FieldError {
 		named[ifc.Name] = true
 		switch n := ifc.Expectations(); {
 		case n > 1:
-			add(FieldAllowedInterfaces, "%s: select only one exit address rule", ifc.Name)
+			add(FieldAllowedInterfaces, "%s: select only one exit address expectation", ifc.Name)
 		case n == 0:
-			add(FieldAllowedInterfaces, "%s: enter an expected exit address, or select another match rule", ifc.Name)
+			add(FieldAllowedInterfaces, "%s: enter an expected exit address, or select another exit address expectation", ifc.Name)
 		}
 		for _, a := range ifc.ExpectedExitAddresses {
 			if _, err := ParsePublicIPv4(a); err != nil {
@@ -117,7 +123,7 @@ func (c Config) Validate() []FieldError {
 		add(FieldProbeURLs, "Enter a probe URL")
 	}
 	for _, u := range c.Gate.ProbeURLs {
-		if err := checkProbeURL(u); err != nil {
+		if err := CheckProbeURL(u); err != nil {
 			add(FieldProbeURLs, "%q: %s", u, err)
 		}
 	}
@@ -147,16 +153,16 @@ func (c Config) Validate() []FieldError {
 	case "":
 		add(FieldTimezone, "Choose a timezone")
 	case TimezoneAuto:
-		if err := checkProbeURL(c.Clock.TimezoneProbeURL); err != nil {
+		if err := CheckProbeURL(c.Clock.TimezoneProbeURL); err != nil {
 			add(FieldTimezoneProbeURL, "Invalid timezone probe URL: %s", err)
 		}
 	default:
-		if _, err := time.LoadLocation(c.Clock.Timezone); err != nil || c.Clock.Timezone == "Local" {
+		if !ValidTimezone(c.Clock.Timezone) {
 			add(FieldTimezone, "%q is not an IANA timezone name", c.Clock.Timezone)
 		}
 	}
 
-	if c.Resources.CPUs < 0.25 || c.Resources.CPUs > 64 {
+	if !(c.Resources.CPUs >= 0.25 && c.Resources.CPUs <= 64) {
 		add(FieldCPUs, "CPUs must be between 0.25 and 64")
 	}
 	if c.Resources.ShmMB < MinShmMB {
@@ -242,10 +248,10 @@ func ParsePublicIPv4(s string) (netip.Addr, error) {
 // reaches nothing else.
 const ProbePort = "443"
 
-// checkProbeURL checks a URL the gatekeeper fetches, a probe URL or the
+// CheckProbeURL checks a URL a probe fetches, a probe URL or the
 // timezone probe URL: HTTPS on port 443 without credentials, at a public
 // IPv4 address or at a name that could be a public one.
-func checkProbeURL(raw string) error {
+func CheckProbeURL(raw string) error {
 	if raw == "" {
 		return errors.New("enter an https:// URL")
 	}
@@ -276,4 +282,104 @@ func checkProbeURL(raw string) error {
 		return errors.New("the URL's host must be a public name")
 	}
 	return nil
+}
+
+// ValidTimezone reports whether name is a canonical IANA timezone name
+// with exact casing, rejecting wrong-case names on case-insensitive
+// filesystems and special non-zone files such as Local, Factory and
+// posixrules.
+func ValidTimezone(name string) bool {
+	switch name {
+	case "", "Local", "Factory", "posixrules", "localtime":
+		return false
+	case "UTC":
+		return true
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.Contains(name, "//") || strings.Contains(name, "..") || strings.ContainsAny(name, "\\\x00") {
+		return false
+	}
+	if strings.HasPrefix(name, "posix/") || strings.HasPrefix(name, "right/") {
+		return false
+	}
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return false
+	}
+	if _, err := time.LoadLocation(name); err != nil {
+		return false
+	}
+	return exactZoneEntry(name)
+}
+
+var (
+	zoneDirs     = []string{"/usr/share/zoneinfo", "/usr/share/lib/zoneinfo", "/usr/lib/locale/TZ"}
+	zoneDirMu    sync.Mutex
+	zoneDirCache = map[string]map[string]bool{}
+)
+
+func exactZoneEntry(name string) bool {
+	if z := os.Getenv("ZONEINFO"); z != "" {
+		info, err := os.Stat(z)
+		if err != nil {
+			return false
+		}
+		if !info.IsDir() {
+			// A zoneinfo zip archive is already case-sensitive.
+			return true
+		}
+		return exactDirEntry(z, name, false)
+	}
+	for _, root := range zoneDirs {
+		info, err := os.Stat(root)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(name))); err == nil {
+			return exactDirEntry(root, name, true)
+		}
+	}
+	// Loaded from a case-sensitive fallback (such as zoneinfo.zip or embedded tzdata).
+	return true
+}
+
+func exactDirEntry(root, name string, cache bool) bool {
+	dir := root
+	parts := strings.Split(name, "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		entries := readZoneDir(dir, cache)
+		if !entries[part] {
+			return false
+		}
+		if i < len(parts)-1 {
+			dir = filepath.Join(dir, part)
+		}
+	}
+	return true
+}
+
+func readZoneDir(dir string, cache bool) map[string]bool {
+	if cache {
+		zoneDirMu.Lock()
+		entries := zoneDirCache[dir]
+		zoneDirMu.Unlock()
+		if entries != nil {
+			return entries
+		}
+	}
+	list, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	entries := make(map[string]bool, len(list))
+	for _, e := range list {
+		entries[e.Name()] = true
+	}
+	if cache {
+		zoneDirMu.Lock()
+		zoneDirCache[dir] = entries
+		zoneDirMu.Unlock()
+	}
+	return entries
 }

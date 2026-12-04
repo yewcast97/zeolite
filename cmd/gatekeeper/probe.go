@@ -14,12 +14,10 @@ import (
 )
 
 const (
-	// probeInterval is how often each probe URL is asked, and
-	// unansweredInterval how long a probe may go unanswered before each
-	// is asked twice as often: a way out that answers at once is asked
-	// half as often as one that is slow or silent, where the next answer
-	// is the more needed.
-	probeInterval      = 2 * time.Second
+	// unansweredInterval is how long a probe may go unanswered before each
+	// probe URL is asked twice as often: a round spans two of these
+	// intervals while answers are in time, and one while a probe has gone
+	// unanswered that long.
 	unansweredInterval = time.Second
 	// maxSpread is over how many slots, at most, half a round is spread:
 	// with more probe URLs than that, some are asked together.
@@ -29,10 +27,10 @@ const (
 // pace says which probe URLs are asked at each of its slots. The first
 // round of an Interface in use is sent together: what the gate first
 // hears of it, it hears of every probe URL at once. After that a round
-// is spread over probeInterval, one probe URL after another at even
-// distances, so that a change of where the Interface leads is asked
-// about soon, not a whole interval later; and the answers that renew the
-// lease come as evenly.
+// is spread over two unansweredIntervals, one probe URL after another
+// at even distances, so that a change of where the Interface leads is
+// asked about soon, not a whole interval later; and the answers that
+// renew the lease come as evenly.
 //
 // A slot is unansweredInterval divided by the number of probe URLs, and
 // twice that number of slots are a round's time. Each probe URL has one
@@ -122,9 +120,9 @@ func (p *pace) answer(start time.Time) {
 }
 
 // underway are the probes that are on their way: all of one Interface
-// in use. When another is in use, or none, they are ended at once: what
-// they would answer says nothing of it, and a connection that is still
-// being made would go on asking for an Interface that is not there.
+// in use. When another is in use, or none, their context is canceled at
+// once, and probe.Client releases any dial or TLS handshake still under
+// way so nothing keeps asking for an Interface that is no longer in use.
 type underway struct {
 	mu     sync.Mutex
 	iface  string
@@ -134,16 +132,24 @@ type underway struct {
 }
 
 // of returns the context of the probes of an Interface in use, by its
-// name and the count of its changes, and ends those of any other.
+// name and the count of its changes, and ends those of any other. A
+// stale call with an older change count receives an already-canceled
+// context without disturbing the current Interface in use.
 func (u *underway) of(iface string, change uint64) context.Context {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.ctx != nil && change < u.change {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
 	if u.ctx == nil || iface != u.iface || change != u.change {
 		if u.end != nil {
 			u.end()
 		}
 		u.iface, u.change = iface, change
-		u.ctx, u.end = context.WithCancel(context.Background())
+		ctx, end := context.WithCancel(context.Background())
+		u.ctx, u.end = probe.ByInterface(ctx, iface, change), end
 	}
 	return u.ctx
 }
@@ -195,9 +201,19 @@ type prober struct {
 
 // newProber makes a prober whose probes the asker sends.
 func newProber(cfg sandbox.GatekeeperConfig, probes asker) (*prober, error) {
-	p := &prober{urls: cfg.ProbeURLs, expected: map[string]expectation{}, standIns: map[string]bool{}, probes: probes}
+	p := &prober{urls: cfg.ProbeURLs, expected: map[string]expectation{}, probes: probes}
 	if len(p.urls) == 0 {
 		return nil, errors.New("no probe URL")
+	}
+	for _, u := range p.urls {
+		if err := sandbox.CheckProbeURL(u); err != nil {
+			return nil, fmt.Errorf("probe URL %q: %w", u, err)
+		}
+	}
+	if cfg.TimezoneProbeURL != "" {
+		if err := sandbox.CheckProbeURL(cfg.TimezoneProbeURL); err != nil {
+			return nil, fmt.Errorf("timezone probe URL %q: %w", cfg.TimezoneProbeURL, err)
+		}
 	}
 	if len(cfg.AllowedInterfaces) == 0 {
 		return nil, errors.New("no Allowed Interface")
@@ -219,10 +235,8 @@ func newProber(cfg sandbox.GatekeeperConfig, probes asker) (*prober, error) {
 			return nil, fmt.Errorf("%s: it has expected exit addresses, or any, or any but physical, or physical: one of the four", ifc.Name)
 		}
 		p.expected[ifc.Name] = e
-		if ifc.StandInAddresses {
-			p.standIns[ifc.Name] = true
-		}
 	}
+	p.standIns = standInInterfaces(cfg)
 	return p, nil
 }
 
@@ -249,10 +263,11 @@ func (p *prober) ask(ctx context.Context, url, iface string) (probeAnswer, error
 	expected := p.expected[iface]
 	return probeAnswer{
 		exit: addr.String(),
-		// This Mac's physical exit addresses are read over IPv4, as the
-		// sandbox leaves over IPv4 alone: an answer of another family
-		// cannot be held against them, and is not expected.
-		matches: expected.any || expected.addrs[addr] || (expected.butPhysical || expected.onlyPhysical) && addr.Is4(),
+		// An exit address must be public. This Mac's physical exit
+		// addresses are read over IPv4, as the sandbox leaves over IPv4
+		// alone: an answer of another family cannot be held against
+		// them, and is not expected.
+		matches: sandbox.PublicAddress(addr) && (expected.any || expected.addrs[addr] || (expected.butPhysical || expected.onlyPhysical) && addr.Is4()),
 		latency: time.Since(start),
 	}, nil
 }

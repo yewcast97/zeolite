@@ -8,8 +8,9 @@
 // connections in a network stack of its own and makes each again on a
 // socket bound to the Interface in use: the first of the sandbox's
 // Allowed Interfaces that is there, up, and has an address. It dials
-// only public addresses, listens on nothing, resolves no name, and
-// speaks no protocol of its own to anyone.
+// only public addresses, and stand-in addresses by an Interface whose
+// Setup says that names are answered with them, listens on nothing,
+// resolves no name, and speaks no protocol of its own to anyone.
 //
 // The app tells it what to carry on descriptor 3, as JSON lines: first
 // the sandbox's configuration, then each of the gate's judgements. The
@@ -23,8 +24,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"sync"
-	"time"
+	"syscall"
 
 	"zeolite/internal/sandbox"
 )
@@ -35,6 +37,7 @@ func fail(format string, args ...any) {
 }
 
 func main() {
+	signal.Ignore(syscall.SIGPIPE)
 	control := bufio.NewReaderSize(os.NewFile(3, "control"), 64<<10)
 	reports := json.NewEncoder(os.NewFile(4, "reports"))
 
@@ -69,7 +72,7 @@ func main() {
 			}
 			var j sandbox.CarrierJudgement
 			if json.Unmarshal(line, &j) == nil {
-				c.judge(j, time.Now())
+				c.judge(j, c.now())
 			}
 		}
 	}()

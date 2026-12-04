@@ -7,9 +7,11 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io/fs"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -247,6 +249,12 @@ func TestProbesOnTheirWayEndWithTheirInterfaceInUse(t *testing.T) {
 	if back.Err() == nil || other.Err() != nil {
 		t.Fatal("another Interface is in use, and the probes of the one before go on")
 	}
+	// A stale call with an older InterfaceChange gets an already-canceled
+	// context and does not disturb the Interface in use.
+	stale := u.of("en0", 2)
+	if stale.Err() == nil || other.Err() != nil {
+		t.Fatalf("a stale InterfaceChange gave err=%v and disturbed current err=%v", stale.Err(), other.Err())
+	}
 }
 
 func TestRulesetRefuses(t *testing.T) {
@@ -326,19 +334,19 @@ func TestParseCounters(t *testing.T) {
 
 // fakeLease records what the gate orders.
 type fakeLease struct {
-	held bool
-	ttl  time.Duration
-	fail error
+	held     bool
+	leaseFor time.Duration
+	fail     error
 	// failEnd is what ending the lease answers, and ended how often it
 	// was ended.
 	failEnd error
 	ended   int
 	// renewed is how often it was renewed.
 	renewed int
-	// holding is whether a Hold was renewed and not ended since, holdTTL
+	// holding is whether a Hold was renewed and not ended since, holdFor
 	// for how long it last was, and holds how often.
 	holding bool
-	holdTTL time.Duration
+	holdFor time.Duration
 	holds   int
 	// standIns is whether the stand-in addresses are reached, as the
 	// lease was last ended for an Interface in use, and turned how often
@@ -352,11 +360,11 @@ func (f *fakeLease) renew(lease, hold time.Duration) error {
 		return f.fail
 	}
 	if lease > 0 {
-		f.held, f.ttl = true, lease
+		f.held, f.leaseFor = true, lease
 		f.renewed++
 	}
 	if hold > 0 {
-		f.holding, f.holdTTL = true, hold
+		f.holding, f.holdFor = true, hold
 		f.holds++
 	}
 	return nil
@@ -419,8 +427,8 @@ func TestGate(t *testing.T) {
 	start := *now
 	*now = now.Add(800 * time.Millisecond)
 	g.answered(start, 1, matched)
-	if !held.held || held.ttl != sandbox.LeaseDuration-800*time.Millisecond {
-		t.Fatalf("open %v, ttl %v", held.held, held.ttl)
+	if !held.held || held.leaseFor != sandbox.LeaseDuration-800*time.Millisecond {
+		t.Fatalf("open %v, leaseFor %v", held.held, held.leaseFor)
 	}
 	if tel := g.telemetry(); !tel.Open || tel.ExitAddress != "203.0.113.7" || tel.LockReason != "" || tel.ProbeLatency != matched.latency {
 		t.Errorf("telemetry %+v", tel)
@@ -514,8 +522,8 @@ func TestGateLetsTheLeaseRunOutWhenNothingAnswers(t *testing.T) {
 	*now = sent.Add(6500 * time.Millisecond)
 	g.heartbeat(beat(true))
 	g.answered(slow, 1, matched)
-	if want := 2500 * time.Millisecond; !held.held || held.ttl != want || !g.telemetry().Open {
-		t.Fatalf("a slow answer: held %v for %v, want %v", held.held, held.ttl, want)
+	if want := 2500 * time.Millisecond; !held.held || held.leaseFor != want || !g.telemetry().Open {
+		t.Fatalf("a slow answer: held %v for %v, want %v", held.held, held.leaseFor, want)
 	}
 
 	// The heartbeats stop under an open gate, and nothing answers: the
@@ -540,14 +548,14 @@ func TestGateRenewsToTheLatestProbeAnswered(t *testing.T) {
 
 	fastest := probeAnswer{exit: "203.0.113.7", matches: true, latency: 200 * time.Millisecond}
 	g.answered(second, 1, fastest)
-	if want := sandbox.LeaseDuration - 200*time.Millisecond; held.renewed != 1 || held.ttl != want {
-		t.Fatalf("the first answer renewed the lease %d times, for %v, want once for %v", held.renewed, held.ttl, want)
+	if want := sandbox.LeaseDuration - 200*time.Millisecond; held.renewed != 1 || held.leaseFor != want {
+		t.Fatalf("the first answer renewed the lease %d times, for %v, want once for %v", held.renewed, held.leaseFor, want)
 	}
 	*now = now.Add(300 * time.Millisecond)
 	g.answered(second, 1, matched) // another probe URL, the same round
 	g.answered(first, 1, matched)  // the round before, late
-	if held.renewed != 1 || held.ttl != sandbox.LeaseDuration-200*time.Millisecond {
-		t.Errorf("answers with nothing to add renewed the lease %d more times, to %v", held.renewed-1, held.ttl)
+	if held.renewed != 1 || held.leaseFor != sandbox.LeaseDuration-200*time.Millisecond {
+		t.Errorf("answers with nothing to add renewed the lease %d more times, to %v", held.renewed-1, held.leaseFor)
 	}
 	// What is shown is the first answer to the latest probe answered.
 	if tel := g.telemetry(); tel.ProbeLatency != fastest.latency || !tel.Open {
@@ -556,8 +564,8 @@ func TestGateRenewsToTheLatestProbeAnswered(t *testing.T) {
 	// The next round's first answer renews it.
 	*now = second.Add(time.Second + 50*time.Millisecond)
 	g.answered(second.Add(time.Second), 1, matched)
-	if held.renewed != 2 || held.ttl != sandbox.LeaseDuration-50*time.Millisecond {
-		t.Errorf("the next round renewed the lease %d times, to %v", held.renewed-1, held.ttl)
+	if held.renewed != 2 || held.leaseFor != sandbox.LeaseDuration-50*time.Millisecond {
+		t.Errorf("the next round renewed the lease %d times, to %v", held.renewed-1, held.leaseFor)
 	}
 }
 
@@ -666,13 +674,14 @@ func TestGateLocksOnAnAddressThatIsNotExpected(t *testing.T) {
 // The next round is sent two seconds after one that was answered, and a
 // second after one that nothing has answered yet.
 func TestPace(t *testing.T) {
-	if unansweredInterval != tick || probeInterval != 2*unansweredInterval {
-		t.Fatalf("a round's time is two of the intervals after which an answer is late, and that one a tick of %v: they are %v and %v", tick, probeInterval, unansweredInterval)
+	roundInterval := 2 * unansweredInterval
+	if unansweredInterval != reportInterval {
+		t.Fatalf("the interval after which an answer is late is %v, want %v", unansweredInterval, reportInterval)
 	}
 	// Two rounds lost after a probe that was answered leave a third the
 	// time to be answered before that one's lease runs out.
-	if probeInterval+2*unansweredInterval >= sandbox.LeaseDuration {
-		t.Fatalf("a round every %v, and every %v while unanswered, does not survive two lost rounds in a lease of %v", probeInterval, unansweredInterval, sandbox.LeaseDuration)
+	if roundInterval+2*unansweredInterval >= sandbox.LeaseDuration {
+		t.Fatalf("a round every %v, and every %v while unanswered, does not survive two lost rounds in a lease of %v", roundInterval, unansweredInterval, sandbox.LeaseDuration)
 	}
 
 	// run asks a pace at each of so many slots, a little early or late
@@ -878,6 +887,10 @@ func TestProbe(t *testing.T) {
 func TestProberRefusesAConfigItCannotJudge(t *testing.T) {
 	for what, change := range map[string]func(*sandbox.GatekeeperConfig){
 		"no probe URL":             func(c *sandbox.GatekeeperConfig) { c.ProbeURLs = nil },
+		"plain HTTP probe URL":     func(c *sandbox.GatekeeperConfig) { c.ProbeURLs = []string{"http://probe.example.com:443/ip"} },
+		"private probe URL":        func(c *sandbox.GatekeeperConfig) { c.ProbeURLs = []string{"https://10.0.0.1/ip"} },
+		"non-443 probe URL":        func(c *sandbox.GatekeeperConfig) { c.ProbeURLs = []string{"https://probe.example.com:8443/ip"} },
+		"plain HTTP timezone URL":  func(c *sandbox.GatekeeperConfig) { c.TimezoneProbeURL = "http://probe.example.com:443/timezone" },
 		"no Allowed Interface":     func(c *sandbox.GatekeeperConfig) { c.AllowedInterfaces = nil },
 		"no expected exit address": func(c *sandbox.GatekeeperConfig) { c.AllowedInterfaces[0].ExpectedExitAddresses = nil },
 		"an address and any":       func(c *sandbox.GatekeeperConfig) { c.AllowedInterfaces[0].AnyExitAddress = true },
@@ -939,18 +952,23 @@ func TestTheGatekeeperListensOnNothing(t *testing.T) {
 	files, selectors := 0, 0
 	// Its own package, and the one that makes its probe's request.
 	for _, dir := range []string{".", "../../internal/probe"} {
-		pkgs, err := parser.ParseDir(fset, dir, func(info fs.FileInfo) bool { return !strings.HasSuffix(info.Name(), "_test.go") }, 0)
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, pkg := range pkgs {
-			for _, file := range pkg.Files {
-				files++
-				found, n := listens(file)
-				selectors += n
-				for _, sel := range found {
-					t.Errorf("%s: the gatekeeper uses %s", fset.Position(sel.Pos()), sel.Sel.Name)
-				}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+				continue
+			}
+			file, err := parser.ParseFile(fset, filepath.Join(dir, e.Name()), nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files++
+			found, n := listens(file)
+			selectors += n
+			for _, sel := range found {
+				t.Errorf("%s: the gatekeeper uses %s", fset.Position(sel.Pos()), sel.Sel.Name)
 			}
 		}
 	}
@@ -1114,6 +1132,16 @@ func TestTheProbeIsJudgedByTheInterfaceInUse(t *testing.T) {
 			t.Errorf("by %q an answer over IPv6 is judged %+v (%v), want it expected: %v", iface, got, err, want)
 		}
 	}
+	// A non-public address is never expected, even under AnyExitAddress or
+	// AnyExitAddressButPhysical.
+	for _, nonPublic := range []string{"10.0.0.1", "127.0.0.1", "192.168.1.1", "198.18.0.1", "::1", "fe80::1", "fd00::1"} {
+		a[probeURL] = nonPublic
+		for _, iface := range []string{"en7", "utun9", "en5", "en0"} {
+			if got, err := p.ask(ctx, p.urls[0], iface); err != nil || got.matches {
+				t.Errorf("by %q a non-public answer %s is judged %+v (%v), want matches=false", iface, nonPublic, got, err)
+			}
+		}
+	}
 }
 
 // tunnel is the Interface of the tests below, which expects any exit
@@ -1177,7 +1205,7 @@ func TestGateIsLockedWhileThisMacsPhysicalExitAddressesAreNotKnown(t *testing.T)
 	}
 
 	// Not known any more, under an open gate: locked by that heartbeat,
-	// before the next tick, and said at once.
+	// before the next report, and said at once.
 	ended, before := held.ended, told
 	unknown := tunnelBeat()
 	unknown.PhysicalExitKnown = false
@@ -1371,7 +1399,7 @@ func TestGateLocksWhenTheAddressItIsOpenOnBecomesPhysical(t *testing.T) {
 // this Mac's physical exit addresses are taken only once a change of the
 // Interface in use is settled.
 func TestTheOrderOfTheReasonsWithThisMacsPhysicalExitAddresses(t *testing.T) {
-	g, held, now := tunnelGate()
+	g, _, now := tunnelGate()
 	unknown := sandbox.Heartbeat{HostConditionsMet: true, Interface: tunnel, InterfaceChange: 1}
 
 	// A mismatch and unknown: unknown is said.
@@ -1413,7 +1441,7 @@ func TestTheOrderOfTheReasonsWithThisMacsPhysicalExitAddresses(t *testing.T) {
 	// end: the gate takes no note of the change, nor of the physical
 	// exit addresses that came with it, which are those beside the new
 	// one.
-	g, held, now = tunnelGate()
+	g, held, now := tunnelGate()
 	g.heartbeat(tunnelBeat("203.0.113.7"))
 	g.answered(*now, 1, byTunnel)
 	held.failEnd = errors.New("nft: busy")
@@ -1734,5 +1762,234 @@ func TestAProbeReachesStandInAddressesOnlyByTheInterfaceThatAnswersWithThem(t *t
 	want := probeURL + " true\n" + timezoneURL + " true\n" + probeURL + " false\n" + timezoneURL + " false\n" + probeURL + " false\n" + timezoneURL + " false\n"
 	if a[reachedStandIns] != want {
 		t.Errorf("the probes by utun4, en0 and an Interface the config does not name said:\n%swant:\n%s", a[reachedStandIns], want)
+	}
+}
+
+// The timezone of the exit address is read only while the gate is open
+// on the Interface in use, canceled and discarded if the Interface in
+// use changes before the answer arrives, retried if the report queue
+// drops it, and backed off after an error.
+func TestTimezoneIsReadOnlyWhileTheGateIsOpenOnThatInterface(t *testing.T) {
+	if mayAskTimezone(sandbox.GateTelemetry{
+		Open:            false,
+		LockReason:      sandbox.LockExitAddressMismatch,
+		ExitAddress:     "198.51.100.9",
+		Interface:       "utun4",
+		InterfaceChange: 1,
+	}, "utun4", 1) {
+		t.Fatal("a locked gate with a mismatching exit address must not ask for the timezone")
+	}
+
+	var mu sync.Mutex
+	tel := sandbox.GateTelemetry{
+		Open:            false,
+		LockReason:      sandbox.LockExitAddressMismatch,
+		ExitAddress:     "198.51.100.9",
+		Interface:       "utun4",
+		InterfaceChange: 1,
+	}
+	now := time.Unix(1000, 0)
+	asked := 0
+	var askFn func(context.Context, string, string) (string, error)
+	sendOK := true
+	var sent []sandbox.GateReport
+	var logged []error
+
+	tr := &timezoneReader{
+		url:       timezoneURL,
+		hash:      "abc",
+		telemetry: func() sandbox.GateTelemetry { mu.Lock(); defer mu.Unlock(); return tel },
+		ask: func(ctx context.Context, url, iface string) (string, error) {
+			mu.Lock()
+			asked++
+			fn := askFn
+			mu.Unlock()
+			return fn(ctx, url, iface)
+		},
+		send: func(rep sandbox.GateReport) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			if !sendOK {
+				return false
+			}
+			sent = append(sent, rep)
+			return true
+		},
+		failed: func(err error) {
+			mu.Lock()
+			logged = append(logged, err)
+			mu.Unlock()
+		},
+		now: func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+	}
+	waitIdle := func() {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			tr.mu.Lock()
+			asking := tr.asking
+			tr.mu.Unlock()
+			if !asking {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timezone probe stayed active")
+			}
+		}
+	}
+
+	var u underway
+	of1 := u.of("utun4", 1)
+	if tr.maybeAsk(of1, "utun4", 1) {
+		t.Fatal("asked timezone while gate was locked on mismatch")
+	}
+
+	// Open the gate, but fail the first probe: verify backoff prevents
+	// immediate retry, and succeeds once backoff elapses.
+	mu.Lock()
+	tel.Open = true
+	tel.LockReason = ""
+	askFn = func(context.Context, string, string) (string, error) {
+		return "", errors.New("temporary failure")
+	}
+	mu.Unlock()
+	if !tr.maybeAsk(of1, "utun4", 1) {
+		t.Fatal("did not ask timezone when gate opened")
+	}
+	waitIdle()
+	if tr.maybeAsk(of1, "utun4", 1) {
+		t.Fatal("retried immediately despite error backoff")
+	}
+
+	// Advance past backoff, start a request, then switch InterfaceChange
+	// before it answers: the late answer must not be reported.
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	mu.Lock()
+	now = now.Add(timezoneRetryMin)
+	askFn = func(ctx context.Context, _, _ string) (string, error) {
+		started <- ctx
+		<-release
+		return "Europe/Berlin", nil
+	}
+	mu.Unlock()
+	if !tr.maybeAsk(of1, "utun4", 1) {
+		t.Fatal("did not ask timezone after backoff elapsed")
+	}
+	reqCtx := <-started
+	of2 := u.of("en0", 2)
+	select {
+	case <-reqCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timezone request context was not canceled on interface change")
+	}
+	mu.Lock()
+	tel.Interface = "en0"
+	tel.InterfaceChange = 2
+	mu.Unlock()
+	close(release)
+	waitIdle()
+	mu.Lock()
+	if len(sent) != 0 {
+		t.Fatalf("reported stale timezone across interface change: %+v", sent)
+	}
+	// If reports.send drops the ready line, timezoneKnown must remain false so it retries.
+	sendOK = false
+	askFn = func(context.Context, string, string) (string, error) { return "America/New_York", nil }
+	mu.Unlock()
+	if !tr.maybeAsk(of2, "en0", 2) {
+		t.Fatal("did not ask timezone on new interface")
+	}
+	waitIdle()
+	mu.Lock()
+	sendOK = true
+	mu.Unlock()
+	if !tr.maybeAsk(of2, "en0", 2) {
+		t.Fatal("did not retry timezone after dropped send")
+	}
+	waitIdle()
+	mu.Lock()
+	gotSent := append([]sandbox.GateReport(nil), sent...)
+	gotLogged := len(logged)
+	mu.Unlock()
+	if len(gotSent) != 1 || gotSent[0].Ready == nil || gotSent[0].Ready.Timezone != "America/New_York" {
+		t.Fatalf("sent reports = %+v, want one Ready with America/New_York", gotSent)
+	}
+	if tr.maybeAsk(of2, "en0", 2) {
+		t.Error("asked timezone again after it was sent")
+	}
+	if gotLogged != 1 {
+		t.Errorf("logged %d errors, want 1", gotLogged)
+	}
+}
+
+// endForScript ends the lease (and Hold, where present) and updates the
+// stand-in set in the same nftables transaction.
+func TestEndForScript(t *testing.T) {
+	tests := []struct {
+		hold, hasStandIns, standIns bool
+		want                        string
+	}{
+		{false, false, false, "flush set inet zeolite open\n"},
+		{false, false, true, "flush set inet zeolite open\n"},
+		{true, false, true, "flush set inet zeolite open\nflush set inet zeolite held\n"},
+		{false, true, false, "flush set inet zeolite open\nflush set inet zeolite standin\n"},
+		{false, true, true, "flush set inet zeolite open\nflush set inet zeolite standin\nadd element inet zeolite standin { 198.18.0.0/15 }\n"},
+		{true, true, false, "flush set inet zeolite open\nflush set inet zeolite held\nflush set inet zeolite standin\n"},
+		{true, true, true, "flush set inet zeolite open\nflush set inet zeolite held\nflush set inet zeolite standin\nadd element inet zeolite standin { 198.18.0.0/15 }\n"},
+	}
+	for _, tt := range tests {
+		if got := endForScript(tt.hold, tt.hasStandIns, tt.standIns); got != tt.want {
+			t.Errorf("endForScript(%v, %v, %v) = %q, want %q", tt.hold, tt.hasStandIns, tt.standIns, got, tt.want)
+		}
+	}
+}
+
+func TestLeaseMillisRoundsSubMillisecondUp(t *testing.T) {
+	for d, want := range map[time.Duration]int64{
+		-time.Millisecond:       0,
+		0:                       0,
+		time.Nanosecond:         1,
+		500 * time.Microsecond:  1,
+		time.Millisecond:        1,
+		1500 * time.Microsecond: 1,
+		2500 * time.Millisecond: 2500,
+	} {
+		if got := leaseMillis(d); got != want {
+			t.Errorf("leaseMillis(%v) = %d, want %d", d, got, want)
+		}
+	}
+}
+
+func TestVerifyRulesetRejectsEmptyHashAndMismatch(t *testing.T) {
+	listing := `table inet zeolite {
+	chain gate_output { type filter hook output priority 0; policy drop; }
+	chain gate_input { type filter hook input priority 0; policy drop; }
+	chain gate_forward { type filter hook forward priority 0; policy drop; }
+}`
+	wantHash := hashListing(listing)
+	if hash, problems := verifyRuleset(state{RulesetHash: wantHash}, nil, listing, nil); hash != wantHash || len(problems) != 0 {
+		t.Fatalf("valid listing gave hash=%q problems=%v", hash, problems)
+	}
+	if _, problems := verifyRuleset(state{RulesetHash: ""}, nil, listing, nil); len(problems) == 0 {
+		t.Error("empty recorded RulesetHash passed verifyRuleset")
+	}
+	if _, problems := verifyRuleset(state{RulesetHash: "deadbeef"}, nil, listing, nil); len(problems) == 0 {
+		t.Error("mismatched RulesetHash passed verifyRuleset")
+	}
+}
+
+// Kernel error reporting runs after releasing g.mu, so failed callbacks
+// never block or deadlock the gate.
+func TestGateReportsKernelErrorsOutsideLock(t *testing.T) {
+	l := &fakeLease{failEnd: errors.New("nft failed")}
+	var g *gate
+	called := 0
+	g = newGate(l, func(err error) {
+		called++
+		_ = g.telemetry()
+	})
+	g.heartbeat(sandbox.Heartbeat{HostConditionsMet: true, Interface: "en0", InterfaceChange: 1})
+	if called == 0 {
+		t.Fatal("failed callback was not invoked")
 	}
 }

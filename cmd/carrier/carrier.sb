@@ -15,12 +15,16 @@
 (deny default)
 ; The Carrier itself is what runs, and nothing else.
 (allow process-exec (literal (param "CARRIER")))
+(deny process-info*)
+(allow process-info* (target self))
 (allow file-read* (literal (param "CARRIER")))
 ; What any program of this Mac is loaded from, and nothing of the user's.
-(allow file-read* (literal "/") (subpath "/usr/lib") (subpath "/System"))
-(allow file-read-metadata)
-; Which interfaces this Mac has.
-(allow sysctl-read)
+(allow file-read* file-test-existence file-map-executable (literal "/") (subpath "/usr/lib") (subpath "/System"))
+(deny file-read* file-test-existence file-map-executable (subpath "/System/Volumes"))
+(allow file-read* file-test-existence file-map-executable (subpath "/System/Volumes/Preboot/Cryptexes"))
+(allow file-read-metadata file-test-existence (literal "/System/Volumes") (literal "/System/Volumes/Preboot") (literal "/usr") (path-ancestors (param "CARRIER")))
+; What the Go runtime needs of the kernel, and which interfaces this Mac has.
+(allow sysctl-read (sysctl-name "hw.ncpu" "hw.activecpu" "hw.physicalcpu" "hw.physicalcpu_max" "hw.logicalcpu" "hw.logicalcpu_max" "hw.memsize" "hw.pagesize" "hw.pagesize_compat" "hw.cputype" "hw.cpusubtype" "hw.cpufamily" "hw.cpu64bit_capable" "hw.byteorder" "hw.cachelinesize" "hw.l1icachesize" "hw.l1dcachesize" "hw.l2cachesize" "hw.l3cachesize" "hw.machine" "hw.model" "hw.targettype" "hw.nperflevels" "kern.osrelease" "kern.ostype" "kern.osversion" "kern.osproductversion" "kern.osproductversioncompat" "kern.version" "kern.maxfilesperproc" "kern.usrstack64" "kern.secure_kernel" "sysctl.proc_translated") (sysctl-name-prefix "hw.optional.") (sysctl-name-prefix "hw.perflevel") (sysctl-name-prefix "machdep.cpu.") (sysctl-name-prefix "net.routetable."))
 ; Connections out, to anywhere but this Mac itself: "localhost" is every
 ; address this Mac has, not 127.0.0.1 alone.
 (allow network-outbound (remote ip "*:*"))

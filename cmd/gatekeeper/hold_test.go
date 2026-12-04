@@ -120,8 +120,8 @@ func TestGateKeepsAHoldWhenNothingAnswers(t *testing.T) {
 	sent := *now
 	*now = sent.Add(300 * time.Millisecond)
 	g.answered(sent, 1, matched)
-	if kernel.ttl != holdLease || kernel.holdTTL != sandbox.HoldDuration-300*time.Millisecond || leaseDue != kernel.ttl || holdDue != kernel.holdTTL {
-		t.Fatalf("lease for %v, due in %v; Hold for %v, due in %v", kernel.ttl, leaseDue, kernel.holdTTL, holdDue)
+	if kernel.leaseFor != holdLease || kernel.holdFor != sandbox.HoldDuration-300*time.Millisecond || leaseDue != kernel.leaseFor || holdDue != kernel.holdFor {
+		t.Fatalf("lease for %v, due in %v; Hold for %v, due in %v", kernel.leaseFor, leaseDue, kernel.holdFor, holdDue)
 	}
 	// Open: the gate is not held, it is open.
 	if tel := g.telemetry(); !tel.Open || tel.Held {
@@ -178,8 +178,8 @@ func TestALateAnswerRenewsTheHoldAlone(t *testing.T) {
 	slow := sent.Add(3 * time.Second)
 	at(g, now, sent.Add(9*time.Second), beat(true))
 	g.answered(slow, 1, matched)
-	if tel := g.telemetry(); tel.Open || !tel.Held || kernel.renewed != renewed || kernel.holds != holds+1 || kernel.holdTTL != sandbox.HoldDuration-6*time.Second {
-		t.Fatalf("a late answer: telemetry %+v, lease renewed %d times, Hold %d times for %v", tel, kernel.renewed-renewed, kernel.holds-holds, kernel.holdTTL)
+	if tel := g.telemetry(); tel.Open || !tel.Held || kernel.renewed != renewed || kernel.holds != holds+1 || kernel.holdFor != sandbox.HoldDuration-6*time.Second {
+		t.Fatalf("a late answer: telemetry %+v, lease renewed %d times, Hold %d times for %v", tel, kernel.renewed-renewed, kernel.holds-holds, kernel.holdFor)
 	}
 	if tel := g.telemetry(); tel.ProbeLatency != matched.latency || tel.ExitAddress != matched.exit {
 		t.Errorf("a late answer is shown as %+v", tel)
@@ -210,8 +210,8 @@ func TestALateAnswerRenewsTheHoldAlone(t *testing.T) {
 	fresh := *now
 	*now = now.Add(time.Second)
 	g.answered(fresh, 1, matched)
-	if tel := g.telemetry(); !tel.Open || tel.Held || kernel.ttl != holdLease || kernel.holdTTL != sandbox.HoldDuration-time.Second {
-		t.Fatalf("an answer in time: telemetry %+v, lease for %v, Hold for %v", tel, kernel.ttl, kernel.holdTTL)
+	if tel := g.telemetry(); !tel.Open || tel.Held || kernel.leaseFor != holdLease || kernel.holdFor != sandbox.HoldDuration-time.Second {
+		t.Fatalf("an answer in time: telemetry %+v, lease for %v, Hold for %v", tel, kernel.leaseFor, kernel.holdFor)
 	}
 }
 
@@ -321,8 +321,8 @@ func TestALateAnswerThatIsNotExpectedEndsTheHold(t *testing.T) {
 		t.Fatal("an answer to a probe sent before the one that was not expected renewed the Hold")
 	}
 	g.answered(sent.Add(1500*time.Millisecond), 1, matched)
-	if tel := g.telemetry(); kernel.holds != holds+1 || !tel.Held || tel.Open || kernel.holdTTL != sandbox.HoldDuration-5500*time.Millisecond {
-		t.Fatalf("an answer to a later probe: Hold renewed %d times for %v, telemetry %+v", kernel.holds-holds, kernel.holdTTL, tel)
+	if tel := g.telemetry(); kernel.holds != holds+1 || !tel.Held || tel.Open || kernel.holdFor != sandbox.HoldDuration-5500*time.Millisecond {
+		t.Fatalf("an answer to a later probe: Hold renewed %d times for %v, telemetry %+v", kernel.holds-holds, kernel.holdFor, tel)
 	}
 }
 
@@ -400,8 +400,8 @@ func TestTheLeaseUnderAHoldIsCountedFromTheAnswer(t *testing.T) {
 		sent := *now
 		at(g, now, sent.Add(c.took), beat(true))
 		g.answered(sent, 1, matched)
-		if tel := g.telemetry(); !tel.Open || kernel.ttl != c.lease || tel.LeaseFor != c.lease {
-			t.Errorf("an answer that took %v: telemetry %+v, lease for %v, want %v", c.took, tel, kernel.ttl, c.lease)
+		if tel := g.telemetry(); !tel.Open || kernel.leaseFor != c.lease || tel.LeaseFor != c.lease {
+			t.Errorf("an answer that took %v: telemetry %+v, lease for %v, want %v", c.took, tel, kernel.leaseFor, c.lease)
 		}
 		// The same answer at a gate that keeps none.
 		plain, plainKernel, plainNow := testGate()
@@ -409,8 +409,8 @@ func TestTheLeaseUnderAHoldIsCountedFromTheAnswer(t *testing.T) {
 		sent = *plainNow
 		at(plain, plainNow, sent.Add(c.took), beat(true))
 		plain.answered(sent, 1, matched)
-		if tel := plain.telemetry(); !tel.Open || plainKernel.ttl != c.plain {
-			t.Errorf("at a gate that keeps no Hold, an answer that took %v: telemetry %+v, lease for %v, want %v", c.took, tel, plainKernel.ttl, c.plain)
+		if tel := plain.telemetry(); !tel.Open || plainKernel.leaseFor != c.plain {
+			t.Errorf("at a gate that keeps no Hold, an answer that took %v: telemetry %+v, lease for %v, want %v", c.took, tel, plainKernel.leaseFor, c.plain)
 		}
 	}
 
@@ -424,8 +424,8 @@ func TestTheLeaseUnderAHoldIsCountedFromTheAnswer(t *testing.T) {
 	renewed := kernel.renewed
 	*now = sent.Add(1200 * time.Millisecond)
 	g.answered(sent, 1, matched)
-	if kernel.renewed != renewed+1 || kernel.ttl != holdLease {
-		t.Errorf("an answer to an earlier probe, 200ms later: lease renewed %d times, for %v", kernel.renewed-renewed, kernel.ttl)
+	if kernel.renewed != renewed+1 || kernel.leaseFor != holdLease {
+		t.Errorf("an answer to an earlier probe, 200ms later: lease renewed %d times, for %v", kernel.renewed-renewed, kernel.leaseFor)
 	}
 
 	// An answer that is not expected, older than the lease lasts from an
@@ -466,5 +466,35 @@ func TestTheLeaseUnderAHoldIsCountedFromTheAnswer(t *testing.T) {
 	g.lapse()
 	if tel := g.telemetry(); tel.Open || tel.Held || tel.LockReason != sandbox.LockHeartbeatLost {
 		t.Errorf("with a heartbeat older than a lease lasts the gate says %+v", tel)
+	}
+}
+
+// At an open gate that keeps a Hold, an address answered more than a
+// lease ago that turns out to be this Mac's physical exit address does
+// not overwrite the exit address the open gate shows.
+func TestAStaleRejudgedAnswerDoesNotOverwriteAnOpenGatesExit(t *testing.T) {
+	l := &fakeLease{}
+	now := time.Unix(1000, 0)
+	g := newGate(l, func(error) {})
+	g.now = func() time.Time { return now }
+	g.hold, g.answerDue = true, 666*time.Millisecond
+	g.butPhysical = map[string]bool{"utun4": true}
+	beat := func(physical ...string) sandbox.Heartbeat {
+		return sandbox.Heartbeat{HostConditionsMet: true, Interface: "utun4", InterfaceChange: 1, PhysicalExitAddresses: physical, PhysicalExitKnown: true}
+	}
+	g.heartbeat(beat())
+	t0 := now
+	g.answered(t0, 1, probeAnswer{exit: "198.51.100.9", matches: true})
+	// Later probes are answered with another address of the tunnel's.
+	for i := 1; i <= 10; i++ {
+		now = t0.Add(time.Duration(i) * 700 * time.Millisecond)
+		g.heartbeat(beat())
+		g.answered(now, 1, probeAnswer{exit: "192.0.2.44", matches: true})
+	}
+	before := g.telemetry()
+	g.heartbeat(beat("198.51.100.9")) // the first address is physical after all, 7s after its probe
+	after := g.telemetry()
+	if after.Open && after.ExitAddress != before.ExitAddress {
+		t.Errorf("the gate is open on %s and shows %s", before.ExitAddress, after.ExitAddress)
 	}
 }

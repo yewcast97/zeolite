@@ -29,7 +29,7 @@ func probeControl() func(network, address string, c syscall.RawConn) error {
 			}
 			for range 16 {
 				port := sandbox.ProbeSourcePortFirst + int(nextSourcePort.Add(1)%ports)
-				sockErr = syscall.Bind(int(fd), &syscall.SockaddrInet4{Port: port})
+				sockErr = syscall.Bind(int(fd), &syscall.SockaddrInet4{Port: port, Addr: sandbox.SandboxAddress.As4()})
 				if !errors.Is(sockErr, syscall.EADDRINUSE) {
 					return
 				}

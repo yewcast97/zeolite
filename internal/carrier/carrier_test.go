@@ -12,8 +12,12 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 
 	"zeolite/internal/sandbox"
 )
@@ -43,10 +47,21 @@ func probe(port, file string) {
 	}
 	_, err := os.ReadFile(file)
 	say("reading a file of the user's", err)
+	_, err = os.ReadFile("/System/Volumes/Data" + file)
+	say("reading a file of the user's via /System/Volumes/Data", err)
+	_, err = os.ReadDir("/System/Volumes/Data")
+	say("listing /System/Volumes/Data", err)
+	_, err = os.ReadDir("/System/Volumes/Preboot")
+	say("listing /System/Volumes/Preboot", err)
+	_, err = os.Stat(file)
+	say("reading metadata of a file of the user's", err)
 	_, err = os.ReadDir(filepath.Dir(file))
 	say("listing a folder of the user's", err)
 	say("writing a file", os.WriteFile(file+".written", []byte("x"), 0o600))
 	say("deleting a file", os.Remove(file))
+	_, err = unix.Sysctl("kern.hostname")
+	say("reading this Mac's name", err)
+	say("reading info of another process", probeProcessInfo(os.Getppid()))
 	say("running a program", exec.Command("/bin/ls", "/").Run())
 	_, err = net.Listen("tcp4", "127.0.0.1:0")
 	say("listening on loopback", err)
@@ -64,7 +79,7 @@ func probe(port, file string) {
 			say("connecting to one of this Mac's own addresses", err)
 		}
 	}
-	_, err = net.LookupHost("localhost.example.invalid")
+	_, err = net.LookupHost("localhost")
 	say("resolving a name", err)
 	// What it was started with is its to use: its streams, and the two
 	// descriptors the app hands it.
@@ -74,6 +89,24 @@ func probe(port, file string) {
 	if err == nil && err2 == nil {
 		fmt.Fprintf(os.NewFile(4, "reports"), "heard on 3: %s", control)
 	}
+}
+
+// probeProcessInfo tries to read process metadata for pid via proc_info.
+func probeProcessInfo(pid int) error {
+	const (
+		procInfoCallPidInfo = 2
+		procPidBsdInfo      = 3
+	)
+	var buf [256]byte
+	//lint:ignore SA1019 direct proc_info probe for Carrier Wall test
+	n, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, procInfoCallPidInfo, uintptr(pid), procPidBsdInfo, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if errno != 0 {
+		return errno
+	}
+	if n == 0 {
+		return os.ErrNotExist
+	}
+	return nil
 }
 
 // The Carrier Wall refuses what a Carrier has no business doing: files,
@@ -91,6 +124,10 @@ func TestTheCarrierWallRefusesEverythingButConnectionsOut(t *testing.T) {
 	// to try.
 	file := filepath.Join(t.TempDir(), "precious.txt")
 	if err := os.WriteFile(file, []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err = filepath.EvalSymlinks(file)
+	if err != nil {
 		t.Fatal(err)
 	}
 	listener, err := net.Listen("tcp4", "0.0.0.0:0")
@@ -165,8 +202,19 @@ func TestTheCarrierWallRefusesEverythingButConnectionsOut(t *testing.T) {
 	plain.Env = cmd.Env
 	plain.Stdin = strings.NewReader("\n")
 	out, _ = plain.CombinedOutput()
-	if n := strings.Count(string(out), ": ALLOWED"); n < 6 {
-		t.Errorf("without the wall the probe was allowed %d things: it tries too little\n%s", n, out)
+	for _, want := range []string{
+		"probe: reading a file of the user's: ALLOWED",
+		"probe: reading a file of the user's via /System/Volumes/Data: ALLOWED",
+		"probe: listing /System/Volumes/Data: ALLOWED",
+		"probe: listing /System/Volumes/Preboot: ALLOWED",
+		"probe: reading metadata of a file of the user's: ALLOWED",
+		"probe: reading this Mac's name: ALLOWED",
+		"probe: reading info of another process: ALLOWED",
+		"probe: resolving a name: ALLOWED",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("without the wall the control did not show %q:\n%s", want, out)
+		}
 	}
 }
 
@@ -362,5 +410,267 @@ func TestACarrierThatDiesEndsItsPacketStream(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("a Carrier with a configuration it cannot take went on")
+	}
+}
+
+// Calling Judge immediately after Start returns still delivers
+// CarrierConfig as line 1 on the control pipe (never racing ahead of it).
+func TestJudgeRightAfterStartStillDeliversConfigFirst(t *testing.T) {
+	program, err := Install(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 8 {
+		st := newStream()
+		reports := make(chan sandbox.CarrierReport, 8)
+		ended := make(chan error, 1)
+		var mu sync.Mutex
+		var said []string
+		c, err := program.Start(
+			sandbox.CarrierConfig{AllowedInterfaces: []string{"lo0"}, Resolver: "1.1.1.1"},
+			st,
+			Events{
+				Report: func(r sandbox.CarrierReport) { reports <- r },
+				Said: func(line string) {
+					mu.Lock()
+					said = append(said, line)
+					mu.Unlock()
+				},
+				Ended: func(err error) { ended <- err },
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Immediately hammer Judge concurrently with startup.
+		for i := range 20 {
+			c.Judge(sandbox.CarrierJudgement{
+				Open:            i%2 == 0,
+				LeaseFor:        sandbox.LeaseDuration,
+				Interface:       "lo0",
+				InterfaceChange: 1,
+			})
+		}
+		select {
+		case r := <-reports:
+			if r != (sandbox.CarrierReport{Interface: "lo0", InterfaceChange: 1}) {
+				c.Stop()
+				t.Fatalf("unexpected report %+v", r)
+			}
+		case err := <-ended:
+			mu.Lock()
+			msg := strings.Join(said, "\n")
+			mu.Unlock()
+			t.Fatalf("Carrier crashed on early Judge: %v\n%s", err, msg)
+		case <-time.After(5 * time.Second):
+			c.Stop()
+			t.Fatal("Carrier reported no Interface in use")
+		}
+		c.Stop()
+	}
+}
+
+// A Carrier that stops reading its control pipe and ignores EOF does
+// not block Judge() or deadlock Stop(): Stop() kills it after its grace
+// period.
+func TestAStuckCarrierDoesNotBlockJudgeOrStop(t *testing.T) {
+	controlRead, controlWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controlRead.Close()
+	reportsRead, reportsWrite, err := os.Pipe()
+	if err != nil {
+		controlWrite.Close()
+		t.Fatal(err)
+	}
+	// A child process that never reads fd 3 (control) and ignores EOF.
+	cmd := exec.Command("/bin/sleep", "30")
+	cmd.ExtraFiles = []*os.File{controlRead, reportsWrite}
+	toCarrier, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromCarrier, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	said, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	controlRead.Close()
+	reportsWrite.Close()
+
+	st := newStream()
+	ended := make(chan error, 1)
+	c := &Carrier{
+		cmd:       cmd,
+		control:   controlWrite,
+		stream:    st,
+		stopGrace: 100 * time.Millisecond,
+		wakeup:    make(chan struct{}, 1),
+		done:      make(chan struct{}),
+	}
+	go c.run([]byte(`{"allowedInterfaces":["lo0"],"resolver":"1.1.1.1"}`+"\n"), st, toCarrier, fromCarrier, said, reportsRead, Events{
+		Ended: func(err error) { ended <- err },
+	})
+
+	// Flood Judge far past the OS pipe buffer: Judge must not block.
+	judgeDone := make(chan struct{})
+	go func() {
+		defer close(judgeDone)
+		for i := range 2000 {
+			c.Judge(sandbox.CarrierJudgement{
+				Open:            true,
+				LeaseFor:        sandbox.LeaseDuration,
+				Interface:       "lo0",
+				InterfaceChange: uint64(i),
+			})
+		}
+	}()
+	select {
+	case <-judgeDone:
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("Judge blocked on a stuck Carrier")
+	}
+
+	// Stop must kill the stuck process after stopGrace and return promptly.
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		c.Stop()
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("Stop deadlocked on a stuck Carrier")
+	}
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Ended was not called after Stop killed stuck Carrier")
+	}
+}
+
+// readLines skips lines longer than carrierMaxLine and keeps reading
+// what follows.
+func TestReadLinesSkipsOverlongLines(t *testing.T) {
+	input := "before\n" + strings.Repeat("x", carrierMaxLine+100) + "\nafter\n"
+	var got []string
+	readLines(strings.NewReader(input), func(line []byte) {
+		got = append(got, string(line))
+	})
+	if len(got) != 2 || got[0] != "before" || got[1] != "after" {
+		t.Errorf("readLines delivered %q, want [before after]", got)
+	}
+}
+
+// When the Packet stream's stdout pipe breaks (e.g., the app dies while
+// packets are going out), the Carrier ignores SIGPIPE so it can reset
+// flows and exit cleanly rather than dying of signal 13.
+func TestACarrierIgnoresSIGPIPEWhenItsPacketStreamBreaks(t *testing.T) {
+	program, err := Install(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	controlRead, controlWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportsRead, reportsWrite, err := os.Pipe()
+	if err != nil {
+		controlRead.Close()
+		controlWrite.Close()
+		t.Fatal(err)
+	}
+	defer reportsRead.Close()
+
+	cmd := exec.Command(sandboxExec, "-D", "CARRIER="+program.path, "-p", program.wall, program.path)
+	cmd.Env = []string{}
+	cmd.Dir = "/"
+	cmd.ExtraFiles = []*os.File{controlRead, reportsWrite}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	controlRead.Close()
+	reportsWrite.Close()
+
+	if _, err := controlWrite.WriteString(`{"allowedInterfaces":["lo0"],"resolver":"1.1.1.1"}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a valid IPv4 TCP ACK to nothing: gVisor replies with an RST
+	// packet written to stdout.
+	tcpAck := []byte{
+		// IPv4 header (20 bytes): src 192.0.0.2, dst 198.51.100.20, proto TCP (6)
+		0x45, 0x00, 0x00, 0x28, 0x00, 0x01, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00,
+		192, 0, 0, 2, 198, 51, 100, 20,
+		// TCP header (20 bytes): sport 40000, dport 443, seq 1, flags ACK (0x10)
+		0x9c, 0x40, 0x01, 0xbb, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+		0x50, 0x10, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+	}
+	checksum := func(b []byte) uint16 {
+		var sum uint32
+		for i := 0; i+1 < len(b); i += 2 {
+			sum += uint32(b[i])<<8 | uint32(b[i+1])
+		}
+		if len(b)%2 == 1 {
+			sum += uint32(b[len(b)-1]) << 8
+		}
+		for sum>>16 != 0 {
+			sum = (sum & 0xffff) + (sum >> 16)
+		}
+		return ^uint16(sum)
+	}
+	ipSum := checksum(tcpAck[:20])
+	tcpAck[10], tcpAck[11] = byte(ipSum>>8), byte(ipSum)
+	pseudo := make([]byte, 0, 12+20)
+	pseudo = append(pseudo, 192, 0, 0, 2, 198, 51, 100, 20, 0, 6, 0, 20)
+	pseudo = append(pseudo, tcpAck[20:]...)
+	tcpSum := checksum(pseudo)
+	tcpAck[36], tcpAck[37] = byte(tcpSum>>8), byte(tcpSum)
+
+	frame, err := sandbox.AppendPacket(nil, tcpAck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Confirm the Carrier is pumping packets on stdout.
+	if _, err := stdin.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	pktBuf := make([]byte, sandbox.MaxPacket)
+	if _, err := sandbox.ReadPacket(stdout, pktBuf); err != nil {
+		t.Fatalf("reading initial RST from Carrier: %v\nstderr: %s", err, stderr.String())
+	}
+
+	// Send another packet that triggers a stdout write, then close stdout,
+	// control and stdin immediately (simulating app crash).
+	_, _ = stdin.Write(frame)
+	_ = stdout.Close()
+	_ = controlWrite.Close()
+	_ = stdin.Close()
+
+	_ = cmd.Wait()
+	if cmd.ProcessState == nil {
+		t.Fatal("missing process state")
+	}
+	if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		t.Fatalf("Carrier was killed by signal %v (stderr: %s); must ignore SIGPIPE", ws.Signal(), stderr.String())
 	}
 }

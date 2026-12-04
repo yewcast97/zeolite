@@ -136,6 +136,9 @@ type gate struct {
 	// turns out to be this Mac's physical exit address, or not to be, it
 	// was not expected from when that probe was sent.
 	answers map[string]answerAt
+	// pendingErrors are kernel errors queued while mu is held and
+	// reported to failed after mu is released in tell.
+	pendingErrors []error
 }
 
 // answerAt is when the probe of an answer was sent, and how long the
@@ -226,14 +229,24 @@ func (g *gate) leaseUntil(start time.Time) time.Time {
 	return until
 }
 
-// tell releases the gate's lock, and tells changed if the gate says
-// another thing than it last told. What it says changes with the time
-// too, when a Hold is over: whoever takes the lock next tells of it.
+func (g *gate) failLocked(err error) {
+	g.pendingErrors = append(g.pendingErrors, err)
+}
+
+// tell releases the gate's lock, reports any queued kernel errors, and
+// tells changed if the gate says another thing than it last told. What
+// it says changes with the time too, when a Hold is over: whoever takes
+// the lock next tells of it.
 func (g *gate) tell() {
 	says := g.saidLocked()
 	tell := says != g.told
 	g.told = says
+	errs := g.pendingErrors
+	g.pendingErrors = nil
 	g.mu.Unlock()
+	for _, err := range errs {
+		g.failed(err)
+	}
 	if tell {
 		g.changed()
 	}
@@ -269,7 +282,7 @@ func (g *gate) heartbeat(h sandbox.Heartbeat) {
 		if err := g.lease.endFor(g.standIns[h.Interface]); err != nil {
 			// Not taken note of: the next heartbeat names it again. The
 			// lease still runs out by itself within its duration.
-			g.failed(err)
+			g.failLocked(err)
 			g.open, g.reason, g.ended = false, sandbox.LockProbeUnanswered, false
 			g.heldFrom, g.heldUntil = time.Time{}, time.Time{}
 		} else {
@@ -319,7 +332,7 @@ func (g *gate) physicalLocked(h sandbox.Heartbeat) {
 			continue
 		}
 		delete(g.answers, exit)
-		if until := at.start.Add(sandbox.LeaseDuration); until.After(g.mismatchUntil) {
+		if until := at.start.Add(sandbox.LeaseDuration); g.now().Before(until) && until.After(g.mismatchUntil) {
 			g.mismatchUntil = until
 			g.exit, g.latency, g.shown = exit, at.latency, at.start
 		}
@@ -429,38 +442,38 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 	// has nothing to add; one that came too late for the lease renews
 	// the Hold alone, unless a later probe was answered with an address
 	// that is not expected.
-	var ttl, hold time.Duration
+	var leaseFor, holdFor time.Duration
 	if inTime && !(g.open && !until.After(g.until)) {
-		ttl = until.Sub(g.now())
+		leaseFor = until.Sub(g.now())
 	}
 	heldUntil := start.Add(sandbox.HoldDuration)
 	if g.hold && start.After(g.mismatchAt) && heldUntil.After(g.heldUntil) {
-		hold = heldUntil.Sub(g.now())
+		holdFor = heldUntil.Sub(g.now())
 	}
-	if ttl == 0 && hold == 0 {
+	if leaseFor == 0 && holdFor == 0 {
 		return
 	}
 	g.ended = false
-	if err := g.lease.renew(ttl, hold); err != nil {
-		g.failed(err)
+	if err := g.lease.renew(leaseFor, holdFor); err != nil {
+		g.failLocked(err)
 		g.lockLocked(sandbox.LockProbeUnanswered)
 		return
 	}
-	if hold > 0 {
+	if holdFor > 0 {
 		g.heldFrom, g.heldUntil = start, heldUntil
-		g.held(hold)
+		g.held(holdFor)
 	}
-	if ttl > 0 {
+	if leaseFor > 0 {
 		g.open, g.reason, g.until = true, "", until
-		g.renewed(ttl)
+		g.renewed(leaseFor)
 	}
 }
 
 // lapse locks the gate when what kept it open is over: the lease ran
 // out with no answer to renew it, or the heartbeats stopped. It is due
-// when a lease runs out, when a Hold does, and before each round of
-// probes: it also says why a gate that is locked is locked now, and ends
-// once more a lease whose end the kernel refused.
+// when a lease runs out, when a Hold does, and at each slot of the
+// probes' pace: it also says why a gate that is locked is locked now,
+// and ends once more a lease whose end the kernel refused.
 //
 // A lease that ran out with no answer leaves the Hold: the lease is
 // over in the kernel by itself, and nothing is ended there until the
@@ -511,7 +524,7 @@ func (g *gate) lockLocked(reason sandbox.LockReason) {
 	if !g.ended {
 		if err := g.lease.end(); err != nil {
 			// Each still runs out by itself within its duration.
-			g.failed(err)
+			g.failLocked(err)
 		} else {
 			g.ended = true
 		}

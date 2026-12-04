@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,10 @@ import (
 	"strings"
 	"time"
 )
+
+// nftTimeout bounds one nft invocation so a wedged netlink call cannot
+// block the gate indefinitely.
+const nftTimeout = 5 * time.Second
 
 // kernelRuleset is the ruleset in the kernel, and the lease in it,
 // driven with the nft command over netlink.
@@ -23,7 +28,9 @@ type kernelRuleset struct {
 }
 
 func nft(stdin string, args ...string) ([]byte, error) {
-	cmd := exec.Command("nft", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), nftTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nft", args...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -42,13 +49,26 @@ func (kernelRuleset) load(ruleset string) error {
 	return err
 }
 
+// leaseMillis converts a lease or Hold duration to nftables timeout
+// milliseconds, rounding any positive sub-millisecond duration up to
+// 1ms so an active lease is never skipped in the kernel.
+func leaseMillis(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	if ms := d.Milliseconds(); ms > 0 {
+		return ms
+	}
+	return 1
+}
+
 // renew lets the sandbox's egress pass for lease from now, and what it
 // has established for hold from now. One that is zero is left as it is.
 func (r kernelRuleset) renew(lease, hold time.Duration) error {
 	if !r.hold {
 		hold = 0
 	}
-	script := leaseScript(lease.Milliseconds(), hold.Milliseconds())
+	script := leaseScript(leaseMillis(lease), leaseMillis(hold))
 	if script == "" {
 		return nil
 	}
@@ -62,15 +82,22 @@ func (r kernelRuleset) end() error {
 	return err
 }
 
+// endForScript builds the single-transaction nftables script that ends
+// the lease (and Hold, where present) and updates the stand-in set when
+// the ruleset has one.
+func endForScript(hold, hasStandIns, standIns bool) string {
+	script := endScript(hold)
+	if hasStandIns {
+		script += standInScript(standIns)
+	}
+	return script
+}
+
 // endFor ends the lease and the Hold, and in the same transaction has
 // the stand-in addresses reached, or not, by what passes under the
 // lease that follows. A ruleset without their set reaches none.
 func (r kernelRuleset) endFor(standIns bool) error {
-	script := endScript(r.hold)
-	if r.standIns {
-		script += standInScript(standIns)
-	}
-	_, err := nft(script, "-f", "-")
+	_, err := nft(endForScript(r.hold, r.standIns, standIns), "-f", "-")
 	return err
 }
 
@@ -95,14 +122,19 @@ func (kernelRuleset) listing() (string, error) {
 	return rulesetIdentity(string(out)), err
 }
 
+// hashListing hashes a normalized ruleset listing.
+func hashListing(listing string) string {
+	sum := sha256.Sum256([]byte(listing))
+	return hex.EncodeToString(sum[:])
+}
+
 // hash identifies the live ruleset by its listing.
 func (r kernelRuleset) hash() (string, error) {
 	listing, err := r.listing()
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(listing))
-	return hex.EncodeToString(sum[:]), nil
+	return hashListing(listing), nil
 }
 
 // counters reads how many packets passed and were rejected.

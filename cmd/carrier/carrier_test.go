@@ -14,7 +14,10 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 
 	"zeolite/internal/sandbox"
 )
@@ -1201,6 +1205,40 @@ func TestTheRealLookAndTheBoundDial(t *testing.T) {
 	if !ownAddresses(seen)[netip.MustParseAddr("127.0.0.1")] {
 		t.Error("127.0.0.1 is not one of this Mac's own addresses")
 	}
+	// Bound to loopback, a local connection succeeds and carries
+	// IP_BOUND_IF == lo.Index when read back from the kernel.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			defer c.Close()
+			io.Copy(io.Discard, c)
+		}
+	}()
+	localConn, err := dialBound(context.Background(), lo.Index, "tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("a socket bound to loopback did not reach 127.0.0.1: %v", err)
+	}
+	raw, err := localConn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		localConn.Close()
+		t.Fatal(err)
+	}
+	var boundIf int
+	var optErr error
+	if err := raw.Control(func(fd uintptr) {
+		boundIf, optErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_BOUND_IF)
+	}); err != nil || optErr != nil {
+		localConn.Close()
+		t.Fatalf("reading IP_BOUND_IF back: %v / %v", err, optErr)
+	}
+	localConn.Close()
+	if boundIf != lo.Index {
+		t.Errorf("IP_BOUND_IF on socket bound to lo0 (%d) read back as %d", lo.Index, boundIf)
+	}
 	// Bound to loopback, a public address is unreachable at once: nothing
 	// leaves this Mac, by loopback or by another way.
 	began := time.Now()
@@ -1219,17 +1257,122 @@ func TestTheRealLookAndTheBoundDial(t *testing.T) {
 	}
 }
 
+// carrierSocketViolations checks one Go file of cmd/carrier for any
+// unbound dial, listener, name lookup, raw socket syscall, or forbidden
+// import, resolving local package aliases to their import paths.
+func carrierSocketViolations(name string, file *ast.File) (violations []string, dialers, bound, viaField, selectors int) {
+	imports := map[string]string{}
+	for _, imp := range file.Imports {
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		switch {
+		case importPath == "net/http", importPath == "os/exec", importPath == "net/rpc", importPath == "net/smtp",
+			importPath == "crypto/tls", importPath == "golang.org/x/sys/unix", strings.HasPrefix(importPath, "golang.org/x/net/"):
+			violations = append(violations, "imports "+importPath)
+		}
+		local := path.Base(importPath)
+		if imp.Name != nil {
+			local = imp.Name.Name
+		}
+		if local == "." {
+			violations = append(violations, "dot-imports "+importPath)
+			continue
+		}
+		if local != "_" {
+			imports[local] = importPath
+		}
+	}
+	pkgPath := func(sel *ast.SelectorExpr) string {
+		pkg, _ := sel.X.(*ast.Ident)
+		if pkg == nil {
+			return ""
+		}
+		return imports[pkg.Name]
+	}
+	forbiddenNet := map[string]bool{
+		"Dial": true, "DialTimeout": true, "DialTCP": true, "DialUDP": true, "DialIP": true, "DialUnix": true,
+		"Listen": true, "ListenTCP": true, "ListenUDP": true, "ListenPacket": true, "ListenIP": true, "ListenUnix": true, "ListenConfig": true,
+		"FileConn": true, "FileListener": true, "FilePacketConn": true, "Accept": true,
+		"LookupHost": true, "LookupIP": true, "LookupAddr": true, "LookupCNAME": true, "LookupTXT": true,
+		"LookupSRV": true, "LookupMX": true, "LookupNS": true, "LookupNetIP": true, "LookupIPAddr": true, "LookupPort": true,
+		"ResolveTCPAddr": true, "ResolveUDPAddr": true, "ResolveIPAddr": true, "ResolveUnixAddr": true,
+		"Resolver": true, "DefaultResolver": true,
+	}
+	forbiddenSyscall := map[string]bool{
+		"Socket": true, "Socketpair": true, "Connect": true, "Bind": true, "Listen": true, "Accept": true,
+		"Sendto": true, "Sendmsg": true, "SendmsgN": true, "Syscall": true, "Syscall6": true, "RawSyscall": true, "RawSyscall6": true,
+	}
+	controlled := map[*ast.SelectorExpr]bool{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		sel, ok := lit.Type.(*ast.SelectorExpr)
+		if !ok || pkgPath(sel) != "net" || sel.Sel.Name != "Dialer" {
+			return true
+		}
+		for _, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if key, _ := kv.Key.(*ast.Ident); key != nil && key.Name == "Control" {
+					controlled[sel] = true
+				}
+			}
+		}
+		return true
+	})
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			selectors++
+			p := pkgPath(node)
+			switch p {
+			case "net":
+				if forbiddenNet[node.Sel.Name] {
+					violations = append(violations, "uses net."+node.Sel.Name)
+				}
+				if node.Sel.Name == "Dialer" {
+					dialers++
+					if name != "dial.go" {
+						violations = append(violations, "makes a net.Dialer outside dial.go")
+					}
+					if !controlled[node] {
+						violations = append(violations, "makes a net.Dialer without Control")
+					}
+				}
+			case "syscall":
+				if forbiddenSyscall[node.Sel.Name] {
+					violations = append(violations, "uses syscall."+node.Sel.Name)
+				}
+				if node.Sel.Name == "IP_BOUND_IF" {
+					bound++
+				}
+			}
+		case *ast.CallExpr:
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+				if sel.Sel.Name == "dialBound" {
+					viaField++
+					if name != "dial.go" {
+						violations = append(violations, "calls dialBound outside dial.go")
+					}
+				}
+				// The gVisor stack's own listeners and dials are the
+				// sandbox's side, not this Mac's: only the forwarders are used.
+				if pkgPath(sel) == "gvisor.dev/gvisor/pkg/tcpip/adapters/gonet" && (strings.HasPrefix(sel.Sel.Name, "Dial") || strings.HasPrefix(sel.Sel.Name, "Listen")) {
+					violations = append(violations, "uses gonet."+sel.Sel.Name)
+				}
+			}
+		}
+		return true
+	})
+	return violations, dialers, bound, viaField, selectors
+}
+
 // The Carrier makes every socket in one function, bound to an interface;
 // it never dials unbound, never listens, and never resolves a name.
 func TestEverySocketIsBoundAndNothingListens(t *testing.T) {
-	// Calls that would make a socket another way, take a connection, or
-	// resolve a name.
-	forbidden := map[string]bool{
-		"Dial": true, "DialTimeout": true, "DialTCP": true, "DialUDP": true, "DialIP": true, "DialUnix": true,
-		"Listen": true, "ListenTCP": true, "ListenUDP": true, "ListenPacket": true, "ListenIP": true, "ListenUnix": true, "ListenConfig": true,
-		"FileListener": true, "FilePacketConn": true, "Accept": true,
-		"LookupHost": true, "LookupIP": true, "LookupAddr": true, "LookupCNAME": true, "LookupTXT": true, "LookupSRV": true, "LookupMX": true, "LookupNS": true, "LookupNetIP": true, "LookupIPAddr": true, "Resolver": true,
-	}
 	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -1244,52 +1387,43 @@ func TestEverySocketIsBoundAndNothingListens(t *testing.T) {
 			t.Fatal(err)
 		}
 		files++
-		for _, imp := range file.Imports {
-			switch path := strings.Trim(imp.Path.Value, `"`); path {
-			case "net/http", "os/exec", "net/rpc", "net/smtp", "crypto/tls":
-				t.Errorf("%s imports %s", name, path)
-			}
+		violations, d, b, vf, s := carrierSocketViolations(name, file)
+		dialers += d
+		bound += b
+		viaField += vf
+		selectors += s
+		for _, v := range violations {
+			t.Errorf("%s %s: the Carrier makes sockets in one function, bound, and takes none", name, v)
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.SelectorExpr:
-				selectors++
-				pkg, _ := node.X.(*ast.Ident)
-				if pkg != nil && pkg.Name == "net" && forbidden[node.Sel.Name] {
-					t.Errorf("%s uses net.%s: the Carrier makes sockets in one function, bound, and takes none", name, node.Sel.Name)
-				}
-				if pkg != nil && pkg.Name == "net" && node.Sel.Name == "Dialer" {
-					dialers++
-					if name != "dial.go" {
-						t.Errorf("%s makes a net.Dialer: only dial.go does", name)
-					}
-				}
-				if node.Sel.Name == "IP_BOUND_IF" {
-					bound++
-				}
-			case *ast.CallExpr:
-				if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "dialBound" {
-					viaField++
-					if name != "dial.go" {
-						t.Errorf("%s asks for a socket: only connect, in dial.go, does", name)
-					}
-				}
-				// The gVisor stack's own listeners and dials are the
-				// sandbox's side, not this Mac's: only the forwarders are used.
-				if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
-					if pkg, _ := sel.X.(*ast.Ident); pkg != nil && pkg.Name == "gonet" && (strings.HasPrefix(sel.Sel.Name, "Dial") || strings.HasPrefix(sel.Sel.Name, "Listen")) {
-						t.Errorf("%s uses gonet.%s", name, sel.Sel.Name)
-					}
-				}
-			}
-			return true
-		})
 	}
 	if files < 5 || selectors < 200 {
 		t.Fatalf("read %d files with %d names: the test would prove little", files, selectors)
 	}
 	if dialers != 1 || bound != 1 || viaField != 1 {
 		t.Errorf("the Carrier has %d dialers, binds in %d places and asks for a socket in %d: want one of each", dialers, bound, viaField)
+	}
+
+	// The guard must catch aliased net/syscall socket calls and unbound dialers.
+	sample := `package main
+import (n "net"; s "syscall"; "crypto/tls")
+func f() {
+	n.Dial("tcp", "1.1.1.1:443")
+	n.ResolveTCPAddr("tcp", "example.com:443")
+	_ = n.Dialer{}
+	s.Socket(0, 0, 0)
+	s.Connect(0, nil)
+	tls.Dial("tcp", "1.1.1.1:443", nil)
+}`
+	file, err := parser.ParseFile(token.NewFileSet(), "carrier.go", sample, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, _, _, _ := carrierSocketViolations("carrier.go", file)
+	joined := strings.Join(got, ", ")
+	for _, want := range []string{"imports crypto/tls", "uses net.Dial", "uses net.ResolveTCPAddr", "makes a net.Dialer outside dial.go", "makes a net.Dialer without Control", "uses syscall.Socket", "uses syscall.Connect"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the guard missed %q in sample: got %q", want, joined)
+		}
 	}
 }
 
@@ -1310,14 +1444,460 @@ func TestTheCarrierWall(t *testing.T) {
 		`(version 1)`,
 		`(deny default)`,
 		`(allow process-exec (literal (param "CARRIER")))`,
+		`(deny process-info*)`,
+		`(allow process-info* (target self))`,
 		`(allow file-read* (literal (param "CARRIER")))`,
-		`(allow file-read* (literal "/") (subpath "/usr/lib") (subpath "/System"))`,
-		`(allow file-read-metadata)`,
-		`(allow sysctl-read)`,
+		`(allow file-read* file-test-existence file-map-executable (literal "/") (subpath "/usr/lib") (subpath "/System"))`,
+		`(deny file-read* file-test-existence file-map-executable (subpath "/System/Volumes"))`,
+		`(allow file-read* file-test-existence file-map-executable (subpath "/System/Volumes/Preboot/Cryptexes"))`,
+		`(allow file-read-metadata file-test-existence (literal "/System/Volumes") (literal "/System/Volumes/Preboot") (literal "/usr") (path-ancestors (param "CARRIER")))`,
+		`(allow sysctl-read (sysctl-name "hw.ncpu" "hw.activecpu" "hw.physicalcpu" "hw.physicalcpu_max" "hw.logicalcpu" "hw.logicalcpu_max" "hw.memsize" "hw.pagesize" "hw.pagesize_compat" "hw.cputype" "hw.cpusubtype" "hw.cpufamily" "hw.cpu64bit_capable" "hw.byteorder" "hw.cachelinesize" "hw.l1icachesize" "hw.l1dcachesize" "hw.l2cachesize" "hw.l3cachesize" "hw.machine" "hw.model" "hw.targettype" "hw.nperflevels" "kern.osrelease" "kern.ostype" "kern.osversion" "kern.osproductversion" "kern.osproductversioncompat" "kern.version" "kern.maxfilesperproc" "kern.usrstack64" "kern.secure_kernel" "sysctl.proc_translated") (sysctl-name-prefix "hw.optional.") (sysctl-name-prefix "hw.perflevel") (sysctl-name-prefix "machdep.cpu.") (sysctl-name-prefix "net.routetable."))`,
 		`(allow network-outbound (remote ip "*:*"))`,
 		`(deny network-outbound (remote ip "localhost:*"))`,
 	}
 	if strings.Join(rules, "\n") != strings.Join(want, "\n") {
 		t.Errorf("the Carrier Wall's rules are\n%s\nwant\n%s", strings.Join(rules, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// writeSpy records the writes the Carrier makes on a far-end socket.
+type writeSpy struct {
+	net.Conn
+	mu    sync.Mutex
+	begun int64
+	done  int64
+	under bool
+}
+
+func (s *writeSpy) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	s.begun += int64(len(p))
+	s.under = true
+	s.mu.Unlock()
+	n, err := s.Conn.Write(p)
+	s.mu.Lock()
+	s.done += int64(n)
+	s.under = false
+	s.mu.Unlock()
+	return n, err
+}
+
+func (s *writeSpy) CloseWrite() error { return s.Conn.(*net.UnixConn).CloseWrite() }
+
+// A write that is under way when a Hold begins is interrupted at once:
+// no new write begins under the Hold, only what the OS socket buffer
+// already accepted leaves, and unwritten bytes resume intact once the
+// gate opens again.
+func TestAWriteUnderWayStopsUnderAHoldAndResumes(t *testing.T) {
+	r := ready(t)
+	accepted := make(chan net.Conn, 1)
+	var out *writeSpy
+	r.mu.Lock()
+	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
+		near, far, err := socketPair()
+		if err != nil {
+			return nil, err
+		}
+		near.(*net.UnixConn).SetWriteBuffer(4096)
+		out = &writeSpy{Conn: near}
+		accepted <- far
+		return out, nil
+	}
+	r.mu.Unlock()
+	conn, err := r.connect(farEnd, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	far := <-accepted
+	defer far.Close()
+
+	// Send a deterministic byte stream from the sandbox.
+	const totalSend = 1 << 20
+	payload := make([]byte, totalSend)
+	for i := range payload {
+		payload[i] = byte(i%251 + 1)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, werr := conn.Write(payload)
+		writeDone <- werr
+	}()
+
+	got := make([]byte, 0, totalSend)
+	readExact := func(n int) {
+		t.Helper()
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(far, buf); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, buf...)
+	}
+	readExact(600 << 10)
+	time.Sleep(300 * time.Millisecond)
+	readExact(24 << 10)
+	time.Sleep(200 * time.Millisecond)
+
+	out.mu.Lock()
+	begun := out.begun
+	out.mu.Unlock()
+
+	r.hold()
+	time.Sleep(100 * time.Millisecond)
+	underHold := 0
+	buf := make([]byte, 64<<10)
+	for {
+		far.SetReadDeadline(time.Now().Add(silence))
+		n, err := far.Read(buf)
+		if n > 0 {
+			got = append(got, buf[:n]...)
+			underHold += n
+		}
+		if err != nil {
+			break
+		}
+	}
+	out.mu.Lock()
+	begunAfter := out.begun
+	underAfter := out.under
+	out.mu.Unlock()
+	if begunAfter != begun {
+		t.Errorf("the Carrier began a new write under the Hold: begun %d -> %d", begun, begunAfter)
+	}
+	if underAfter {
+		t.Error("a write remained blocked under the Hold instead of being interrupted")
+	}
+	if underHold > 16<<10 {
+		t.Errorf("the far end read %d bytes after the Hold began, exceeding socket buffer bound", underHold)
+	}
+
+	// Open the gate again: the remaining bytes must arrive in exact order.
+	r.acknowledge(true)
+	far.SetReadDeadline(time.Now().Add(5 * time.Second))
+	rest := make([]byte, totalSend-len(got))
+	if _, err := io.ReadFull(far, rest); err != nil {
+		t.Fatalf("after reopening, reading remaining %d bytes failed: %v", len(rest), err)
+	}
+	got = append(got, rest...)
+	if err := <-writeDone; err != nil {
+		t.Fatalf("sandbox write failed: %v", err)
+	}
+	for i := range payload {
+		if got[i] != payload[i] {
+			t.Fatalf("stream corrupted at byte %d: got %d, want %d", i, got[i], payload[i])
+		}
+	}
+}
+
+// Answered DNS queries end their flow immediately, and probes have
+// their own bounded quota so sandbox traffic cannot starve them.
+func TestAnsweredNameQueriesDoNotStarveTheProbe(t *testing.T) {
+	r := ready(t)
+	r.c.maxFlows = 8
+	r.c.maxProbeFlows = 2
+	r.mu.Lock()
+	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
+		if d.network == "udp4" {
+			near, far := net.Pipe()
+			go func() {
+				defer far.Close()
+				buf := make([]byte, 512)
+				n, err := far.Read(buf)
+				if err != nil {
+					return
+				}
+				far.Write(append([]byte("answer to "), buf[:n]...))
+			}()
+			return near, nil
+		}
+		near, far, err := socketPair()
+		if err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		r.served = append(r.served, far)
+		r.mu.Unlock()
+		return near, nil
+	}
+	r.mu.Unlock()
+
+	to := netip.AddrPortFrom(resolver, 53)
+	for i := range 8 {
+		conn, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: to.Port()}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Write([]byte("a query"))
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 512)
+		n, err := conn.Read(buf)
+		conn.Close()
+		if err != nil || string(buf[:n]) != "answer to a query" {
+			t.Fatalf("query %d: %q (%v)", i, buf[:n], err)
+		}
+	}
+	// Answered DNS flows must be released promptly.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.c.mu.Lock()
+		held := len(r.c.flows)
+		r.c.mu.Unlock()
+		if held == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after 8 answered DNS queries, Carrier still holds %d flows", held)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Fill all sandbox TCP flow slots: probes still succeed via their
+	// separate bounded quota, up to maxProbeFlows.
+	var sandboxConns []net.Conn
+	for range 8 {
+		c, err := r.connect(farEnd, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sandboxConns = append(sandboxConns, c)
+	}
+	defer func() {
+		for _, c := range sandboxConns {
+			c.Close()
+		}
+	}()
+	p1, err := r.probe(farEnd, 2*time.Second)
+	if err != nil {
+		t.Fatalf("probe 1 starved while sandbox flows full: %v", err)
+	}
+	defer p1.Close()
+	p2, err := r.probe(farEnd, 2*time.Second)
+	if err != nil {
+		t.Fatalf("probe 2 starved while sandbox flows full: %v", err)
+	}
+	defer p2.Close()
+	// A third probe exceeds maxProbeFlows (2) and is refused silently.
+	if p3, err := r.probe(farEnd, silence); err == nil {
+		p3.Close()
+		t.Error("probe beyond maxProbeFlows was admitted")
+	}
+}
+
+// Under a Hold, a sandbox reset (RST) is held back from the far end
+// until the gate opens again (or locks).
+func TestASandboxResetWaitsUnderAHold(t *testing.T) {
+	r := ready(t)
+	accepted := r.serve()
+	var wq waiter.Queue
+	ep, terr := r.sandbox.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	entry, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	wq.EventRegister(&entry)
+	terr = ep.Connect(tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(farEnd.Addr().As4()), Port: farEnd.Port()})
+	if _, ok := terr.(*tcpip.ErrConnectStarted); !ok && terr != nil {
+		t.Fatal(terr)
+	}
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no connection")
+	}
+	wq.EventUnregister(&entry)
+	far := <-accepted
+	r.hold()
+
+	// Sandbox aborts (sends RST) under Hold: nothing reaches far end.
+	ep.Abort()
+	far.SetReadDeadline(time.Now().Add(silence))
+	if n, err := far.Read(make([]byte, 16)); !timedOut(err) {
+		t.Fatalf("under a Hold, the sandbox's reset ended the far end's side at once: read %d, %v", n, err)
+	}
+	// Once the gate opens again, the held reset reaches the far end.
+	r.acknowledge(true)
+	far.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := far.Read(make([]byte, 16)); err == nil || timedOut(err) {
+		t.Fatalf("after reopening, held reset did not reach far end: read %d, %v", n, err)
+	}
+}
+
+// An in-flight non-probe TCP dial is canceled immediately when the
+// Carrier enters a Hold, while a probe's dial is not canceled.
+func TestAnInFlightDialIsCanceledByAHold(t *testing.T) {
+	r := ready(t)
+	dialStarted := make(chan context.Context, 2)
+	r.mu.Lock()
+	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
+		dialStarted <- ctx
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	r.mu.Unlock()
+
+	go r.connect(farEnd, 5*time.Second)
+	sandboxDialCtx := <-dialStarted
+	r.hold()
+	select {
+	case <-sandboxDialCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight non-probe TCP dial was not canceled on Hold")
+	}
+
+	// A probe dial under Hold is NOT canceled by Hold.
+	go r.probe(farEnd, 2*time.Second)
+	probeDialCtx := <-dialStarted
+	r.hold()
+	select {
+	case <-probeDialCtx.Done():
+		t.Error("probe TCP dial was canceled by Hold")
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// Wall-clock sleep or a backward wall-clock step expires the Carrier's
+// open lease and stale judgement immediately, and LeaseFor is clamped
+// to LeaseDuration.
+func TestWallClockSleepAndLongLeaseClamp(t *testing.T) {
+	r := ready(t)
+	accepted := r.serve()
+	conn, err := r.connect(farEnd, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	far := <-accepted
+	defer far.Close()
+
+	// LeaseFor longer than LeaseDuration is clamped to LeaseDuration.
+	report := r.lastReport()
+	r.c.judge(sandbox.CarrierJudgement{
+		Open:            true,
+		LeaseFor:        time.Hour,
+		Interface:       report.Interface,
+		InterfaceChange: report.InterfaceChange,
+	}, r.now)
+	r.pass(sandbox.LeaseDuration)
+	if carries(conn, far, "too-long") {
+		t.Fatal("LeaseFor longer than LeaseDuration was not clamped")
+	}
+
+	// Backward wall-clock step fails closed immediately.
+	base := time.Now()
+	r.mu.Lock()
+	r.now = base
+	r.mu.Unlock()
+	r.c.judge(sandbox.CarrierJudgement{
+		Open:            true,
+		LeaseFor:        sandbox.LeaseDuration,
+		Interface:       report.Interface,
+		InterfaceChange: report.InterfaceChange,
+	}, base)
+	r.mu.Lock()
+	r.now = base.Round(0).Add(-time.Second)
+	r.mu.Unlock()
+	if carries(conn, far, "backward") {
+		t.Fatal("backward wall-clock step left the Carrier open")
+	}
+
+	// Wall-clock jump across sleep (Round(0) advances past LeaseDuration)
+	// expires open lease and stale judgement immediately.
+	r.mu.Lock()
+	r.now = base
+	r.mu.Unlock()
+	r.c.judge(sandbox.CarrierJudgement{
+		Open:            true,
+		LeaseFor:        sandbox.LeaseDuration,
+		Interface:       report.Interface,
+		InterfaceChange: report.InterfaceChange,
+	}, base)
+	slept := base.Round(0).Add(sandbox.LeaseDuration + time.Second)
+	r.mu.Lock()
+	r.now = slept
+	r.mu.Unlock()
+	r.c.lookNow(slept)
+	expectReset(t, conn, "wall clock jumped past LeaseDuration across sleep")
+}
+
+// Stalled flows have bounded buffer memory per flow.
+func TestMemoryHeldPerFlowIsBounded(t *testing.T) {
+	r := ready(t)
+	// Keep the test's own sandbox stack buffers small so HeapAlloc
+	// reflects what the Carrier itself holds per stalled flow.
+	smallRecv := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 16 << 10, Max: 16 << 10}
+	smallSend := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 16 << 10, Max: 16 << 10}
+	r.sandbox.SetTransportProtocolOption(tcp.ProtocolNumber, &smallRecv)
+	r.sandbox.SetTransportProtocolOption(tcp.ProtocolNumber, &smallSend)
+
+	const flows = 32
+	r.c.maxFlows = flows
+	accepted := r.serve()
+	var conns, fars []net.Conn
+	for i := range flows {
+		conn, err := r.connect(netip.AddrPortFrom(farEnd.Addr(), uint16(2000+i)), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, conn)
+		fars = append(fars, <-accepted)
+	}
+	defer func() {
+		for _, c := range conns {
+			c.Close()
+		}
+		for _, f := range fars {
+			f.Close()
+		}
+	}()
+	runtime.GC()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range fars {
+		wg.Add(2)
+		go func(far net.Conn) {
+			defer wg.Done()
+			chunk := make([]byte, 32<<10)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				far.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+				far.Write(chunk)
+			}
+		}(fars[i])
+		go func(conn net.Conn) {
+			defer wg.Done()
+			chunk := make([]byte, 32<<10)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+				conn.Write(chunk)
+			}
+		}(conns[i])
+	}
+	time.Sleep(time.Second)
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	close(stop)
+	wg.Wait()
+	delta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	if delta < 0 {
+		delta = 0
+	}
+	perFlow := delta / flows
+	t.Logf("%d stalled flows held %d KiB/flow of live heap", flows, perFlow>>10)
+	if perFlow > 1<<20 {
+		t.Errorf("stalled flows held %d KiB/flow, exceeding 1 MiB/flow bound", perFlow>>10)
 	}
 }

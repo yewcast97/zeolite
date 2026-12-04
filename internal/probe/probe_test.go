@@ -4,20 +4,27 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // echo is an HTTPS server that answers as a probe endpoint does.
@@ -536,37 +543,110 @@ func TestDialerKeepsWhereANameIs(t *testing.T) {
 }
 
 // reaches reports how a file makes a socket or a request outside the
-// one way a probe does: a net.Dialer without a Control, a package-level
-// dial or lookup, a default of net or net/http, the environment's proxy,
-// or anything that listens.
+// one way a probe does: a net.Dialer without a Control, a net.Resolver
+// without a Dial, an http.Client without a Transport, an http.Transport
+// without DialContext or with a proxy/TLS dialer, a package-level dial,
+// resolve or lookup, a default of net or net/http, tls.Dial/Dialer, a
+// raw socket syscall, or anything that listens.
 func reaches(file *ast.File) (found []string, dialers int) {
+	imports := map[string]string{}
+	for _, imp := range file.Imports {
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		var local string
+		if imp.Name != nil {
+			local = imp.Name.Name
+		} else {
+			local = path.Base(importPath)
+		}
+		if local == "." {
+			switch importPath {
+			case "net", "net/http", "crypto/tls", "syscall", "golang.org/x/sys/unix":
+				found = append(found, "dot import of "+importPath)
+			}
+			continue
+		}
+		if local != "_" {
+			imports[local] = importPath
+		}
+	}
+	pkgPath := func(sel *ast.SelectorExpr) string {
+		pkg, _ := sel.X.(*ast.Ident)
+		if pkg == nil {
+			return ""
+		}
+		return imports[pkg.Name]
+	}
+	hasKey := func(lit *ast.CompositeLit, want string) bool {
+		for _, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if key, _ := kv.Key.(*ast.Ident); key != nil && key.Name == want {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	forbidden := map[string]map[string]bool{
 		"net": {
 			"Dial": true, "DialTimeout": true, "DialTCP": true, "DialUDP": true, "DialIP": true, "DialUnix": true,
-			"LookupHost": true, "LookupIP": true, "LookupAddr": true, "LookupCNAME": true, "LookupTXT": true, "LookupSRV": true, "LookupMX": true, "LookupNS": true, "LookupPort": true,
+			"LookupHost": true, "LookupIP": true, "LookupAddr": true, "LookupCNAME": true, "LookupTXT": true,
+			"LookupSRV": true, "LookupMX": true, "LookupNS": true, "LookupPort": true, "LookupNetIP": true,
+			"ResolveTCPAddr": true, "ResolveUDPAddr": true, "ResolveIPAddr": true, "ResolveUnixAddr": true,
 			"DefaultResolver": true, "ListenConfig": true,
+			"FileConn": true, "FileListener": true, "FilePacketConn": true,
 		},
-		"http": {
+		"net/http": {
 			"DefaultClient": true, "DefaultTransport": true, "Get": true, "Head": true, "Post": true, "PostForm": true,
 			"ProxyFromEnvironment": true, "ProxyURL": true, "Server": true,
 		},
+		"crypto/tls": {
+			"Dial": true, "DialWithDialer": true, "Dialer": true, "Listen": true, "NewListener": true,
+		},
+		"syscall": {
+			"Socket": true, "Connect": true, "Bind": true, "Listen": true, "Accept": true, "Socketpair": true,
+		},
+		"golang.org/x/sys/unix": {
+			"Socket": true, "Connect": true, "Bind": true, "Listen": true, "Accept": true, "Socketpair": true,
+		},
 	}
 	controlled := map[*ast.SelectorExpr]bool{}
+	withDial := map[*ast.SelectorExpr]bool{}
+	withTransport := map[*ast.SelectorExpr]bool{}
+	pointerTypes := map[*ast.SelectorExpr]bool{}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
+		case *ast.StarExpr:
+			if sel, ok := node.X.(*ast.SelectorExpr); ok {
+				pointerTypes[sel] = true
+			}
 		case *ast.CompositeLit:
 			sel, ok := node.Type.(*ast.SelectorExpr)
 			if !ok {
 				break
 			}
-			if pkg, _ := sel.X.(*ast.Ident); pkg == nil || pkg.Name != "net" || sel.Sel.Name != "Dialer" {
-				break
-			}
-			for _, elt := range node.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if key, _ := kv.Key.(*ast.Ident); key != nil && key.Name == "Control" {
-						controlled[sel] = true
-					}
+			p := pkgPath(sel)
+			switch {
+			case p == "net" && sel.Sel.Name == "Dialer":
+				if hasKey(node, "Control") {
+					controlled[sel] = true
+				}
+			case p == "net" && sel.Sel.Name == "Resolver":
+				if hasKey(node, "Dial") {
+					withDial[sel] = true
+				}
+			case p == "net/http" && sel.Sel.Name == "Client":
+				if hasKey(node, "Transport") {
+					withTransport[sel] = true
+				}
+			case p == "net/http" && sel.Sel.Name == "Transport":
+				if !hasKey(node, "DialContext") {
+					found = append(found, "an http.Transport without DialContext")
+				}
+				if hasKey(node, "DialTLSContext") || hasKey(node, "DialTLS") || hasKey(node, "Dial") {
+					found = append(found, "an http.Transport with an alternate dialer")
 				}
 			}
 		case *ast.KeyValueExpr:
@@ -586,17 +666,26 @@ func reaches(file *ast.File) (found []string, dialers int) {
 				found = append(found, sel.Sel.Name)
 			}
 		}
-		pkg, _ := sel.X.(*ast.Ident)
-		if pkg == nil {
+		p := pkgPath(sel)
+		if p == "" {
 			return true
 		}
-		if forbidden[pkg.Name][sel.Sel.Name] {
-			found = append(found, pkg.Name+"."+sel.Sel.Name)
+		if forbidden[p][sel.Sel.Name] {
+			found = append(found, path.Base(p)+"."+sel.Sel.Name)
 		}
-		if pkg.Name == "net" && sel.Sel.Name == "Dialer" {
+		switch {
+		case p == "net" && sel.Sel.Name == "Dialer":
 			dialers++
 			if !controlled[sel] {
 				found = append(found, "a net.Dialer without a Control")
+			}
+		case p == "net" && sel.Sel.Name == "Resolver":
+			if !pointerTypes[sel] && !withDial[sel] {
+				found = append(found, "a net.Resolver without a Dial")
+			}
+		case p == "net/http" && sel.Sel.Name == "Client":
+			if !pointerTypes[sel] && !withTransport[sel] {
+				found = append(found, "an http.Client without a Transport")
 			}
 		}
 		return true
@@ -641,16 +730,23 @@ func TestEverySocketIsMadeWithTheSocketOption(t *testing.T) {
 
 	// The guard must be able to fail.
 	sample := `package x
-import ("net"; "net/http")
+import ("context"; "crypto/tls"; mynet "net"; "net/http"; "syscall")
 func f() {
-	var d net.Dialer
-	_ = net.Dialer{Timeout: 1}
-	net.Dial("tcp", "x")
-	net.LookupHost("x")
-	_ = net.DefaultResolver
+	var d mynet.Dialer
+	_ = mynet.Dialer{Timeout: 1}
+	mynet.Dial("tcp", "x")
+	mynet.LookupHost("x")
+	mynet.ResolveTCPAddr("tcp", "x:443")
+	(&mynet.Resolver{}).LookupNetIP(context.Background(), "ip4", "x")
+	_ = mynet.DefaultResolver
+	tls.Dial("tcp", "x:443", nil)
+	(&tls.Dialer{}).DialContext(context.Background(), "tcp", "x:443")
 	http.Get("x")
+	(&http.Client{}).Get("https://x")
+	new(http.Client).Do(nil)
 	_ = &http.Transport{Proxy: http.ProxyFromEnvironment}
-	ln, _ := net.Listen("tcp4", ":0"); ln.Accept()
+	ln, _ := mynet.Listen("tcp4", ":0"); ln.Accept()
+	syscall.Socket(0, 0, 0)
 	_ = d
 }`
 	file, err := parser.ParseFile(token.NewFileSet(), "x.go", sample, 0)
@@ -659,13 +755,33 @@ func f() {
 	}
 	found, _ := reaches(file)
 	got := strings.Join(found, ", ")
-	for _, want := range []string{"a net.Dialer without a Control", "net.Dial", "net.LookupHost", "net.DefaultResolver", "http.Get", "a Proxy", "http.ProxyFromEnvironment", "Listen", "Accept"} {
+	for _, want := range []string{
+		"a net.Dialer without a Control",
+		"net.Dial",
+		"net.LookupHost",
+		"net.ResolveTCPAddr",
+		"a net.Resolver without a Dial",
+		"net.DefaultResolver",
+		"tls.Dial",
+		"tls.Dialer",
+		"http.Get",
+		"an http.Client without a Transport",
+		"an http.Transport without DialContext",
+		"a Proxy",
+		"http.ProxyFromEnvironment",
+		"Listen",
+		"Accept",
+		"syscall.Socket",
+	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the guard missed %s in code that has it: it found %s", want, got)
 		}
 	}
 	if n := strings.Count(got, "a net.Dialer without a Control"); n != 2 {
 		t.Errorf("the guard found %d dialers without a Control in code with two", n)
+	}
+	if n := strings.Count(got, "an http.Client without a Transport"); n != 2 {
+		t.Errorf("the guard found %d http.Clients without a Transport in code with two", n)
 	}
 }
 
@@ -753,5 +869,294 @@ func TestAnExpiredProbeClosesASilentTLSConnection(t *testing.T) {
 		t.Log("the connection was closed with its probe")
 	case <-time.After(4 * time.Second):
 		t.Errorf("4s after the probe timed out, its connection is still open in the TLS handshake")
+	}
+}
+
+// A name is looked up directly at the configured Resolver, never from
+// the machine's /etc/hosts file.
+func TestANameIsLookedUpAtTheResolverAndNotTheHostsFile(t *testing.T) {
+	hosts, _ := os.ReadFile("/etc/hosts")
+	if !strings.Contains(string(hosts), "localhost") {
+		t.Skip("no localhost in /etc/hosts")
+	}
+	sockets := 0
+	d := newDialer(netip.MustParseAddr("1.1.1.1"), func(string, string, syscall.RawConn) error {
+		sockets++
+		return errors.New("refused by the test")
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	addrs, err := d.lookup(ctx, "localhost")
+	if err == nil || sockets == 0 {
+		t.Errorf("lookup returned %v (%v) with %d resolver sockets; must query resolver and ignore /etc/hosts", addrs, err, sockets)
+	}
+}
+
+// lookupIPv4 resolves A records directly over UDP (following CNAMEs and
+// ignoring mismatched transaction IDs) and falls back to TCP when a UDP
+// reply is truncated.
+func TestDirectDNSLookup(t *testing.T) {
+	udpPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpPC.Close()
+
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
+	buildReply := func(req dnsmessage.Message, truncated bool) ([]byte, error) {
+		q := req.Questions[0]
+		reply := dnsmessage.Message{
+			Header: dnsmessage.Header{
+				ID:               req.ID,
+				Response:         true,
+				RecursionDesired: true,
+				Truncated:        truncated,
+			},
+			Questions: []dnsmessage.Question{q},
+		}
+		if truncated {
+			return reply.Pack()
+		}
+		switch strings.ToLower(q.Name.String()) {
+		case "direct.example.com.":
+			reply.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 10}},
+			}}
+		case "alias.example.com.":
+			target := dnsmessage.MustNewName("target.example.com.")
+			reply.Answers = []dnsmessage.Resource{
+				{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.CNAMEResource{CNAME: target},
+				},
+				{
+					Header: dnsmessage.ResourceHeader{Name: target, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 11}},
+				},
+				{
+					Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("unrelated.example.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{198, 51, 100, 99}},
+				},
+			}
+		case "big.example.com.":
+			reply.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 12}},
+			}}
+		default:
+			reply.Header.RCode = dnsmessage.RCodeNameError
+		}
+		return reply.Pack()
+	}
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := udpPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if err := req.Unpack(buf[:n]); err != nil || len(req.Questions) == 0 {
+				continue
+			}
+			// Send a stray reply with the wrong ID first for direct.example.com.
+			if strings.EqualFold(req.Questions[0].Name.String(), "direct.example.com.") {
+				stray := req
+				stray.ID ^= 0xffff
+				if pkt, err := buildReply(stray, false); err == nil {
+					udpPC.WriteTo(pkt, addr)
+				}
+			}
+			truncated := strings.EqualFold(req.Questions[0].Name.String(), "big.example.com.")
+			if pkt, err := buildReply(req, truncated); err == nil {
+				udpPC.WriteTo(pkt, addr)
+			}
+		}
+	}()
+
+	go func() {
+		for {
+			conn, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var hdr [2]byte
+				if _, err := io.ReadFull(c, hdr[:]); err != nil {
+					return
+				}
+				pkt := make([]byte, int(binary.BigEndian.Uint16(hdr[:])))
+				if _, err := io.ReadFull(c, pkt); err != nil {
+					return
+				}
+				var req dnsmessage.Message
+				if err := req.Unpack(pkt); err != nil || len(req.Questions) == 0 {
+					return
+				}
+				reply, err := buildReply(req, false)
+				if err != nil {
+					return
+				}
+				framed := make([]byte, 2+len(reply))
+				binary.BigEndian.PutUint16(framed[:2], uint16(len(reply)))
+				copy(framed[2:], reply)
+				c.Write(framed)
+			}(conn)
+		}
+	}()
+
+	dialResolver := func(ctx context.Context, network string) (net.Conn, error) {
+		var d net.Dialer
+		if network == "tcp4" {
+			return d.DialContext(ctx, "tcp4", tcpLn.Addr().String())
+		}
+		return d.DialContext(ctx, "udp4", udpPC.LocalAddr().String())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for name, want := range map[string]string{
+		"direct.example.com": "203.0.113.10",
+		"alias.example.com":  "203.0.113.11",
+		"big.example.com":    "203.0.113.12",
+	} {
+		addrs, err := lookupIPv4(ctx, name, dialResolver)
+		if err != nil || len(addrs) != 1 || addrs[0].String() != want {
+			t.Errorf("lookupIPv4(%q) = %v (%v), want [%s]", name, addrs, err, want)
+		}
+	}
+	if addrs, err := lookupIPv4(ctx, "missing.example.com", dialResolver); err == nil {
+		t.Errorf("lookupIPv4(missing) = %v, want error", addrs)
+	}
+}
+
+// Cached name lookups are scoped to (Interface, InterfaceChange): two
+// stand-in Interfaces do not share entries, a recreated tunnel does not
+// reuse stale stand-in mappings, and a background lookAgain is canceled
+// and discarded when the Interface in use changes.
+func TestNameCacheIsScopedToTheInterfaceInUse(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Unix(1000, 0)
+	answer := netip.MustParseAddr("198.18.0.10")
+	lookups := 0
+	var connected netip.AddrPort
+
+	refreshStarted := make(chan context.Context, 1)
+	releaseRefresh := make(chan struct{})
+	blockRefresh := false
+
+	d := &dialer{
+		lookup: func(ctx context.Context, _ string) ([]netip.Addr, error) {
+			mu.Lock()
+			lookups++
+			block := blockRefresh
+			ans := answer
+			mu.Unlock()
+			if block {
+				refreshStarted <- ctx
+				<-releaseRefresh
+				mu.Lock()
+				ans = answer
+				mu.Unlock()
+			}
+			return []netip.Addr{ans}, nil
+		},
+		connect: func(_ context.Context, to netip.AddrPort) (net.Conn, error) {
+			mu.Lock()
+			connected = to
+			mu.Unlock()
+			c1, c2 := net.Pipe()
+			c2.Close()
+			return c1, nil
+		},
+		now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	}
+
+	dial := func(ctx context.Context) string {
+		t.Helper()
+		c, err := d.dial(ctx, "tcp", "probe.example.com:443")
+		if err != nil {
+			t.Fatalf("dial failed: %v", err)
+		}
+		c.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		return connected.Addr().String()
+	}
+
+	// Two stand-in Interfaces do not share cached stand-in entries.
+	utun4 := ByInterface(ReachingStandIns(context.Background()), "utun4", 1)
+	if got := dial(utun4); got != "198.18.0.10" {
+		t.Fatalf("utun4 dialed %s, want 198.18.0.10", got)
+	}
+	mu.Lock()
+	answer = netip.MustParseAddr("198.18.0.20")
+	mu.Unlock()
+	utun5 := ByInterface(ReachingStandIns(context.Background()), "utun5", 2)
+	if got := dial(utun5); got != "198.18.0.20" {
+		t.Errorf("utun5 reused utun4's stand-in address: dialed %s, want 198.18.0.20", got)
+	}
+
+	// Recreating the same stand-in Interface (InterfaceChange incremented)
+	// discards stale stand-in mappings instead of reusing them for 60s.
+	mu.Lock()
+	answer = netip.MustParseAddr("198.18.0.30")
+	mu.Unlock()
+	utun5Again := ByInterface(ReachingStandIns(context.Background()), "utun5", 3)
+	if got := dial(utun5Again); got != "198.18.0.30" {
+		t.Errorf("recreated utun5 reused stale mapping: dialed %s, want 198.18.0.30", got)
+	}
+
+	// Trigger a background lookAgain on utun5 (change 3), then switch to
+	// en0 (change 4) while lookAgain is still in flight. lookAgain's
+	// context must be canceled and its late answer (en0's public IP) must
+	// not poison future lookups.
+	mu.Lock()
+	now = now.Add(lookupEvery)
+	blockRefresh = true
+	mu.Unlock()
+
+	if got := dial(utun5Again); got != "198.18.0.30" {
+		t.Fatalf("dial triggering refresh connected to %s, want 198.18.0.30", got)
+	}
+	refreshCtx := <-refreshStarted
+
+	// Interface changes to en0 (change 4); lookAgain resolves en0's public IP.
+	mu.Lock()
+	answer = netip.MustParseAddr("203.0.113.50")
+	blockRefresh = false
+	mu.Unlock()
+	d.useInterface(interfaceScope{iface: "en0", change: 4})
+
+	select {
+	case <-refreshCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("background lookAgain was not canceled on interface change")
+	}
+
+	// Even if lookAgain finishes with en0's address after cancellation,
+	// its result is discarded and cannot poison utun5 or en0.
+	close(releaseRefresh)
+	time.Sleep(20 * time.Millisecond)
+
+	mu.Lock()
+	answer = netip.MustParseAddr("198.18.0.40")
+	mu.Unlock()
+	utun5New := ByInterface(ReachingStandIns(context.Background()), "utun5", 5)
+	if got := dial(utun5New); got != "198.18.0.40" {
+		t.Errorf("after switch back to utun5, dialed %s (poisoned?), want 198.18.0.40", got)
 	}
 }

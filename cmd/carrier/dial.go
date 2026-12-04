@@ -36,20 +36,10 @@ func (c *carrier) connect(ctx context.Context, network string, dst netip.AddrPor
 	if use == (chosen{}) {
 		return nil, errNoInterface
 	}
-	if !dst.Addr().Is4() || !c.carriesTo(dst.Addr(), use) || own || c.exits[dst.Addr()] {
+	if !dst.Addr().Is4() || !sandbox.CarriesTo(dst.Addr(), c.standIns[use.name]) || own || c.exits[dst.Addr()] {
 		return nil, errNotCarried
 	}
 	return c.dialBound(ctx, use.index, network, dst.String())
-}
-
-// carriesTo is whether the Carrier carries to an address by an
-// Interface in use: to a public address by any, and to a stand-in
-// address by one where names are answered with those. Where a stand-in
-// address leads is decided where that Interface leads, by the name it
-// stands for: the Carrier does not know it, and by no other Interface
-// does the address mean anything.
-func (c *carrier) carriesTo(a netip.Addr, use chosen) bool {
-	return sandbox.PublicAddress(a) || c.standIns[use.name] && sandbox.StandInAddress(a)
 }
 
 // dialBound makes a socket bound to the interface of an index, with

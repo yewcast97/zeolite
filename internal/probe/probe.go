@@ -8,11 +8,13 @@ package probe
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +26,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
+
 	"zeolite/internal/sandbox"
 )
 
@@ -32,7 +36,9 @@ const (
 	// than a lease lasts says nothing of now, so nothing waits longer for
 	// one; but a gate that keeps a Hold waits HoldTimeout, since a late
 	// answer still says whether the connections it keeps may be kept.
-	// No request outlasts HoldTimeout, whatever its context says.
+	// HoldTimeout bounds every probe's total time, dial and TLS handshake,
+	// and an ended or failed probe releases any dial or handshake still
+	// under way.
 	Timeout     = sandbox.LeaseDuration
 	HoldTimeout = 10 * time.Second
 	// bodyLimit is more than any address takes.
@@ -42,6 +48,8 @@ const (
 	// enough for the resolver to be asked a second time.
 	lookupEvery   = time.Minute
 	lookupTimeout = 15 * time.Second
+	// dnsRetryAfter is how long a UDP query waits before retrying once.
+	dnsRetryAfter = 2 * time.Second
 )
 
 // Control is the socket option a probe's sockets carry, as a
@@ -50,9 +58,10 @@ type Control = func(network, address string, c syscall.RawConn) error
 
 // dialer opens the probe's connections: TCP over IPv4 to port 443 of a
 // public address, on sockets that carry the asker's socket option. A
-// name is resolved at the sandbox's resolver, on a socket with the same
-// option, and never at this Mac's own: under a tunnel that one may
-// answer with addresses that stand in for the real ones.
+// name is resolved directly at the sandbox's resolver, on a socket with
+// the same option, without consulting the host's resolver or hosts file:
+// under a tunnel those may answer with addresses that stand in for the
+// real ones.
 //
 // The sandbox's resolver is answered for so too, by an Interface where
 // names are answered with stand-in addresses. A probe that is sent by
@@ -60,11 +69,12 @@ type Control = func(network, address string, c syscall.RawConn) error
 // is then made to a stand-in address as to a public one: it is the one
 // address the probe URL's name has there. No other probe's is.
 //
-// The addresses of a name are kept: a probe waits for a lookup only the
-// first time, and a name query that is lost costs no probe. They are
-// looked up again every lookupEvery, beside the probes. What is kept for
-// the probes that reach stand-in addresses is kept apart: where a name
-// stands by one Interface says nothing of where it is by another.
+// The addresses of a name are kept per Interface in use and its change
+// count: a probe waits for a lookup only the first time, and a name
+// query that is lost costs no probe. They are looked up again every
+// lookupEvery, beside the probes. When the Interface in use changes or
+// its change count advances, what was kept is dropped and any background
+// lookup in flight is canceled and its result discarded.
 type dialer struct {
 	// lookup returns the IPv4 addresses of a name.
 	lookup func(ctx context.Context, name string) ([]netip.Addr, error)
@@ -72,20 +82,36 @@ type dialer struct {
 	connect func(ctx context.Context, to netip.AddrPort) (net.Conn, error)
 	now     func() time.Time
 
-	mu    sync.Mutex
-	names map[asked]*knownName
+	mu          sync.Mutex
+	scope       interfaceScope
+	gen         uint64
+	scopeCtx    context.Context
+	scopeCancel context.CancelFunc
+	names       map[asked]*knownName
 }
 
-// asked is a name as a probe asks for it: by itself, or by an Interface
-// where names are answered with stand-in addresses.
+// interfaceScope identifies one Interface in use and its change count.
+type interfaceScope struct {
+	iface  string
+	change uint64
+}
+
+// asked is a name as a probe asks for it: by itself or by an Interface
+// where names are answered with stand-in addresses, scoped to the
+// Interface in use and its change count.
 type asked struct {
 	name     string
 	standIns bool
+	scope    interfaceScope
 }
 
 // reachingStandIns is what the context of a probe carries that reaches
 // stand-in addresses.
 type reachingStandIns struct{}
+
+// interfaceScopeKey is what the context of a probe carries for the
+// Interface in use and its change count.
+type interfaceScopeKey struct{}
 
 // ReachingStandIns returns the context of a probe that is sent by an
 // Interface where names are answered with stand-in addresses: its
@@ -101,6 +127,18 @@ func ReachesStandIns(ctx context.Context) bool {
 	return reaches
 }
 
+// ByInterface returns a context scoped to one Interface in use and its
+// change count, so cached name lookups are kept apart across interfaces
+// and across interface recreations.
+func ByInterface(ctx context.Context, iface string, change uint64) context.Context {
+	return context.WithValue(ctx, interfaceScopeKey{}, interfaceScope{iface: iface, change: change})
+}
+
+func interfaceOf(ctx context.Context) interfaceScope {
+	scope, _ := ctx.Value(interfaceScopeKey{}).(interfaceScope)
+	return scope
+}
+
 // knownName is where a name was last found.
 type knownName struct {
 	addrs []netip.Addr
@@ -110,23 +148,14 @@ type knownName struct {
 }
 
 func newDialer(resolver netip.Addr, control Control) *dialer {
-	names := &net.Resolver{
-		PreferGo: true,
-		// Whatever server the resolver file names, the query goes to the
-		// sandbox's resolver.
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			transport := "udp4"
-			if strings.HasPrefix(network, "tcp") {
-				transport = "tcp4"
-			}
-			d := net.Dialer{Control: control, Timeout: HoldTimeout}
-			return d.DialContext(ctx, transport, netip.AddrPortFrom(resolver, 53).String())
-		},
+	resolverAddr := netip.AddrPortFrom(resolver, 53).String()
+	dialResolver := func(ctx context.Context, network string) (net.Conn, error) {
+		d := net.Dialer{Control: control, Timeout: HoldTimeout}
+		return d.DialContext(ctx, network, resolverAddr)
 	}
 	return &dialer{
 		lookup: func(ctx context.Context, name string) ([]netip.Addr, error) {
-			// Rooted, so that no search domain is tried.
-			return names.LookupNetIP(ctx, "ip4", strings.TrimSuffix(name, ".")+".")
+			return lookupIPv4(ctx, name, dialResolver)
 		},
 		connect: func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
 			d := net.Dialer{Control: control, Timeout: HoldTimeout}
@@ -136,15 +165,275 @@ func newDialer(resolver netip.Addr, control Control) *dialer {
 	}
 }
 
+var errWrongDNSReply = errors.New("unexpected DNS reply")
+
+// lookupIPv4 queries the configured resolver directly for IPv4 (A)
+// records of name using dnsmessage over dialResolver, never consulting
+// /etc/hosts or the system resolver.
+func lookupIPv4(ctx context.Context, name string, dialResolver func(ctx context.Context, network string) (net.Conn, error)) ([]netip.Addr, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Rooted, so that no search domain is tried.
+	fqdn := strings.TrimSuffix(name, ".") + "."
+	qname, err := dnsmessage.NewName(fqdn)
+	if err != nil {
+		return nil, fmt.Errorf("invalid DNS name %q: %w", name, err)
+	}
+	var idBytes [2]byte
+	if _, err := rand.Read(idBytes[:]); err != nil {
+		return nil, err
+	}
+	id := binary.BigEndian.Uint16(idBytes[:])
+	msg := dnsmessage.Message{
+		Header: dnsmessage.Header{
+			ID:               id,
+			RecursionDesired: true,
+		},
+		Questions: []dnsmessage.Question{{
+			Name:  qname,
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+		}},
+	}
+	query, err := msg.Pack()
+	if err != nil {
+		return nil, err
+	}
+
+	deadline := time.Now().Add(HoldTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+
+	addrs, truncated, err := exchangeDNSUDP(ctx, dialResolver, query, id, qname, deadline)
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		addrs, err = exchangeDNSTCP(ctx, dialResolver, query, id, qname, deadline)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no IPv4 address for %s", name)
+	}
+	return addrs, nil
+}
+
+func exchangeDNSUDP(ctx context.Context, dialResolver func(ctx context.Context, network string) (net.Conn, error), query []byte, id uint16, qname dnsmessage.Name, deadline time.Time) ([]netip.Addr, bool, error) {
+	conn, err := dialResolver(ctx, "udp4")
+	if err != nil {
+		return nil, false, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() {
+		conn.SetDeadline(time.Unix(1, 0))
+	})
+	defer stop()
+
+	buf := make([]byte, 4096)
+	for attempt := range 2 {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		attemptDeadline := deadline
+		if attempt == 0 {
+			if retryAt := time.Now().Add(dnsRetryAfter); retryAt.Before(attemptDeadline) {
+				attemptDeadline = retryAt
+			}
+		}
+		if err := conn.SetDeadline(attemptDeadline); err != nil {
+			return nil, false, err
+		}
+		if _, err := conn.Write(query); err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			return nil, false, err
+		}
+		for {
+			n, err := conn.Read(buf)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
+				var ne net.Error
+				if attempt == 0 && errors.As(err, &ne) && ne.Timeout() && time.Now().Before(deadline) {
+					break
+				}
+				return nil, false, err
+			}
+			addrs, truncated, err := parseDNSReply(id, qname, buf[:n])
+			if errors.Is(err, errWrongDNSReply) {
+				continue
+			}
+			return addrs, truncated, err
+		}
+	}
+	return nil, false, context.DeadlineExceeded
+}
+
+func exchangeDNSTCP(ctx context.Context, dialResolver func(ctx context.Context, network string) (net.Conn, error), query []byte, id uint16, qname dnsmessage.Name, deadline time.Time) ([]netip.Addr, error) {
+	conn, err := dialResolver(ctx, "tcp4")
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() {
+		conn.SetDeadline(time.Unix(1, 0))
+	})
+	defer stop()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	framed := make([]byte, 2+len(query))
+	binary.BigEndian.PutUint16(framed[:2], uint16(len(query)))
+	copy(framed[2:], query)
+	if _, err := conn.Write(framed); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	reply := make([]byte, int(binary.BigEndian.Uint16(hdr[:])))
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	addrs, _, err := parseDNSReply(id, qname, reply)
+	return addrs, err
+}
+
+func parseDNSReply(id uint16, qname dnsmessage.Name, pkt []byte) ([]netip.Addr, bool, error) {
+	var p dnsmessage.Parser
+	hdr, err := p.Start(pkt)
+	if err != nil || !hdr.Response || hdr.ID != id {
+		return nil, false, errWrongDNSReply
+	}
+	q, err := p.Question()
+	if err != nil || q.Type != dnsmessage.TypeA || q.Class != dnsmessage.ClassINET || !strings.EqualFold(q.Name.String(), qname.String()) {
+		return nil, false, errWrongDNSReply
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return nil, false, err
+	}
+	if hdr.Truncated {
+		return nil, true, nil
+	}
+	if hdr.RCode != dnsmessage.RCodeSuccess {
+		return nil, false, fmt.Errorf("DNS lookup failed: %s", hdr.RCode)
+	}
+	cnames := map[string]string{}
+	records := map[string][]netip.Addr{}
+	for {
+		ah, err := p.AnswerHeader()
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			break
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if ah.Class != dnsmessage.ClassINET {
+			if err := p.SkipAnswer(); err != nil {
+				return nil, false, err
+			}
+			continue
+		}
+		owner := strings.ToLower(ah.Name.String())
+		switch ah.Type {
+		case dnsmessage.TypeA:
+			r, err := p.AResource()
+			if err != nil {
+				return nil, false, err
+			}
+			records[owner] = append(records[owner], netip.AddrFrom4(r.A))
+		case dnsmessage.TypeCNAME:
+			r, err := p.CNAMEResource()
+			if err != nil {
+				return nil, false, err
+			}
+			cnames[owner] = strings.ToLower(r.CNAME.String())
+		default:
+			if err := p.SkipAnswer(); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	var addrs []netip.Addr
+	cur := strings.ToLower(qname.String())
+	for range 16 {
+		if found := records[cur]; len(found) > 0 {
+			addrs = append(addrs, found...)
+		}
+		next, ok := cnames[cur]
+		if !ok || next == cur {
+			break
+		}
+		cur = next
+	}
+	return addrs, false, nil
+}
+
+// enterScopeLocked resets cached names and cancels any in-flight
+// background refreshes when moving to a new Interface in use or change
+// count.
+func (d *dialer) enterScopeLocked(scope interfaceScope) {
+	if d.scopeCancel != nil {
+		d.scopeCancel()
+	}
+	d.gen++
+	d.scope = scope
+	d.scopeCtx, d.scopeCancel = context.WithCancel(context.Background())
+	d.names = nil
+}
+
+// useInterface updates the dialer's current Interface in use, clearing
+// cached entries and canceling any background lookups from another.
+func (d *dialer) useInterface(scope interfaceScope) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if scope == d.scope || scope.change < d.scope.change {
+		return
+	}
+	d.enterScopeLocked(scope)
+}
+
 // addresses returns where a name is: where it was last found, if it was,
 // and otherwise where a lookup finds it now.
 func (d *dialer) addresses(ctx context.Context, name asked) ([]netip.Addr, error) {
 	d.mu.Lock()
+	if name.scope != (interfaceScope{}) {
+		if name.scope.change < d.scope.change {
+			d.mu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return d.lookup(ctx, name.name)
+		}
+		if name.scope != d.scope {
+			d.enterScopeLocked(name.scope)
+		}
+	}
+	if d.scopeCtx == nil {
+		d.scopeCtx, d.scopeCancel = context.WithCancel(context.Background())
+	}
+	gen, scopeCtx := d.gen, d.scopeCtx
 	if known := d.names[name]; known != nil {
 		if d.now().Sub(known.looked) >= lookupEvery {
 			// One lookup at a time, and the probe does not wait for it.
 			known.looked = d.now()
-			go d.lookAgain(name)
+			go d.lookAgain(scopeCtx, gen, name)
 		}
 		addrs := known.addrs
 		d.mu.Unlock()
@@ -153,36 +442,30 @@ func (d *dialer) addresses(ctx context.Context, name asked) ([]netip.Addr, error
 	d.mu.Unlock()
 	addrs, err := d.lookup(ctx, name.name)
 	if err == nil {
-		d.keep(name, addrs)
+		d.keep(gen, name, addrs)
 	}
 	return addrs, err
 }
 
-// lookAgain replaces what is kept of a name with what a lookup finds. If
-// the lookup fails, what is kept stays.
-func (d *dialer) lookAgain(name asked) {
-	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+// lookAgain replaces what is kept of a name with what a lookup finds.
+// If the lookup fails or the Interface in use changed meanwhile, what
+// is kept stays (or was already dropped).
+func (d *dialer) lookAgain(scopeCtx context.Context, gen uint64, name asked) {
+	ctx, cancel := context.WithTimeout(scopeCtx, lookupTimeout)
 	defer cancel()
 	if addrs, err := d.lookup(ctx, name.name); err == nil {
-		d.keep(name, addrs)
+		d.keep(gen, name, addrs)
 	}
 }
 
-// reached is whether a probe's connection is made to an address: a
-// public IPv4 address, or a stand-in address for a probe that reaches
-// those.
-func reached(a netip.Addr, standIns bool) bool {
-	a = a.Unmap()
-	return a.Is4() && (sandbox.PublicAddress(a) || standIns && sandbox.StandInAddress(a))
-}
-
 // keep keeps the addresses a name was found at, of those a probe that
-// asks so connects to. A name found at none is not kept: the next probe
-// looks it up.
-func (d *dialer) keep(name asked, addrs []netip.Addr) {
+// asks so connects to, provided the Interface in use has not changed
+// since the lookup began. A name found at none is not kept: the next
+// probe looks it up.
+func (d *dialer) keep(gen uint64, name asked, addrs []netip.Addr) {
 	var kept []netip.Addr
 	for _, a := range addrs {
-		if reached(a, name.standIns) {
+		if sandbox.CarriesTo(a, name.standIns) {
 			kept = append(kept, a)
 		}
 	}
@@ -191,6 +474,9 @@ func (d *dialer) keep(name asked, addrs []netip.Addr) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if gen != d.gen {
+		return
+	}
 	if d.names == nil {
 		d.names = map[asked]*knownName{}
 	}
@@ -210,13 +496,13 @@ func (d *dialer) dial(ctx context.Context, _, address string) (net.Conn, error) 
 	var addrs []netip.Addr
 	if literal, err := netip.ParseAddr(host); err == nil {
 		addrs = []netip.Addr{literal}
-	} else if addrs, err = d.addresses(ctx, asked{host, standIns}); err != nil {
+	} else if addrs, err = d.addresses(ctx, asked{name: host, standIns: standIns, scope: interfaceOf(ctx)}); err != nil {
 		return nil, err
 	}
 	err = fmt.Errorf("%s has no address", host)
 	for _, a := range addrs {
 		a = a.Unmap()
-		if !reached(a, standIns) {
+		if !sandbox.CarriesTo(a, standIns) {
 			err = fmt.Errorf("%s is at %s, which is not a public IPv4 address", host, a)
 			if standIns {
 				err = fmt.Errorf("%s is at %s, which is neither a public IPv4 address nor a stand-in address", host, a)
@@ -233,7 +519,8 @@ func (d *dialer) dial(ctx context.Context, _, address string) (net.Conn, error) 
 
 // Client sends probes: each an HTTPS GET on a connection of its own.
 type Client struct {
-	http *http.Client
+	http   *http.Client
+	dialer *dialer
 }
 
 // New makes a Client whose sockets carry control and whose names are
@@ -248,7 +535,22 @@ func New(resolver netip.Addr, pin string, control Control) (*Client, error) {
 	if !resolver.Is4() || !sandbox.PublicAddress(resolver) {
 		return nil, fmt.Errorf("the resolver %s is not a public IPv4 address", resolver)
 	}
-	return newClient(pin, newDialer(resolver, control).dial)
+	d := newDialer(resolver, control)
+	c, err := newClient(pin, d.dial)
+	if err != nil {
+		return nil, err
+	}
+	c.dialer = d
+	return c, nil
+}
+
+// InterfaceInUse tells the Client which Interface is in use and its
+// change count, dropping cached lookups from any other and canceling
+// any background lookup in flight.
+func (c *Client) InterfaceInUse(iface string, change uint64) {
+	if c.dialer != nil {
+		c.dialer.useInterface(interfaceScope{iface: iface, change: change})
+	}
 }
 
 // newClient makes a Client whose connections dial opens.

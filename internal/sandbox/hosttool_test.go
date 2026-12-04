@@ -1,6 +1,8 @@
 package sandbox
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -22,6 +24,10 @@ func TestAHostToolRequestIsChecked(t *testing.T) {
 	for i := range long {
 		long[i] = "x"
 	}
+	manyEnv := make(map[string]string, HostToolMaxArgs+1)
+	for i := 0; i <= HostToolMaxArgs; i++ {
+		manyEnv[fmt.Sprintf("V%d", i)] = "1"
+	}
 	bad := []struct {
 		r   HostToolRequest
 		why string
@@ -40,9 +46,11 @@ func TestAHostToolRequestIsChecked(t *testing.T) {
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"TMPDIR": "/tmp"}}, "every run"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"PATH": "/x"}}, "every run"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{HostToolCacheEnv: "/x"}}, "every run"},
+		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"CYCLES_METAL_DISABLE_BINARY_ARCHIVES": "0"}}, "every run"},
 		// Nor is where bash and zsh find the Shell Startup File.
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"BASH_ENV": "/workspace/shared/mine"}}, "every run"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"ZDOTDIR": "/workspace/shared"}}, "every run"},
+		{HostToolRequest{Argv: []string{"ls"}, Env: manyEnv}, "variables"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"DYLD_INSERT_LIBRARIES": "/x.dylib"}}, "loader"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"A B": "x"}}, "cannot name"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"A": "x\x00y"}}, "NUL"},
@@ -57,11 +65,27 @@ func TestAHostToolRequestIsChecked(t *testing.T) {
 		{HostToolRequest{Argv: []string{"ls"}, Dir: "a/../../b"}, "steps out"},
 		{HostToolRequest{Argv: []string{"ls"}, Dir: "-C"}, "hyphen"},
 		{HostToolRequest{Argv: []string{"ls"}, Dir: "a\x00"}, "NUL"},
+		{HostToolRequest{Argv: []string{"ls"}, Dir: strings.Repeat("a/", HostToolMaxDirBytes)}, "longer than"},
 	}
 	for _, c := range bad {
 		if err := c.r.Check(); err == nil || !strings.Contains(err.Error(), c.why) {
 			t.Errorf("%.80q: %v, want an error about %q", c.r.Argv, err, c.why)
 		}
+	}
+	// A valid request of worst-case escaped bytes still fits in a Link line.
+	escaped := HostToolRequest{
+		Argv: []string{"bash", "-c", strings.Repeat("<", HostToolMaxArgBytes-20)},
+		Dir:  strings.Repeat("a", HostToolMaxDirBytes),
+	}
+	if err := escaped.Check(); err != nil {
+		t.Fatalf("a request at its bounds was refused: %v", err)
+	}
+	line, err := json.Marshal(LinkRequest{ID: 1, HostTool: &escaped})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(line)+1 > LinkMaxLine {
+		t.Errorf("an encoded valid request is %d bytes, exceeding LinkMaxLine %d", len(line)+1, LinkMaxLine)
 	}
 }
 

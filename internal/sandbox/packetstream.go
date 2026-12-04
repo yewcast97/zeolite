@@ -12,9 +12,8 @@ import (
 // packet behind its length, a 16-bit number, most significant byte
 // first. Both ends use the one codec here.
 
-// The TUN device of a sandbox: its name, its address, which is the same
-// in every sandbox and is the sandbox's own, and the largest packet it
-// carries.
+// The TUN device of a sandbox: its name and the largest packet it
+// carries. Its address is SandboxAddress.
 const (
 	TUNDevice = "tun0"
 	PacketMTU = 1500

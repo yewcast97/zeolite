@@ -134,8 +134,8 @@ type GateTelemetry struct {
 	// lease kept before that change is ended.
 	Interface       string `json:"interface,omitempty"`
 	InterfaceChange uint64 `json:"interfaceChange"`
-	// ExitAddress is what the last round of probes answered first, or
-	// the address that was not expected while the gate is locked for one.
+	// ExitAddress is what the latest probe answered, or the address that
+	// was not expected while the gate is locked for one.
 	ExitAddress string `json:"exitAddress,omitempty"`
 	// ProbeLatency is how long that answer took.
 	ProbeLatency time.Duration `json:"probeLatency,omitempty"`

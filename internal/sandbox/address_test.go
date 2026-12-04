@@ -6,12 +6,12 @@ import (
 )
 
 func TestPublicAddress(t *testing.T) {
-	public := []string{"1.1.1.1", "203.0.113.7", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111"}
+	public := []string{"1.1.1.1", "203.0.113.7", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111", "2001:db8::7"}
 	nonPublic := []string{
 		"127.0.0.1", "127.1.2.3", "10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.5.2",
 		"169.254.169.254", "100.64.0.1", "198.18.0.1", "0.0.0.0", "224.0.0.251", "255.255.255.255",
-		"::1", "::", "fe80::1", "fd00::1", "ff02::1",
-		"::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::",
+		"::1", "::", "::127.0.0.1", "fe80::1", "fd00::1", "ff02::1",
+		"::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::1", "2001::1", "2002:7f00:1::",
 	}
 	for _, s := range public {
 		if !PublicAddress(netip.MustParseAddr(s)) {
@@ -51,5 +51,32 @@ func TestStandInAddress(t *testing.T) {
 	}
 	if !within {
 		t.Errorf("%s is not among the ranges a sandbox's egress never reaches by itself", StandInAddresses)
+	}
+}
+
+func TestCarriesTo(t *testing.T) {
+	tests := []struct {
+		addr     string
+		standIns bool
+		want     bool
+	}{
+		{"1.1.1.1", false, true},
+		{"1.1.1.1", true, true},
+		{"::ffff:203.0.113.7", false, true},
+		{"198.18.0.13", false, false},
+		{"198.18.0.13", true, true},
+		{"::ffff:198.18.0.13", true, true},
+		{"10.0.0.1", true, false},
+		{"127.0.0.1", true, false},
+		{"2606:4700:4700::1111", false, false},
+		{"2606:4700:4700::1111", true, false},
+	}
+	for _, tt := range tests {
+		if got := CarriesTo(netip.MustParseAddr(tt.addr), tt.standIns); got != tt.want {
+			t.Errorf("CarriesTo(%s, %v) = %v, want %v", tt.addr, tt.standIns, got, tt.want)
+		}
+	}
+	if CarriesTo(netip.Addr{}, true) {
+		t.Error("CarriesTo(zero, true) = true")
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 
 	"zeolite/internal/sandbox"
@@ -23,8 +24,10 @@ const (
 // ruleset returns the nftables script for a config. It is loaded once,
 // in one transaction, while the namespace has no device but loopback,
 // and never edited: the only thing that changes afterwards is the
-// element of the set "open", which is the lease, and of the set "held",
-// which is the Hold, where the config asks for one.
+// element of the set "open", which is the lease, of the set "held",
+// which is the Hold where the config asks for one, and of the set
+// "standin", which holds the stand-in range while the Interface in use
+// answers names with them.
 //
 // The namespace gets one device besides loopback, the TUN device, and
 // every accept that is not loopback's names it: a packet leaves by that
@@ -69,13 +72,16 @@ func ruleset(cfg sandbox.GatekeeperConfig) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("the resolver %q: %w", cfg.Resolver, err)
 	}
+	return rulesetWith(cfg, resolver, len(standInInterfaces(cfg)) > 0), nil
+}
+
+func rulesetWith(cfg sandbox.GatekeeperConfig, resolver netip.Addr, standIns bool) string {
 	var nonPublic []string
 	for _, p := range sandbox.NonPublicPrefixes {
 		if p.Addr().Is4() {
 			nonPublic = append(nonPublic, p.String())
 		}
 	}
-	standIns := answersWithStandIns(cfg)
 	var b strings.Builder
 	w := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
 
@@ -130,7 +136,7 @@ func ruleset(cfg sandbox.GatekeeperConfig) (string, error) {
 	// public address; without this chain the packet could be forwarded.
 	w("  chain gate_forward { type filter hook forward priority 0; policy drop; }")
 	w("}")
-	return b.String(), nil
+	return b.String()
 }
 
 // leaseScript replaces the lease, the Hold, or both in one transaction:
@@ -161,16 +167,16 @@ func endScript(hold bool) string {
 	return "flush set inet zeolite open\n"
 }
 
-// answersWithStandIns is whether a config has an Allowed Interface
-// where names are answered with stand-in addresses: its ruleset then
-// has their set and their rules, and has neither otherwise.
-func answersWithStandIns(cfg sandbox.GatekeeperConfig) bool {
+// standInInterfaces returns the set of Allowed Interfaces in cfg where
+// names are answered with stand-in addresses.
+func standInInterfaces(cfg sandbox.GatekeeperConfig) map[string]bool {
+	standIns := map[string]bool{}
 	for _, ifc := range cfg.AllowedInterfaces {
 		if ifc.StandInAddresses {
-			return true
+			standIns[ifc.Name] = true
 		}
 	}
-	return false
+	return standIns
 }
 
 // standInScript makes the set of the stand-in addresses hold their

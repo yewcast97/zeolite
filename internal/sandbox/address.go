@@ -4,9 +4,10 @@ import "net/netip"
 
 // NonPublicPrefixes are the address ranges a sandbox's egress never
 // reaches: loopback, private networks, link-local, carrier-grade NAT,
-// multicast, reserved ranges, and the IPv6 ranges that embed an IPv4
-// address. The Mac's own services, the LAN, the VM and other containers
-// all live in them.
+// multicast, reserved ranges, and the non-public and IPv4-embedding
+// IPv6 ranges (IPv4-compatible, NAT64, Teredo, 6to4, unique local,
+// link-local and multicast). The Mac's own services, the LAN, the VM
+// and other containers all live in them.
 var NonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("10.0.0.0/8"),
@@ -20,12 +21,14 @@ var NonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("240.0.0.0/4"),
 
-	netip.MustParsePrefix("::/127"),       // unspecified and loopback
-	netip.MustParsePrefix("64:ff9b::/96"), // NAT64
-	netip.MustParsePrefix("2002::/16"),    // 6to4
-	netip.MustParsePrefix("fc00::/7"),     // unique local
-	netip.MustParsePrefix("fe80::/10"),    // link-local
-	netip.MustParsePrefix("ff00::/8"),     // multicast
+	netip.MustParsePrefix("::/96"),          // unspecified, loopback and IPv4-compatible
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64
+	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64
+	netip.MustParsePrefix("2001::/32"),      // Teredo
+	netip.MustParsePrefix("2002::/16"),      // 6to4
+	netip.MustParsePrefix("fc00::/7"),       // unique local
+	netip.MustParsePrefix("fe80::/10"),      // link-local
+	netip.MustParsePrefix("ff00::/8"),       // multicast
 }
 
 // StandInAddresses is the range of the stand-in addresses. What an
@@ -55,4 +58,16 @@ func PublicAddress(a netip.Addr) bool {
 		}
 	}
 	return true
+}
+
+// CarriesTo reports whether a sandbox's egress or probe may connect to
+// a: a public IPv4 address, or a stand-in address when standIns is
+// true. An IPv4-mapped IPv6 address is judged as the IPv4 address it
+// holds.
+func CarriesTo(a netip.Addr, standIns bool) bool {
+	if !a.IsValid() {
+		return false
+	}
+	a = a.Unmap()
+	return a.Is4() && (PublicAddress(a) || standIns && StandInAddress(a))
 }

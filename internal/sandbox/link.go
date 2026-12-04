@@ -58,4 +58,4 @@ type LinkAnswer struct {
 const LinkMaxAsks = 64
 
 // LinkMaxLine bounds one ask as it arrives, before it is read as JSON.
-const LinkMaxLine = 4 * HostToolMaxArgBytes
+const LinkMaxLine = 8 * HostToolMaxArgBytes
