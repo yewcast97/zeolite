@@ -2902,6 +2902,10 @@ func TestCheckStartsAgainWhatTheSetupChanged(t *testing.T) {
 	}
 	h.click("Check")
 	h.settle("the start", func() bool { return starts() == 1 && !v.busy })
+	h.click("Check")
+	if v.busy {
+		t.Fatal("Check started the sandbox again while waiting for its gate")
+	}
 	h.runs("s1")
 	first := h.connOf("s1", 0)
 
@@ -2911,6 +2915,11 @@ func TestCheckStartsAgainWhatTheSetupChanged(t *testing.T) {
 	h.tt.Frame()
 	if _, closed := first.state(); starts() != 1 || len(h.backend.stopped) != 0 || closed {
 		t.Fatalf("Check with nothing changed started the sandbox %d times and stopped it %d times; its shell closed: %v", starts(), len(h.backend.stopped), closed)
+	}
+	h.replace("Name", "Renamed")
+	h.click("Check")
+	if _, closed := first.state(); v.busy || closed {
+		t.Fatal("renaming the sandbox restarted its workstation")
 	}
 	// Another resolver: Check starts it again, its Setup still shown,
 	// and what was in its Pane ended with the workstation.

@@ -353,6 +353,8 @@ func (d *Dashboard) start(id string) {
 
 // sameStart is whether two configs start the same sandbox.
 func sameStart(a, b sandbox.Config) bool {
+	// The display name belongs to the Card; it does not configure the workstation.
+	a.Name, b.Name = "", ""
 	x, errX := json.Marshal(a)
 	y, errY := json.Marshal(b)
 	return errX == nil && errY == nil && bytes.Equal(x, y)
@@ -372,7 +374,7 @@ func (d *Dashboard) run(id string) {
 		v.errs = errs
 		return
 	}
-	live := running(v.status.State)
+	live := v.live()
 	if live && sameStart(v.running, *cfg) {
 		return
 	}
