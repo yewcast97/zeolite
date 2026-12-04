@@ -2,7 +2,11 @@ package hostwatch
 
 import (
 	"net"
+	"net/netip"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"zeolite/internal/sandbox"
 )
@@ -15,21 +19,21 @@ func TestParseSSID(t *testing.T) {
   SSID : Office Network 5G
   Security : WPA2_PSK
 }`
-	if ssid, ok := parseSSID(summary); !ok || ssid != "Office Network 5G" {
-		t.Errorf("parsed %q, %v", ssid, ok)
+	if ssid, ok, redacted := parseSSID(summary); !ok || redacted || ssid != "Office Network 5G" {
+		t.Errorf("parsed %q, ok=%v, redacted=%v", ssid, ok, redacted)
 	}
 	// BSSID is not the SSID.
-	if _, ok := parseSSID("  BSSID : aa:bb:cc:dd:ee:ff\n  InterfaceType : Ethernet\n"); ok {
-		t.Error("a summary without an SSID gave one")
+	if ssid, ok, redacted := parseSSID("  BSSID : aa:bb:cc:dd:ee:ff\n  InterfaceType : Ethernet\n"); ok || redacted || ssid != "" {
+		t.Errorf("a summary without an SSID gave %q, ok=%v, redacted=%v", ssid, ok, redacted)
 	}
-	if _, ok := parseSSID("  SSID : <redacted>\n"); ok {
-		t.Error("a withheld name counts as a name")
+	if ssid, ok, redacted := parseSSID("  SSID : <redacted>\n"); ok || !redacted || ssid != "" {
+		t.Errorf("a withheld name gave %q, ok=%v, redacted=%v, want redacted=true", ssid, ok, redacted)
 	}
 }
 
 func TestMet(t *testing.T) {
 	reads := 0
-	w := &Watchdog{readSSIDs: func() []string { reads++; return []string{"Office"} }}
+	w := &Watchdog{readSSIDs: func() ([]string, bool) { reads++; return []string{"Office"}, false }}
 	office := sandbox.HostCondition{Kind: sandbox.WiFiSSID, Value: "Office"}
 	cafe := sandbox.HostCondition{Kind: sandbox.WiFiSSID, Value: "Cafe"}
 
@@ -51,9 +55,142 @@ func TestMet(t *testing.T) {
 	}
 
 	// A name that cannot be read is unmet.
-	w = &Watchdog{readSSIDs: func() []string { return nil }}
+	w = &Watchdog{readSSIDs: func() ([]string, bool) { return nil, false }}
 	if w.Met([]sandbox.HostCondition{office}) {
 		t.Error("an unreadable network name is met")
+	}
+}
+
+// When macOS 15+ redacts the Wi-Fi SSID, Wi-Fi Host Conditions remain
+// unmet and the Watchdog logs clear Location Services guidance once
+// rather than failing silently or spamming the log.
+func TestMetLogsLocationServicesGuidanceWhenSSIDIsRedacted(t *testing.T) {
+	var mu sync.Mutex
+	var said []string
+	redacted := true
+	var ssids []string
+	w := &Watchdog{
+		readSSIDs: func() ([]string, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			return ssids, redacted
+		},
+		say: func(line string) {
+			mu.Lock()
+			defer mu.Unlock()
+			said = append(said, line)
+		},
+	}
+	office := []sandbox.HostCondition{{Kind: sandbox.WiFiSSID, Value: "Office"}}
+	if w.Met(office) {
+		t.Fatal("a redacted Wi-Fi SSID met a Host Condition")
+	}
+	if w.Met(office) {
+		t.Fatal("a redacted Wi-Fi SSID met a Host Condition on repeat check")
+	}
+	mu.Lock()
+	if len(said) != 1 || !strings.Contains(said[0], "Location Services") || !strings.Contains(said[0], "<redacted>") {
+		t.Fatalf("expected one Location Services guidance log, got %q", said)
+	}
+	mu.Unlock()
+
+	// After Forget, redaction is logged again once, and once Location
+	// Services grants the real SSID, the Host Condition holds.
+	w.Forget()
+	if w.Met(office) {
+		t.Fatal("redacted SSID met after Forget")
+	}
+	mu.Lock()
+	if len(said) != 2 {
+		t.Fatalf("expected second log after Forget, got %q", said)
+	}
+	ssids, redacted = []string{"Office"}, false
+	mu.Unlock()
+	w.Forget()
+	if !w.Met(office) {
+		t.Fatal("real SSID did not meet Host Condition")
+	}
+}
+
+// Reading Wi-Fi SSIDs does not hold w.mu, so Forget returns at once
+// even while ipconfig is still running, and discards the pre-Forget
+// reading when it completes.
+func TestForgetDoesNotBlockWhileReadingSSIDs(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	w := &Watchdog{
+		readSSIDs: func() ([]string, bool) {
+			mu.Lock()
+			calls++
+			n := calls
+			mu.Unlock()
+			started <- struct{}{}
+			if n == 1 {
+				<-release
+				return []string{"BeforeSleep"}, false
+			}
+			return []string{"AfterWake"}, false
+		},
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- w.Met([]sandbox.HostCondition{{Kind: sandbox.WiFiSSID, Value: "BeforeSleep"}})
+	}()
+	<-started
+
+	forgot := make(chan struct{})
+	go func() {
+		w.Forget()
+		close(forgot)
+	}()
+	select {
+	case <-forgot:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("Forget blocked while readSSIDs was running")
+	}
+	close(release)
+	<-done
+
+	// The pre-Forget reading was discarded, so the next Met reads afresh.
+	if !w.Met([]sandbox.HostCondition{{Kind: sandbox.WiFiSSID, Value: "AfterWake"}}) {
+		t.Error("Met after Forget did not read afresh")
+	}
+	if w.Met([]sandbox.HostCondition{{Kind: sandbox.WiFiSSID, Value: "BeforeSleep"}}) {
+		t.Error("stale pre-Forget SSID remained cached")
+	}
+}
+
+// interfacesOf keeps only up non-loopback interfaces with an IPv4
+// address that lead out through a router or point-to-point link,
+// ordering system-named hardware ports first.
+func TestInterfacesFilteringAndOrder(t *testing.T) {
+	addr := func(s string) []netip.Addr { return []netip.Addr{netip.MustParseAddr(s)} }
+	seen := []seenInterface{
+		{Name: "lo0", Index: 1, Up: true, Loopback: true, Addrs: addr("127.0.0.1")},
+		{Name: "utun4", Index: 30, Up: true, PointToPoint: true, Addrs: addr("10.8.0.2")},
+		{Name: "bridge100", Index: 26, Up: true, Hardware: true, Addrs: addr("192.168.64.1")},
+		{Name: "en0", Index: 11, Up: true, Hardware: true, Addrs: addr("192.168.1.20")},
+		{Name: "en6", Index: 15, Up: false, Hardware: true, Addrs: addr("10.1.0.7")},
+		{Name: "en7", Index: 16, Up: true, Hardware: true},
+		{Name: "bad name", Index: 17, Up: true, PointToPoint: true, Addrs: addr("10.2.0.1")},
+	}
+	routers := map[int]netip.Addr{11: netip.MustParseAddr("192.168.1.1"), 15: netip.MustParseAddr("10.1.0.1")}
+	titles := map[string]string{"en0": "Wi-Fi", "bridge100": "Bridge"}
+	got := interfacesOf(seen, routers, titles)
+	want := []Interface{
+		{Name: "en0", Title: "Wi-Fi"},
+		{Name: "utun4", Title: ""},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("interfacesOf returned %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("interface %d is %+v, want %+v", i, got[i], want[i])
+		}
 	}
 }
 
@@ -61,8 +198,9 @@ func TestMet(t *testing.T) {
 // a name an Allowed Interface takes and an address, and loopback, which
 // leads nowhere, is not among them.
 func TestThisMacsInterfaces(t *testing.T) {
+	got := Interfaces()
 	seen := map[string]bool{}
-	for _, ifc := range Interfaces() {
+	for _, ifc := range got {
 		if !sandbox.ValidInterfaceName(ifc.Name) || ifc.Name == "lo0" {
 			t.Errorf("%q is offered as an Interface", ifc.Name)
 		}
@@ -70,10 +208,32 @@ func TestThisMacsInterfaces(t *testing.T) {
 			t.Errorf("%s is offered twice", ifc.Name)
 		}
 		seen[ifc.Name] = true
-		if ifi, err := net.InterfaceByName(ifc.Name); err != nil || ipv4Of(*ifi) == "" {
+		if ifi, err := net.InterfaceByName(ifc.Name); err != nil || len(ipv4Addrs(*ifi)) == 0 {
 			t.Errorf("%s is offered with no IPv4 address (%v)", ifc.Name, err)
 		}
 	}
+	if len(got) == 0 {
+		// Fail instead of silently passing with zero results when this Mac
+		// actually has an up non-loopback IPv4 interface with a route or P2P link.
+		if hasActiveNonLoopbackIPv4(t) {
+			t.Fatal("Interfaces() returned no interfaces on a Mac with active IPv4 interfaces")
+		}
+		t.Skip("this Mac has no active non-loopback IPv4 interface")
+	}
+}
+
+func hasActiveNonLoopbackIPv4(t *testing.T) bool {
+	t.Helper()
+	all, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ifi := range all {
+		if ifi.Flags&net.FlagUp != 0 && ifi.Flags&net.FlagLoopback == 0 && len(ipv4Addrs(ifi)) > 0 && (strings.HasPrefix(ifi.Name, "en") || ifi.Flags&net.FlagPointToPoint != 0) {
+			return true
+		}
+	}
+	return false
 }
 
 // What the system calls a port is read from its own listing, by the

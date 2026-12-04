@@ -24,14 +24,18 @@ func defaultRoute(index, flags int, gateway route.Addr) *route.RouteMessage {
 // `default 192.168.1.1 UGScg`, the other two `default link#N UCSIg`.
 func TestRoutersOfARoutingTable(t *testing.T) {
 	const (
-		up      = syscall.RTF_UP
-		gateway = syscall.RTF_GATEWAY
-		static  = syscall.RTF_STATIC
-		cloning = syscall.RTF_CLONING
-		scoped  = syscall.RTF_IFSCOPE
+		up        = syscall.RTF_UP
+		gateway   = syscall.RTF_GATEWAY
+		static    = syscall.RTF_STATIC
+		cloning   = syscall.RTF_CLONING
+		scoped    = syscall.RTF_IFSCOPE
+		host      = syscall.RTF_HOST
+		reject    = syscall.RTF_REJECT
+		blackhole = syscall.RTF_BLACKHOLE
 	)
 	router := &route.Inet4Addr{IP: [4]byte{192, 168, 1, 1}}
 	second := &route.Inet4Addr{IP: [4]byte{10, 0, 0, 1}}
+	unspecified := &route.Inet4Addr{}
 	notDefault := defaultRoute(40, up|gateway|static, router)
 	notDefault.Addrs[syscall.RTAX_DST] = &route.Inet4Addr{IP: [4]byte{10, 8, 0, 0}}
 	halfDefault := defaultRoute(41, up|gateway|static, router)
@@ -46,6 +50,11 @@ func TestRoutersOfARoutingTable(t *testing.T) {
 		// The flag without a router's address, and a route that is down.
 		defaultRoute(31, up|gateway|static, &route.LinkAddr{Index: 31}),
 		defaultRoute(32, gateway|static, router),
+		// Host, reject, blackhole, and 0.0.0.0 gateway routes are not usable routers.
+		defaultRoute(33, up|gateway|host, router),
+		defaultRoute(34, up|gateway|reject, router),
+		defaultRoute(35, up|gateway|blackhole, router),
+		defaultRoute(36, up|gateway|static, unspecified),
 		// Routes through a router that are not the default route: to a
 		// network, and to half of all addresses, as a tunnel adds them.
 		notDefault,
@@ -67,6 +76,17 @@ func TestRoutersOfARoutingTable(t *testing.T) {
 // The real routing table of this Mac is read without a program, and a
 // router it names is an IPv4 address.
 func TestThisMacsRoutingTableIsRead(t *testing.T) {
+	rib, err := route.FetchRIB(syscall.AF_INET, route.RIBTypeRoute, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages, err := route.ParseRIB(route.RIBTypeRoute, rib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) == 0 {
+		t.Fatal("the kernel IPv4 routing table returned zero messages")
+	}
 	routers, err := defaultRouters()
 	if err != nil {
 		t.Fatal(err)
@@ -75,5 +95,11 @@ func TestThisMacsRoutingTableIsRead(t *testing.T) {
 		if index <= 0 || !router.Is4() || router.IsUnspecified() {
 			t.Errorf("interface %d has the router %v", index, router)
 		}
+	}
+	if len(routers) == 0 {
+		if hasActiveNonLoopbackIPv4(t) {
+			t.Fatal("defaultRouters() returned no routers on a Mac with active IPv4 interfaces")
+		}
+		t.Skip("this Mac has no active IPv4 default route")
 	}
 }

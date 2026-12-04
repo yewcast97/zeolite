@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -80,6 +81,30 @@ func TestPrepareWritesThroughNoLink(t *testing.T) {
 	}
 	if info, err := os.Lstat(marker); err != nil || !info.Mode().IsRegular() {
 		t.Errorf("the marker is %v (%v), want a file", info, err)
+	}
+	// Concurrent Prepare calls use unique temporary files and leave none behind.
+	fresh := New(filepath.Join(t.TempDir(), "zeolite", "shared.noindex"))
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = fresh.Prepare()
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("concurrent Prepare %d failed: %v", i, err)
+		}
+	}
+	entries, err := os.ReadDir(fresh.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != MarkerName {
+		t.Errorf("unexpected files left in Shared Folders root: %v", entries)
 	}
 }
 

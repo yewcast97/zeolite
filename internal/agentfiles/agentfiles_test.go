@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -160,6 +161,10 @@ func unlock(path string) {
 		return
 	}
 	unix.Chflags(path, 0)
+	if parent, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY, 0); err == nil {
+		clearACL(parent, filepath.Base(path))
+		unix.Close(parent)
+	}
 	if !info.IsDir() {
 		return
 	}
@@ -207,6 +212,62 @@ func (l *left) mode(path string, mode os.FileMode) {
 	l.t.Helper()
 	if err := os.Chmod(path, mode); err != nil {
 		l.t.Fatal(err)
+	}
+}
+
+// Darwin ACL constants (sys/kauth.h) for attaching a deny ACE to the
+// well-known everyone GUID without OpenDirectory.
+const (
+	kauthACEDeny            = 2
+	kauthVnodeListDirectory = 1 << 1
+	kauthVnodeDelete        = 1 << 4
+	kauthVnodeDeleteChild   = 1 << 6
+	kauthVnodeSearch        = 1 << 3
+)
+
+var everyoneGUID = [16]byte{
+	0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd,
+	0xef, 0xab, 0xcd, 0xef, 0x00, 0x00, 0x00, 0x0c,
+}
+
+type kauthACE struct {
+	applicable [16]byte
+	flags      uint32
+	rights     uint32
+}
+
+type oneDenyACL struct {
+	ref  attrReference
+	fsec kauthFilesec
+	ace  kauthACE
+}
+
+// denyACL attaches a deny ACE for everyone with the given rights to
+// path without following links.
+func (l *left) denyACL(path string, rights uint32) {
+	l.t.Helper()
+	dir, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	defer unix.Close(dir)
+	buf := oneDenyACL{
+		ref: attrReference{
+			offset: int32(unsafe.Sizeof(attrReference{})),
+			length: uint32(unsafe.Sizeof(kauthFilesec{}) + unsafe.Sizeof(kauthACE{})),
+		},
+		fsec: kauthFilesec{
+			magic:      kauthFilesecMagic,
+			entryCount: 1,
+		},
+		ace: kauthACE{
+			applicable: everyoneGUID,
+			flags:      kauthACEDeny,
+			rights:     rights,
+		},
+	}
+	if err := setAttr(dir, filepath.Base(path), unix.ATTR_CMN_EXTENDED_SECURITY, unsafe.Pointer(&buf), unsafe.Sizeof(buf)); err != nil {
+		l.t.Fatalf("setting the ACL of %s: %v", path, err)
 	}
 }
 
@@ -282,6 +343,24 @@ func TestRemoveDeletesWhatWasLeftToStay(t *testing.T) {
 			l.file(filepath.Join(l.tree, "file"))
 			l.mode(l.tree, 0o500)
 			l.flag(l.tree, unix.UF_IMMUTABLE)
+		},
+		"a file with an ACL that forbids deleting it": func(l *left) {
+			l.denyACL(l.file(filepath.Join(l.tree, "kept")), kauthVnodeDelete)
+		},
+		"a folder with an ACL that forbids deleting what it holds": func(l *left) {
+			dir := l.dir(filepath.Join(l.tree, "kept"))
+			l.file(filepath.Join(dir, "file"))
+			l.denyACL(dir, kauthVnodeDeleteChild)
+		},
+		"a folder with an ACL that forbids listing and deleting it": func(l *left) {
+			dir := l.dir(filepath.Join(l.tree, "kept"))
+			l.file(filepath.Join(dir, "file"))
+			l.denyACL(dir, kauthVnodeListDirectory|kauthVnodeSearch|kauthVnodeDelete|kauthVnodeDeleteChild)
+		},
+		"a file with both an immutable flag and a deny ACL": func(l *left) {
+			kept := l.file(filepath.Join(l.tree, "kept"))
+			l.denyACL(kept, kauthVnodeDelete)
+			l.flag(kept, unix.UF_IMMUTABLE)
 		},
 	} {
 		l := newLeft(t)
@@ -407,8 +486,146 @@ func TestTheWalkStaysOnItsVolume(t *testing.T) {
 	}
 	loosen(folder, "tree", st.Dev+1)
 	is("taken for another volume's,", 0o550, 0o500, unix.UF_APPEND, unix.UF_IMMUTABLE)
+	aclTree := l.dir(filepath.Join(l.folder, "acl-tree"))
+	aclFile := l.file(filepath.Join(aclTree, "acl-kept"))
+	l.denyACL(aclFile, kauthVnodeDelete)
+	loosen(folder, "acl-tree", st.Dev+1)
+	if err := os.Remove(aclFile); err == nil {
+		t.Error("loosen on another volume stripped the ACL")
+	}
 	loosen(folder, "tree", st.Dev)
 	is("on its own volume,", 0o700, 0o700, 0, 0)
+	loosen(folder, "acl-tree", st.Dev)
+	if err := os.Remove(aclFile); err != nil {
+		t.Errorf("after loosen on its own volume, the ACL still prevented deleting: %v", err)
+	}
+}
+
+// Removing a tree stays on the volume it began on: an entry whose
+// device number differs is neither loosened nor traversed nor deleted,
+// while one on the same volume is deleted.
+func TestRemoveStaysOnItsVolume(t *testing.T) {
+	l := newLeft(t)
+	inner := l.dir(filepath.Join(l.tree, "inner"))
+	kept := l.file(filepath.Join(inner, "kept"))
+	l.flag(kept, unix.UF_IMMUTABLE)
+	l.mode(inner, 0o500)
+	l.flag(inner, unix.UF_APPEND)
+	l.mode(l.tree, 0o550)
+
+	folder, err := unix.Open(l.folder, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(folder)
+	var st unix.Stat_t
+	if err := unix.Fstat(folder, &st); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeTree(folder, "tree", st.Dev+1); err == nil {
+		t.Fatal("removing an entry taken for another volume's succeeded")
+	}
+	if got := modeOf(t, l.tree); got != 0o550 {
+		t.Errorf("the tree's mode changed to %o", got)
+	}
+	if mode, flags := modeOf(t, inner), flagsOf(t, inner); mode != 0o500 || flags != unix.UF_APPEND {
+		t.Errorf("inner changed to mode %o flags %#x", mode, flags)
+	}
+	if got := flagsOf(t, kept); got != unix.UF_IMMUTABLE {
+		t.Errorf("kept's flags changed to %#x", got)
+	}
+	if err := removeTree(folder, "tree", st.Dev); err != nil {
+		t.Fatalf("removing on its own volume: %v", err)
+	}
+	if _, err := os.Lstat(l.tree); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the tree is still there (%v)", err)
+	}
+}
+
+// A tree deeper than the process may have files open is still deleted,
+// even when its deepest folders are read-only and immutable. A folder
+// with more entries than one listing batch is deleted completely too.
+func TestRemoveDeletesDeepAndWideTrees(t *testing.T) {
+	l := newLeft(t)
+	var prev unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &prev); err != nil {
+		t.Fatal(err)
+	}
+	const limit = 64
+	if prev.Cur > limit {
+		low := unix.Rlimit{Cur: limit, Max: prev.Max}
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &low); err != nil {
+			t.Fatalf("lowering RLIMIT_NOFILE: %v", err)
+		}
+		t.Cleanup(func() { unix.Setrlimit(unix.RLIMIT_NOFILE, &prev) })
+	}
+
+	const depth = 160
+	here, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(here) })
+	if err := os.Chdir(l.tree); err != nil {
+		t.Fatal(err)
+	}
+	var midDir string
+	for level := range depth {
+		if err := os.Mkdir("d", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir("d"); err != nil {
+			t.Fatal(err)
+		}
+		if level == depth/2 {
+			midDir, err = os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.WriteFile("leaf", []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Chflags("leaf", unix.UF_IMMUTABLE); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(".", 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(here); err != nil {
+		t.Fatal(err)
+	}
+	// Seal a directory half-way down so descent must loosen before eviction
+	// and re-descend cleanly on ascent.
+	l.mode(midDir, 0)
+	l.flag(midDir, unix.UF_IMMUTABLE)
+	// Control: os.Root.RemoveAll fails on a tree deeper than RLIMIT_NOFILE.
+	root, err := os.OpenRoot(l.folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controlErr := root.RemoveAll("tree")
+	root.Close()
+	if controlErr == nil {
+		t.Fatal("os.Root.RemoveAll deleted a tree deeper than RLIMIT_NOFILE")
+	}
+
+	// Make a wide folder spanning several listing batches after the control
+	// so Remove must delete every batch itself.
+	wide := l.dir(filepath.Join(l.tree, "wide"))
+	for i := range readdirBatch*2 + 37 {
+		if err := os.WriteFile(filepath.Join(wide, fmt.Sprintf("f-%04d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := Remove(l.folder, "tree"); err != nil {
+		t.Fatalf("Remove on deep and wide tree: %v", err)
+	}
+	if _, err := os.Lstat(l.tree); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the tree is still there (%v)", err)
+	}
 }
 
 // A tree is named by one name in its folder, and by nothing that leads

@@ -29,10 +29,11 @@ func defaultRouters() (map[int]netip.Addr, error) {
 // bound to such an interface still connects without an error, which is
 // why the table is asked and not the socket.
 func routersOf(messages []route.Message) map[int]netip.Addr {
+	const rejected = syscall.RTF_HOST | syscall.RTF_REJECT | syscall.RTF_BLACKHOLE
 	routers := map[int]netip.Addr{}
 	for _, m := range messages {
 		rm, ok := m.(*route.RouteMessage)
-		if !ok || rm.Flags&syscall.RTF_UP == 0 || rm.Flags&syscall.RTF_GATEWAY == 0 {
+		if !ok || rm.Flags&syscall.RTF_UP == 0 || rm.Flags&syscall.RTF_GATEWAY == 0 || rm.Flags&rejected != 0 {
 			continue
 		}
 		if len(rm.Addrs) <= syscall.RTAX_NETMASK {
@@ -46,7 +47,7 @@ func routersOf(messages []route.Message) map[int]netip.Addr {
 			continue
 		}
 		gateway, ok := rm.Addrs[syscall.RTAX_GATEWAY].(*route.Inet4Addr)
-		if !ok {
+		if !ok || gateway.IP == [4]byte{} {
 			continue
 		}
 		routers[rm.Index] = netip.AddrFrom4(gateway.IP)

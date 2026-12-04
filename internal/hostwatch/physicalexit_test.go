@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -485,7 +486,7 @@ func TestAChangedInterfaceIsReadAgain(t *testing.T) {
 // an answer to a probe sent before is thrown away.
 func TestForget(t *testing.T) {
 	m, o := newMac(t, en0)
-	w := &Watchdog{readSSIDs: func() []string { return nil }, physical: o}
+	w := &Watchdog{readSSIDs: func() ([]string, bool) { return nil, false }, physical: o}
 	m.exits["en0"] = "203.0.113.7"
 	read(t, o, "utun9", oneURL)
 	if _, known := w.PhysicalExitAddresses("utun9", oneURL); !known {
@@ -534,7 +535,7 @@ func TestForget(t *testing.T) {
 	}
 	// The Wi-Fi networks are read afresh too.
 	reads := 0
-	w.readSSIDs = func() []string { reads++; return []string{"Office"} }
+	w.readSSIDs = func() ([]string, bool) { reads++; return []string{"Office"}, false }
 	office := []sandbox.HostCondition{{Kind: sandbox.WiFiSSID, Value: "Office"}}
 	w.Met(office)
 	w.Forget()
@@ -614,6 +615,102 @@ func TestOneRoundAtATime(t *testing.T) {
 	}
 }
 
+// Concurrent heartbeats woken together (as BeatNow fans out across
+// sandboxes with identical gate settings) read now inside the lock and
+// never delete or remake a live reading.
+func TestConcurrentHeartbeatsKeepALiveReading(t *testing.T) {
+	m, o := newMac(t, en0)
+	m.exits["en0"] = "203.0.113.7"
+	o.now = func() time.Time { return time.Now().Round(0) }
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, known := o.addresses("utun9", oneURL); known {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never known")
+		}
+	}
+	m.mu.Lock()
+	askersBefore := m.askers["en0"]
+	m.mu.Unlock()
+
+	const sandboxes, beats = 3, 5000
+	var unknown atomic.Int64
+	wake := make([]chan struct{}, sandboxes)
+	var done sync.WaitGroup
+	var round sync.WaitGroup
+	for g := range wake {
+		wake[g] = make(chan struct{})
+		done.Add(1)
+		go func(ch chan struct{}) {
+			defer done.Done()
+			for range ch {
+				if _, known := o.addresses("utun9", oneURL); !known {
+					unknown.Add(1)
+				}
+				round.Done()
+			}
+		}(wake[g])
+	}
+	for range beats {
+		round.Add(sandboxes)
+		for _, ch := range wake {
+			ch <- struct{}{}
+		}
+		round.Wait()
+	}
+	for _, ch := range wake {
+		close(ch)
+	}
+	done.Wait()
+	settled(t, o)
+	m.mu.Lock()
+	askersAfter := m.askers["en0"]
+	m.mu.Unlock()
+	if unknown.Load() != 0 {
+		t.Errorf("%d heartbeats reported not known on a live reading", unknown.Load())
+	}
+	if remade := askersAfter - askersBefore; remade != 0 {
+		t.Errorf("the live reading was remade %d times", remade)
+	}
+}
+
+// A reading superseded by an interface change does not log silence or
+// recovery when its in-flight Round finishes.
+func TestSupersededReadingLogsNoSilenceOrRecovery(t *testing.T) {
+	m, o := newMac(t, en0)
+	m.exits["en0"] = ""
+	hold := make(chan struct{})
+	m.hold = hold
+	o.addresses("utun9", oneURL)
+	for deadline := time.Now().Add(5 * time.Second); m.probes("en0") == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the initial Round was never sent")
+		}
+	}
+	// Interface changes while the failing Round is in flight; the new
+	// reading answers cleanly.
+	next := en0
+	next.Router = netip.MustParseAddr("192.168.1.254")
+	m.set(func() {
+		m.physical = []physicalInterface{next}
+		m.exits["en0"] = "203.0.113.7"
+		m.hold = nil
+	})
+	o.addresses("utun9", oneURL)
+	settled(t, o)
+	// Now let the superseded failing Round finish.
+	close(hold)
+	// Wait briefly for the superseded goroutine to exit.
+	time.Sleep(20 * time.Millisecond)
+	m.mu.Lock()
+	said := append([]string(nil), m.said...)
+	m.mu.Unlock()
+	if len(said) != 0 {
+		t.Errorf("superseded reading logged %q, want nothing", said)
+	}
+}
+
 // On this Mac: its physical Interfaces are read from the real routing table,
 // and each is one a sandbox could be configured with. Loopback and a
 // tunnel are none.
@@ -629,6 +726,13 @@ func TestThisMacsPhysicalInterfaces(t *testing.T) {
 		if !sandbox.ValidInterfaceName(ifc.Name) || ifc.Index <= 0 || ifc.Addrs == "" || !ifc.Router.Is4() {
 			t.Errorf("a physical Interface is read as %+v", ifc)
 		}
+	}
+	if len(physical) == 0 {
+		routers, err := defaultRouters()
+		if err == nil && len(routers) > 0 && hasActiveNonLoopbackIPv4(t) {
+			t.Fatal("lookAtPhysicalInterfaces() returned zero physical Interfaces despite active routed interfaces")
+		}
+		t.Skip("this Mac has no active routed physical Interface")
 	}
 	t.Logf("this Mac has %d physical Interfaces", len(physical))
 }

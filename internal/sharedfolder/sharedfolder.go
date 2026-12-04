@@ -91,16 +91,15 @@ func (f *Folders) Prepare() (markerToken string, err error) {
 		return "", err
 	}
 	markerToken = rand.Text()
-	// Written beside and renamed over, into a file that must be new: a
+	// Written beside and renamed over, into a unique temporary file: a
 	// link put where the marker was is replaced, never written through.
 	marker := filepath.Join(f.root, MarkerName)
-	if err := os.Remove(marker + ".tmp"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	file, err := os.OpenFile(marker+".tmp", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := os.CreateTemp(f.root, MarkerName+".*")
 	if err != nil {
 		return "", err
 	}
+	tmp := file.Name()
+	defer os.Remove(tmp)
 	_, err = file.WriteString(markerToken + "\n")
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
@@ -108,7 +107,7 @@ func (f *Folders) Prepare() (markerToken string, err error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.Rename(marker+".tmp", marker); err != nil {
+	if err := os.Rename(tmp, marker); err != nil {
 		return "", err
 	}
 	return markerToken, nil

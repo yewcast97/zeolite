@@ -54,10 +54,10 @@ func (t *Tools) installGPU() error {
 			return err
 		}
 	}
-	set := "export " + shimVariable + "=" + shellQuote(t.gpu.shim) + "\n"
+	set := "export " + shimVariable + "=" + ShellQuote(t.gpu.shim) + "\n"
 	// The wrapper is started under the name of its link, which is the
 	// program's: it becomes Homebrew's program of that name.
-	wrapper := "#!/bin/sh\n" + set + "exec " + shellQuote(t.homebrewBin) + `/"${0##*/}" "$@"` + "\n"
+	wrapper := "#!/bin/sh\n" + set + "exec " + ShellQuote(t.homebrewBin) + `/"${0##*/}" "$@"` + "\n"
 	for _, file := range []struct {
 		path string
 		data []byte
@@ -75,21 +75,36 @@ func (t *Tools) installGPU() error {
 }
 
 // writeFile makes a file hold data, replacing it whole where it holds
-// anything else.
+// anything else or is a link.
 func writeFile(path string, data []byte, mode os.FileMode) error {
-	if have, err := os.ReadFile(path); err == nil && bytes.Equal(have, data) {
-		return os.Chmod(path, mode)
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		if have, err := os.ReadFile(path); err == nil && bytes.Equal(have, data) {
+			return os.Chmod(path, mode)
+		}
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
-// shellQuote writes a path as one word of a shell's.
-func shellQuote(path string) string {
-	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+// ShellQuote writes a string as one single-quoted word of a shell's.
+func ShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // syncWrappers makes the folder of the Homebrew Wrappers hold one for
@@ -98,8 +113,6 @@ func shellQuote(path string) string {
 // and a script that another reads by its name (gettext.sh) must be
 // found as itself.
 func (t *Tools) syncWrappers() error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	entries, err := os.ReadDir(t.homebrewBin)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -110,6 +123,8 @@ func (t *Tools) syncWrappers() error {
 			want[e.Name()] = true
 		}
 	}
+	t.wrappersMu.Lock()
+	defer t.wrappersMu.Unlock()
 	have, err := os.ReadDir(t.gpu.wrappers)
 	if err != nil {
 		return err

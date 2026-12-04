@@ -212,7 +212,8 @@ func TestTheWallAsItIsWritten(t *testing.T) {
 		"(deny syscall-mig (kernel-mig-routine host_get_io_master))",
 		"(deny syscall-mig (kernel-mig-routine io_registry_get_root_entry io_registry_create_iterator io_registry_entry_create_iterator io_registry_iterator_enter_entry io_registry_iterator_exit_entry io_registry_entry_from_path io_registry_entry_from_path_ool io_registry_entry_get_name io_registry_entry_get_name_in_plane io_registry_entry_get_path io_registry_entry_get_path_ool io_registry_entry_get_location_in_plane io_registry_entry_get_child_iterator io_registry_entry_get_parent_iterator io_registry_entry_in_plane io_registry_entry_get_registry_entry_id io_object_get_class io_object_get_superclass io_object_get_bundle_identifier io_catalog_get_data io_catalog_get_gen_count))",
 		`(deny file-read* file-test-existence file-map-executable (subpath "/System/Volumes"))`,
-		`(deny file-read* file-test-existence (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/(INSTALL_RECEIPT\.json|homebrew\.[^/]+\.(plist|service))$"))`,
+		`(deny file-read* file-test-existence (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/(INSTALL_RECEIPT\.json|[^/]+\.(plist|service))$"))`,
+		`(deny file-write-acl)`,
 	} {
 		found := false
 		for _, rule := range base {
@@ -307,8 +308,20 @@ func TestTheRulesOfTheAllowedApplications(t *testing.T) {
 		t.Errorf("a program of an Allowed Application: %+v", result)
 	}
 	// The link itself is not read under the Wall, whoever is given what.
-	if result := w.sh(settings, "readlink "+shellQuote(filepath.Join(w.tools.applicationsDir, "Linked.app"))); result.ExitCode == 0 || strings.Contains(result.Stdout, w.outside) {
+	if result := w.sh(settings, "readlink "+ShellQuote(filepath.Join(w.tools.applicationsDir, "Linked.app"))); result.ExitCode == 0 || strings.Contains(result.Stdout, w.outside) {
 		t.Errorf("a link beside an Allowed Application was read: %+v", result)
+	}
+	// If an Allowed Application is replaced with a link after Serve,
+	// subsequent runs refuse it without leaking host paths.
+	givenDir := filepath.Join(w.tools.applicationsDir, "Given.app")
+	if err := os.RemoveAll(givenDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(w.outside, givenDir); err != nil {
+		t.Fatal(err)
+	}
+	if result := served.Run(context.Background(), sandbox.HostToolRequest{Argv: []string{"/bin/echo", "should-not-run"}}); result.Refused == "" || result.Stdout != "" || strings.Contains(result.Refused, w.tools.applicationsDir) {
+		t.Errorf("after Given.app became a link, Run answered %+v", result)
 	}
 }
 
@@ -560,20 +573,62 @@ func TestTheHardwareRegistryIsNotAHostTools(t *testing.T) {
 	}
 }
 
+// A Host Tool cannot attach an ACL in its Shared Folder or Scratch,
+// preventing it from making entries undeletable with deny-delete ACEs.
+// Without the Wall the same probe succeeds.
+func TestAHostToolCannotAttachAnACL(t *testing.T) {
+	w := newWalled(t)
+	req := w.probeProgram(map[string]string{probeEnv: "acl"})
+	lines := func(out string) map[string]string {
+		got := map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if name, verdict, ok := strings.Cut(line, " "); ok {
+				got[name] = verdict
+			}
+		}
+		return got
+	}
+	result := w.run(w.settings, req)
+	if result.Refused != "" || result.ExitCode != 0 {
+		t.Fatalf("the ACL probe under the Wall: %+v", result)
+	}
+	got := lines(result.Stdout)
+	for _, where := range []string{"shared", "scratch"} {
+		if got[where] != "refused" {
+			t.Errorf("under the Wall, attaching an ACL in %s: %q, want refused", where, got[where])
+		}
+	}
+
+	sc := w.tools.scratchOf("s1")
+	control := exec.Command(filepath.Join(w.shared, "probe"), "-test.run=^$")
+	control.Dir = w.shared
+	control.Env = append(os.Environ(), "HOME="+sc.home, probeEnv+"=acl")
+	out, err := control.Output()
+	if err != nil {
+		t.Fatalf("the ACL probe without the Wall: %v", err)
+	}
+	for _, where := range []string{"shared", "scratch"} {
+		if verdict := lines(string(out))[where]; verdict != "ok" {
+			t.Errorf("without the Wall, attaching an ACL in %s: %q, want ok", where, verdict)
+		}
+	}
+}
+
 // What Homebrew wrote down of an installation, at the top of a
 // package's folder, holds paths of the home it was installed from, and
 // so its user's name: its receipt, and the files that start a service
-// of it. A Host Tool reads neither, and the rest of the package as
-// before.
+// of it. A Host Tool reads neither (in any letter case on a
+// case-insensitive volume), and reads the rest of the package as before.
 func TestHomebrewsReceiptsAreNotRead(t *testing.T) {
 	receipts, _ := filepath.Glob("/opt/homebrew/Cellar/*/*/INSTALL_RECEIPT.json")
 	if len(receipts) == 0 {
 		t.Skip("this Mac has no receipt of Homebrew's")
 	}
-	services, _ := filepath.Glob("/opt/homebrew/Cellar/*/*/homebrew.*.plist")
-	more, _ := filepath.Glob("/opt/homebrew/Cellar/*/*/homebrew.*.service")
+	services, _ := filepath.Glob("/opt/homebrew/Cellar/*/*/*.plist")
+	more, _ := filepath.Glob("/opt/homebrew/Cellar/*/*/*.service")
 	w := newWalled(t)
-	for _, file := range append(append([]string{receipts[0]}, first(services)...), first(more)...) {
+	checkDenied := func(file string) {
+		t.Helper()
 		if _, err := os.Stat(file); err != nil {
 			t.Fatalf("without the Wall: %v", err)
 		}
@@ -584,17 +639,33 @@ func TestHomebrewsReceiptsAreNotRead(t *testing.T) {
 			t.Errorf("a Host Tool was told of %s", file)
 		}
 	}
+	files := append([]string{receipts[0]}, services...)
+	files = append(files, more...)
+	for _, file := range files {
+		checkDenied(file)
+	}
+	// Pin seven case spellings of the receipt path: Seatbelt resolves
+	// paths as the volume has them, so none bypasses the deny regex.
+	dir := filepath.Dir(receipts[0])
+	spellings := []string{
+		receipts[0],
+		filepath.Join(dir, "install_receipt.json"),
+		filepath.Join(dir, "INSTALL_RECEIPT.JSON"),
+		filepath.Join(dir, "Install_Receipt.Json"),
+		strings.Replace(receipts[0], "/opt/homebrew/", "/OPT/HOMEBREW/", 1),
+		strings.Replace(receipts[0], "/Cellar/", "/cellar/", 1),
+		strings.ToUpper(receipts[0]),
+	}
+	for _, spelling := range spellings {
+		if _, err := os.Stat(spelling); err != nil {
+			// Case-sensitive volume: non-canonical spelling does not exist.
+			continue
+		}
+		checkDenied(spelling)
+	}
 	// The package's folder is read as before, by its own path and by
 	// the one Homebrew links to it.
-	if result := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/bin/ls", filepath.Dir(receipts[0])}}); result.ExitCode != 0 {
+	if result := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/bin/ls", dir}}); result.ExitCode != 0 {
 		t.Errorf("a package's folder under the Wall: %+v", result)
 	}
-}
-
-// first is the first of some names, or none.
-func first(names []string) []string {
-	if len(names) == 0 {
-		return nil
-	}
-	return names[:1]
 }

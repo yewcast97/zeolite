@@ -108,47 +108,74 @@ type Tools struct {
 	// Allowed Application of its sandbox, and the command line tools'
 	// otherwise.
 	xcode, commandLineTools compilers
+	// installErr is why Install did not complete: Serve, Applications and
+	// CheckApplications return it while RemoveScratch still works.
+	installErr error
+
+	// wrappersMu serializes updates to the Homebrew Wrappers folder
+	// without holding mu while scanning Homebrew's bin folder.
+	wrappersMu sync.Mutex
 
 	mu sync.Mutex
-	// serving are the sandboxes whose Host Tools are being served: a
-	// Scratch is not deleted under one.
-	serving map[string]int
+	// serving are the sandboxes whose Host Tools are being served, and
+	// removing those whose Scratch is currently being deleted: a Scratch
+	// is not deleted under a serving sandbox, and Serve waits or refuses
+	// while its Scratch is being deleted.
+	serving  map[string]int
+	removing map[string]bool
 }
 
 // Install makes the Host Tools' root and writes there what a run that is
 // given the GPU has, the GPU Shim first, or finds them as this build of
-// the app has them.
+// the app has them. Even when Install returns an error, the returned
+// Tools can still delete an existing Scratch via RemoveScratch.
 func Install(root string) (*Tools, error) { return install(root, homebrewBin) }
 
 // install is Install with Homebrew's folder of programs named: a test
 // names one of its own.
 func install(root, homebrewBin string) (*Tools, error) {
-	if _, err := os.Stat(sandboxExec); err != nil {
-		return nil, fmt.Errorf("this Mac has no %s: Host Tools cannot be walled", sandboxExec)
+	clean := filepath.Clean(root)
+	t := &Tools{
+		root:            clean,
+		gpu:             gpuFilesIn(clean),
+		homebrewBin:     homebrewBin,
+		applicationsDir: applicationsDir,
+		serving:         map[string]int{},
+		removing:        map[string]bool{},
 	}
-	if err := ownDir(root); err != nil {
-		return nil, err
+	fail := func(err error) (*Tools, error) {
+		t.installErr = err
+		return t, err
+	}
+	if _, err := os.Stat(sandboxExec); err != nil {
+		return fail(fmt.Errorf("this Mac has no %s: Host Tools cannot be walled", sandboxExec))
+	}
+	for _, dir := range []string{filepath.Dir(clean), clean} {
+		if err := ownDir(dir); err != nil {
+			return fail(err)
+		}
 	}
 	// Seatbelt names a file by the path it resolves to.
-	resolved, err := filepath.EvalSymlinks(root)
+	resolved, err := filepath.EvalSymlinks(clean)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
-	t := &Tools{root: resolved, gpu: gpuFilesIn(resolved), homebrewBin: homebrewBin, applicationsDir: applicationsDir, serving: map[string]int{}}
+	t.root = resolved
+	t.gpu = gpuFilesIn(resolved)
 	if err := ownDir(t.scratchRoot()); err != nil {
-		return nil, err
+		return fail(err)
 	}
 	if err := t.installGPU(); err != nil {
-		return nil, fmt.Errorf("what a Host Tool with the GPU is given: %w", err)
+		return fail(fmt.Errorf("what a Host Tool with the GPU is given: %w", err))
 	}
 	t.findCompilers()
 	return t, nil
 }
 
 // ownDir makes a folder that is the user's alone, or says why the one
-// that is there is not.
+// that is there is not: never a symbolic link, never another user's.
 func ownDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	info, err := os.Lstat(dir)
@@ -158,7 +185,29 @@ func ownDir(dir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%s is not a folder", dir)
 	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Getuid() {
+		return fmt.Errorf("%s belongs to another user", dir)
+	}
 	return os.Chmod(dir, 0o700)
+}
+
+// verifyExistingDir checks that path, if it exists, is a real folder
+// owned by the current user and not a symbolic link.
+func verifyExistingDir(path string) (exists bool, err error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s is not a folder", path)
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Getuid() {
+		return false, fmt.Errorf("%s belongs to another user", path)
+	}
+	return true, nil
 }
 
 // compilers are this Mac's compilers as one place holds them: dirs are
@@ -227,6 +276,9 @@ func (t *Tools) path(s Settings) string {
 // can name: the folders at its top, by name. A link there is none of
 // them: where it leads is not the Wall's to open.
 func (t *Tools) Applications() ([]string, error) {
+	if t.installErr != nil {
+		return nil, t.installErr
+	}
 	entries, err := os.ReadDir(t.applicationsDir)
 	if err != nil {
 		return nil, err
@@ -245,6 +297,9 @@ func (t *Tools) Applications() ([]string, error) {
 // itself. One that is a link is refused: a tool that reads it reads
 // where it leads, which may be the user's home.
 func (t *Tools) CheckApplications(names []string) error {
+	if t.installErr != nil {
+		return t.installErr
+	}
 	for _, name := range names {
 		if !sandbox.ValidApplicationName(name) {
 			return fmt.Errorf("%q does not name an application", name)
@@ -327,7 +382,7 @@ func (t *Tools) prepare(sandboxID string) (scratch, error) {
 		return scratch{}, fmt.Errorf("%q is not a sandbox's ID", sandboxID)
 	}
 	sc := t.scratchOf(sandboxID)
-	for _, dir := range []string{sc.dir, sc.home, sc.tmp, sc.cache, sc.userCache} {
+	for _, dir := range []string{t.scratchRoot(), sc.dir, sc.home, sc.tmp, sc.cache, sc.userCache} {
 		if err := ownDir(dir); err != nil {
 			return scratch{}, fmt.Errorf("the Host Tool Scratch: %w", err)
 		}
@@ -335,20 +390,57 @@ func (t *Tools) prepare(sandboxID string) (scratch, error) {
 	return sc, nil
 }
 
+func (t *Tools) releaseServing(sandboxID string) {
+	t.mu.Lock()
+	if t.serving[sandboxID] <= 1 {
+		delete(t.serving, sandboxID)
+	} else {
+		t.serving[sandboxID]--
+	}
+	t.mu.Unlock()
+}
+
 // RemoveScratch deletes a sandbox's Host Tool Scratch, as the sandbox's
 // destruction does: by its ID, without following a link out of it, and
 // never while the sandbox's Host Tools are served. What a Host Tool left
 // there to stay is deleted with the rest: a folder it made read-only,
-// and what it put under a flag that forbids deleting it, which the Wall
-// lets it do in the folders it may write.
+// and what it put under a flag or ACL that forbids deleting it.
+//
+// RemoveScratch still works when Install returned an error: if the
+// Scratch root does not exist it returns nil, and if a Scratch exists
+// in a real folder owned by this user it removes it.
 func (t *Tools) RemoveScratch(sandboxID string) error {
 	if !sandbox.ValidID(sandboxID) {
 		return fmt.Errorf("%q is not a sandbox's ID", sandboxID)
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.serving[sandboxID] > 0 {
+		t.mu.Unlock()
 		return errors.New("the sandbox's Host Tools are running: stop the sandbox first")
+	}
+	if t.removing[sandboxID] {
+		t.mu.Unlock()
+		return errors.New("the sandbox's Host Tool Scratch is already being deleted")
+	}
+	t.removing[sandboxID] = true
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		delete(t.removing, sandboxID)
+		t.mu.Unlock()
+	}()
+
+	if info, err := os.Lstat(filepath.Dir(t.root)); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is not a folder", filepath.Dir(t.root))
+	}
+	for _, dir := range []string{t.root, t.scratchRoot()} {
+		exists, err := verifyExistingDir(dir)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return nil
+		}
 	}
 	return agentfiles.Remove(t.scratchRoot(), sandboxID)
 }
@@ -406,15 +498,18 @@ func (t *Tools) command(s Settings, sc scratch, shared string, r sandbox.HostToo
 	args = append(args, argv...)
 	cmd := exec.Command(sandboxExec, args...)
 	cmd.Dir = shared
-	cmd.Env = t.environment(s, sc)
 	names := make([]string, 0, len(r.Env))
 	for name := range r.Env {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	env := make([]string, 0, len(names)+12)
 	for _, name := range names {
-		cmd.Env = append(cmd.Env, name+"="+r.Env[name])
+		env = append(env, name+"="+r.Env[name])
 	}
+	// The app's fixed environment comes last so no request entry can
+	// override it.
+	cmd.Env = append(env, t.environment(s, sc)...)
 	// No standard input: exec gives the null device. A process group of
 	// its own, so that the run's every process ends with it.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -427,6 +522,10 @@ func (t *Tools) run(ctx context.Context, s Settings, sc scratch, shared string, 
 	var result sandbox.HostToolResult
 	if err := r.Check(); err != nil {
 		result.Refused = err.Error()
+		return result
+	}
+	if err := t.CheckApplications(s.Applications); err != nil {
+		result.Refused = "no program can be run on the Mac now: your user has to look into it"
 		return result
 	}
 	seconds := r.Seconds
@@ -465,6 +564,9 @@ func (t *Tools) run(ctx context.Context, s Settings, sc scratch, shared string, 
 	case <-exited:
 	case <-ctx.Done():
 		result.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+		// Kill the main process directly too in case it moved itself into
+		// another process group; only here while cmd.Wait has not reaped it.
+		_ = cmd.Process.Kill()
 	}
 	// The run is over when its program is, or its time: whatever is left
 	// of its process group ends now.

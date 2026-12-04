@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -45,6 +46,8 @@ func TestMain(m *testing.M) {
 		for _, v := range os.Environ() {
 			fmt.Println(v)
 		}
+	case "acl":
+		probeACL()
 	default:
 		probe()
 	}
@@ -113,6 +116,7 @@ func probe() {
 // loginName asks the kernel for the name the user logged in under.
 func loginName() error {
 	name := make([]byte, 256)
+	//lint:ignore SA1019 deliberate Wall probe exercising raw SYS_GETLOGIN denied by wall.sb.
 	if _, _, errno := unix.Syscall(unix.SYS_GETLOGIN, uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)), 0); errno != 0 {
 		return errno
 	}
@@ -132,6 +136,7 @@ func pathByNumber(numbers string) error {
 	}
 	fsid := [2]int32{int32(volume), 0}
 	path := make([]byte, 4096)
+	//lint:ignore SA1019 deliberate Wall probe exercising raw SYS_FSGETPATH denied by wall.sb.
 	n, _, errno := unix.Syscall6(unix.SYS_FSGETPATH, uintptr(unsafe.Pointer(&path[0])), uintptr(len(path)), uintptr(unsafe.Pointer(&fsid)), uintptr(file), 0, 0)
 	if errno != 0 {
 		return errno
@@ -176,6 +181,81 @@ func sharedMemory() error {
 		return err
 	}
 	unix.SysvShmCtl(id, unix.IPC_RMID, nil)
+	return nil
+}
+
+// probeACL tries attaching an APFS deny-delete ACL for the well-known
+// everyone GUID (requiring no OpenDirectory access) to a file in the
+// Shared Folder and a file in the Scratch.
+func probeACL() {
+	for name, path := range map[string]string{
+		"shared":  "acl-probe",
+		"scratch": filepath.Join(os.Getenv("HOME"), "acl-probe"),
+	} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			fmt.Printf("%s setup-error:%v\n", name, err)
+			continue
+		}
+		if err := setDenyDeleteACL(path, true); err != nil {
+			fmt.Printf("%s refused\n", name)
+			continue
+		}
+		setDenyDeleteACL(path, false)
+		fmt.Printf("%s ok\n", name)
+	}
+}
+
+// setDenyDeleteACL attaches (when deny is true) or clears a KAUTH_VNODE_DELETE
+// deny ACE for the well-known everyone GUID using SYS_CHMOD_EXTENDED, which
+// exercises Seatbelt's file-write-acl check without requiring OpenDirectory.
+func setDenyDeleteACL(path string, deny bool) error {
+	const (
+		kauthUIDNone      = ^uint32(0) - 100
+		kauthFilesecMagic = 0x012cc16d
+		kauthFilesecNoACL = ^uint32(0)
+		kauthACEDeny      = 2
+		kauthVnodeDelete  = 1 << 4
+	)
+	type filesec struct {
+		magic      uint32
+		owner      [16]byte
+		group      [16]byte
+		entryCount uint32
+		flags      uint32
+	}
+	type ace struct {
+		applicable [16]byte
+		flags      uint32
+		rights     uint32
+	}
+	cpath, err := unix.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	modeUnchanged := ^uintptr(0) // -1
+	if deny {
+		buf := struct {
+			fsec filesec
+			ace  ace
+		}{
+			fsec: filesec{magic: kauthFilesecMagic, entryCount: 1},
+			ace: ace{
+				applicable: [16]byte{0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x00, 0x00, 0x00, 0x0c},
+				flags:      kauthACEDeny,
+				rights:     kauthVnodeDelete,
+			},
+		}
+		//lint:ignore SA1019 deliberate Wall probe exercising raw SYS_CHMOD_EXTENDED for file-write-acl.
+		if _, _, errno := unix.Syscall6(unix.SYS_CHMOD_EXTENDED, uintptr(unsafe.Pointer(cpath)), uintptr(kauthUIDNone), uintptr(kauthUIDNone), modeUnchanged, uintptr(unsafe.Pointer(&buf)), unsafe.Sizeof(buf)); errno != 0 {
+			return errno
+		}
+		return nil
+	}
+	buf := filesec{magic: kauthFilesecMagic, entryCount: kauthFilesecNoACL}
+	//lint:ignore SA1019 deliberate Wall probe clearing the test ACL via SYS_CHMOD_EXTENDED.
+	if _, _, errno := unix.Syscall6(unix.SYS_CHMOD_EXTENDED, uintptr(unsafe.Pointer(cpath)), uintptr(kauthUIDNone), uintptr(kauthUIDNone), modeUnchanged, uintptr(unsafe.Pointer(&buf)), unsafe.Sizeof(buf)); errno != 0 {
+		return errno
+	}
 	return nil
 }
 
@@ -484,11 +564,16 @@ func TestAHostToolsEnvironmentIsItsOwn(t *testing.T) {
 	if path := w.tools.path(gpu); !strings.HasSuffix(path, ":"+filepath.Join(w.tools.root, "gpu", "bin")+":/opt/homebrew/bin:/usr/bin:/bin") {
 		t.Errorf("with the GPU a Host Tool's PATH is %q", path)
 	}
-	// A request names neither file to a shell.
+	// A request names neither file to a shell, and cannot override
+	// CYCLES_METAL_DISABLE_BINARY_ARCHIVES.
 	for _, name := range []string{"BASH_ENV", "ZDOTDIR"} {
 		if result := w.run(gpu, sandbox.HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{name: w.shared}}); result.Refused == "" {
 			t.Errorf("a request that sets %s was run: %+v", name, result)
 		}
+	}
+	gotOverride, overrideRes := names(gpu, map[string]string{"CYCLES_METAL_DISABLE_BINARY_ARCHIVES": "0"})
+	if overrideRes.Refused == "" && gotOverride["CYCLES_METAL_DISABLE_BINARY_ARCHIVES"] != "1" {
+		t.Errorf("a request overrode CYCLES_METAL_DISABLE_BINARY_ARCHIVES to %q", gotOverride["CYCLES_METAL_DISABLE_BINARY_ARCHIVES"])
 	}
 
 	// Standard input is the null device: a program that reads it gets
@@ -620,6 +705,23 @@ func TestARunEndsWithEveryProcessItStarted(t *testing.T) {
 	}
 	if escaped := w.pidIn("escaped"); alive(escaped) {
 		syscall.Kill(escaped, syscall.SIGKILL)
+	}
+
+	// A main program that moves itself into a child's process group still
+	// ends at its time limit instead of hanging on <-exited.
+	start = time.Now()
+	result = w.run(w.settings, sandbox.HostToolRequest{
+		Argv:    []string{"/usr/bin/perl", "-e", `use POSIX; $| = 1; my $c = fork(); if ($c == 0) { POSIX::setpgid(0, 0); open(F, ">pgrp-child"); print F "$$\n"; close F; sleep 300; exit 0; } select(undef, undef, undef, 0.2); POSIX::setpgid(0, $c); print "moved\n"; sleep 300;`},
+		Seconds: 1,
+	})
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("a main process that left its process group took %s", took)
+	}
+	if !result.TimedOut || result.ExitCode == 0 || result.Stdout != "moved\n" {
+		t.Errorf("a main process that left its process group: %+v", result)
+	}
+	if child := w.pidIn("pgrp-child"); alive(child) {
+		syscall.Kill(child, syscall.SIGKILL)
 	}
 }
 
@@ -891,6 +993,210 @@ func TestInstall(t *testing.T) {
 	serveOnce(withGPU)
 	if got := wrappers(); got != "another linked" {
 		t.Errorf("after Homebrew changed, the Homebrew Wrappers are %q", got)
+	}
+}
+
+// Install refuses a root or parent that is a symbolic link, and
+// writeFile replaces a link instead of writing through it.
+func TestInstallRefusesLinksAndUsesUniqueTempFiles(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := filepath.Join(base, "elsewhere")
+	if err := os.Mkdir(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(base, "zeolite")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(parent, "hosttool.noindex")
+	if err := os.Symlink(elsewhere, root); err != nil {
+		t.Fatal(err)
+	}
+	tools, err := Install(root)
+	if err == nil {
+		t.Fatal("Install succeeded on a root that is a symbolic link")
+	}
+	if tools == nil {
+		t.Fatal("Install returned nil Tools on error")
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+		t.Errorf("Install wrote into symlink target: %v", entries)
+	}
+	// RemoveScratch must refuse to follow a root symlink too.
+	if err := tools.RemoveScratch("s1"); err == nil {
+		t.Error("RemoveScratch followed a root symlink")
+	}
+
+	// A symlink at the parent folder is refused too.
+	linkedParent := filepath.Join(base, "linked-parent")
+	if err := os.Symlink(elsewhere, linkedParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(filepath.Join(linkedParent, "hosttool.noindex")); err == nil {
+		t.Fatal("Install succeeded under a parent that is a symbolic link")
+	}
+
+	// writeFile replaces a symlink rather than writing through it.
+	victim := filepath.Join(base, "victim")
+	if err := os.WriteFile(victim, []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "file")
+	for _, name := range []string{target, target + ".tmp"} {
+		if err := os.Symlink(victim, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeFile(target, []byte("written"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(victim); string(data) != "mine" {
+		t.Errorf("writeFile wrote through a link: victim holds %q", data)
+	}
+	if info, err := os.Lstat(target); err != nil || !info.Mode().IsRegular() {
+		t.Errorf("target is %v (%v), want a regular file", info, err)
+	}
+}
+
+// Even when Install fails, the returned Tools refuses Serve,
+// Applications and CheckApplications while still letting RemoveScratch
+// delete an existing Scratch or return nil when none exists.
+func TestFailedInstallStillAllowsRemoveScratch(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "zeolite", "hosttool.noindex")
+	// First install cleanly and create a Scratch for s1.
+	okTools, err := Install(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := okTools.prepare("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sc.home, "leftover"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Force Install to fail at installGPU by placing a directory at the
+	// GPU Shim file path.
+	if err := os.Remove(okTools.gpu.shim); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(okTools.gpu.shim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	broken, err := Install(root)
+	if err == nil || broken == nil {
+		t.Fatalf("Install with blocked shim: tools=%v, err=%v", broken, err)
+	}
+	if _, err := broken.Applications(); err == nil {
+		t.Error("Applications succeeded after failed Install")
+	}
+	if err := broken.CheckApplications(nil); err == nil {
+		t.Error("CheckApplications succeeded after failed Install")
+	}
+	if _, err := broken.Serve(Settings{SandboxID: "s1", SharedFolder: base}); err == nil {
+		t.Error("Serve succeeded after failed Install")
+	}
+	if err := broken.RemoveScratch("s1"); err != nil {
+		t.Errorf("RemoveScratch failed after failed Install: %v", err)
+	}
+	if _, err := os.Lstat(sc.dir); !os.IsNotExist(err) {
+		t.Errorf("Scratch s1 still exists after RemoveScratch: %v", err)
+	}
+	// When no scratch root exists at all, RemoveScratch returns nil.
+	noRoot, err := Install(filepath.Join(base, "no-such-parent", "sub", "hosttool.noindex"))
+	if err == nil || noRoot == nil {
+		t.Fatalf("Install under missing grandparent: tools=%v, err=%v", noRoot, err)
+	}
+	if err := noRoot.RemoveScratch("s1"); err != nil {
+		t.Errorf("RemoveScratch when root does not exist: %v", err)
+	}
+	missingRoot := filepath.Join(base, "missing", "hosttool.noindex")
+	if err := os.WriteFile(filepath.Join(base, "missing"), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonDirParent, err := Install(missingRoot)
+	if err == nil || nonDirParent == nil {
+		t.Fatalf("Install under non-dir parent: tools=%v, err=%v", nonDirParent, err)
+	}
+	if err := nonDirParent.RemoveScratch("s1"); err != nil {
+		t.Errorf("RemoveScratch under non-dir parent: %v", err)
+	}
+}
+
+// Serve rejects empty and non-absolute Shared Folders, rolls back
+// serving counts on error, and synchronizes Run/Close and RemoveScratch
+// safely under concurrency.
+func TestServeValidationAndConcurrentCloseAndRemoveScratch(t *testing.T) {
+	w := newWalled(t)
+	for _, bad := range []string{"", ".", "relative/shared", "/"} {
+		s := w.settings
+		s.SharedFolder = bad
+		if sv, err := w.tools.Serve(s); err == nil {
+			sv.Close()
+			t.Errorf("Serve accepted SharedFolder %q", bad)
+		}
+	}
+	// A Serve that fails after registering serving (missing Shared Folders
+	// root) must roll back serving so RemoveScratch still succeeds.
+	badRoot := w.settings
+	badRoot.SharedFolder = filepath.Join(w.base, "no-such-root", "research")
+	if sv, err := w.tools.Serve(badRoot); err == nil {
+		sv.Close()
+		t.Fatal("Serve succeeded with missing Shared Folders root")
+	}
+	if err := w.tools.RemoveScratch("s1"); err != nil {
+		t.Errorf("RemoveScratch after failed Serve: %v", err)
+	}
+
+	// Concurrent Run and Close must never race or panic on WaitGroup.
+	for range 20 {
+		sv, err := w.tools.Serve(w.settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sv.Run(context.Background(), sandbox.HostToolRequest{Argv: []string{"/bin/echo", "ok"}})
+			}()
+		}
+		sv.Close()
+		wg.Wait()
+	}
+
+	// RemoveScratch on s1 while Serve+Run runs on s2 does not block or race.
+	if _, err := w.tools.prepare("s1"); err != nil {
+		t.Fatal(err)
+	}
+	s2 := Settings{SandboxID: "s2", SharedFolder: w.shared}
+	var wg sync.WaitGroup
+	var rmErr, serveErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rmErr = w.tools.RemoveScratch("s1")
+	}()
+	go func() {
+		defer wg.Done()
+		sv, err := w.tools.Serve(s2)
+		if err != nil {
+			serveErr = err
+			return
+		}
+		sv.Close()
+	}()
+	wg.Wait()
+	if rmErr != nil || serveErr != nil {
+		t.Errorf("concurrent RemoveScratch(s1) / Serve(s2): rmErr=%v serveErr=%v", rmErr, serveErr)
 	}
 }
 

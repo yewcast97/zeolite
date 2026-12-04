@@ -11,7 +11,10 @@
 package hostwatch
 
 import (
+	"context"
+	"log"
 	"net"
+	"net/netip"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -22,21 +25,34 @@ import (
 	"zeolite/internal/sandbox"
 )
 
+const (
+	ipconfigProgram     = "/usr/sbin/ipconfig"
+	networksetupProgram = "/usr/sbin/networksetup"
+	commandTimeout      = 3 * time.Second
+)
+
 // Watchdog evaluates Host Conditions, and reads this Mac's physical
 // exit addresses. One is shared by every sandbox: each asks for
 // every heartbeat, and the Mac's Wi-Fi networks are read at most
 // once in maxAge whoever asks.
 type Watchdog struct {
 	// readSSIDs returns the names of the Wi-Fi networks the Mac is
-	// joined to.
-	readSSIDs func() []string
+	// joined to, and whether macOS redacted any SSID.
+	readSSIDs func() ([]string, bool)
+	// say writes a line to the app's log.
+	say func(string)
 
-	mu     sync.Mutex
-	ssids  []string
-	readAt time.Time
+	mu             sync.Mutex
+	ssids          []string
+	redacted       bool
+	redactedLogged bool
+	readAt         time.Time
+	reading        bool
+	readDone       chan struct{}
+	ssidEpoch      uint64
 
 	// physical reads this Mac's physical exit addresses, under a lock of
-	// its own: mu is held while ipconfig runs.
+	// its own.
 	physical *physicalExits
 }
 
@@ -47,7 +63,11 @@ const maxAge = time.Second
 
 // New returns a Watchdog that reads this Mac.
 func New() *Watchdog {
-	return &Watchdog{readSSIDs: joinedSSIDs, physical: newPhysicalExits()}
+	return &Watchdog{
+		readSSIDs: joinedSSIDs,
+		say:       func(line string) { log.Print(line) },
+		physical:  newPhysicalExits(),
+	}
 }
 
 // Met reports whether every condition holds now. A condition that cannot
@@ -64,57 +84,120 @@ func (w *Watchdog) Met(conditions []sandbox.HostCondition) bool {
 func (w *Watchdog) met(c sandbox.HostCondition) bool {
 	switch c.Kind {
 	case sandbox.WiFiSSID:
-		for _, ssid := range w.currentSSIDs() {
+		ssids, redacted := w.currentSSIDs()
+		for _, ssid := range ssids {
 			if ssid == c.Value {
 				return true
 			}
+		}
+		if redacted {
+			w.noteSSIDRedacted()
 		}
 	}
 	return false
 }
 
-func (w *Watchdog) currentSSIDs() []string {
+func (w *Watchdog) noteSSIDRedacted() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if time.Since(w.readAt) > maxAge {
-		w.ssids, w.readAt = w.readSSIDs(), time.Now()
+	if w.redactedLogged {
+		w.mu.Unlock()
+		return
 	}
-	return w.ssids
+	w.redactedLogged = true
+	say := w.say
+	w.mu.Unlock()
+	const guidance = "macOS redacted the Wi-Fi network name (<redacted>): on macOS 15+, Location Services permission is required to read Wi-Fi SSIDs; Wi-Fi Host Conditions stay unmet until it is granted"
+	if say != nil {
+		say(guidance)
+	} else {
+		log.Print(guidance)
+	}
+}
+
+func (w *Watchdog) currentSSIDs() (ssids []string, redacted bool) {
+	w.mu.Lock()
+	if !w.readAt.IsZero() && time.Since(w.readAt) <= maxAge {
+		ssids, redacted = w.ssids, w.redacted
+		w.mu.Unlock()
+		return ssids, redacted
+	}
+	for w.reading {
+		done := w.readDone
+		w.mu.Unlock()
+		<-done
+		w.mu.Lock()
+		if !w.readAt.IsZero() && time.Since(w.readAt) <= maxAge {
+			ssids, redacted = w.ssids, w.redacted
+			w.mu.Unlock()
+			return ssids, redacted
+		}
+	}
+	w.reading = true
+	done := make(chan struct{})
+	w.readDone = done
+	epoch := w.ssidEpoch
+	read := w.readSSIDs
+	w.mu.Unlock()
+
+	got, gotRedacted := read()
+
+	w.mu.Lock()
+	if epoch == w.ssidEpoch {
+		w.ssids, w.redacted, w.readAt = got, gotRedacted, time.Now()
+		if !gotRedacted {
+			w.redactedLogged = false
+		}
+	}
+	w.reading = false
+	close(done)
+	w.mu.Unlock()
+	return got, gotRedacted
 }
 
 var ssidLine = regexp.MustCompile(`(?m)^\s*SSID : (.+)$`)
 
-// joinedSSIDs asks `ipconfig getsummary`, which reports the network
-// name on recent macOS, where `networksetup` does not.
-func joinedSSIDs() []string {
+// joinedSSIDs asks `/usr/sbin/ipconfig getsummary`, which reports the
+// network name on recent macOS, where `networksetup` does not.
+func joinedSSIDs() (ssids []string, redacted bool) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	var ssids []string
 	for _, iface := range interfaces {
 		if !strings.HasPrefix(iface.Name, "en") || iface.Flags&net.FlagUp == 0 {
 			continue
 		}
-		out, err := exec.Command("ipconfig", "getsummary", iface.Name).Output()
+		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+		out, err := exec.CommandContext(ctx, ipconfigProgram, "getsummary", iface.Name).Output()
+		cancel()
 		if err != nil {
 			continue
 		}
-		if ssid, ok := parseSSID(string(out)); ok {
+		ssid, ok, isRedacted := parseSSID(string(out))
+		if isRedacted {
+			redacted = true
+			continue
+		}
+		if ok {
 			ssids = append(ssids, ssid)
 		}
 	}
-	return ssids
+	return ssids, redacted
 }
 
 // parseSSID reads the network name from `ipconfig getsummary`. A name
-// macOS withholds, which it prints as "<redacted>", is no name.
-func parseSSID(summary string) (string, bool) {
+// macOS withholds, which it prints as "<redacted>", is reported via
+// redacted so callers can explain the macOS 15+ Location Services
+// requirement instead of locking silently.
+func parseSSID(summary string) (ssid string, ok bool, redacted bool) {
 	m := ssidLine.FindStringSubmatch(summary)
-	if m == nil || m[1] == "<redacted>" {
-		return "", false
+	if m == nil {
+		return "", false, false
 	}
-	return m[1], true
+	if strings.TrimSpace(m[1]) == "<redacted>" {
+		return "", false, true
+	}
+	return m[1], true, false
 }
 
 // Interface is one of this Mac's network interfaces that a sandbox
@@ -135,40 +218,71 @@ type Interface struct {
 // answers at once: the system's titles are read beside it, and are
 // there from the second time it is asked.
 func Interfaces() []Interface {
-	all, err := net.Interfaces()
+	seen, err := readSeenInterfaces()
 	if err != nil {
 		return nil
 	}
 	routers, _ := defaultRouters()
-	titles := ports.titles()
+	return interfacesOf(seen, routers, ports.titles())
+}
+
+// interfacesOf picks the interfaces a sandbox could leave by and orders
+// hardware ports named by the system first.
+func interfacesOf(seen []seenInterface, routers map[int]netip.Addr, titles map[string]string) []Interface {
 	var list []Interface
-	for _, ifi := range all {
-		_, routed := routers[ifi.Index]
-		if !sandbox.ValidInterfaceName(ifi.Name) || ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 || ipv4Of(ifi) == "" {
+	for _, s := range seen {
+		_, routed := routers[s.Index]
+		if !sandbox.ValidInterfaceName(s.Name) || !s.Up || s.Loopback || len(s.Addrs) == 0 {
 			continue
 		}
-		if !routed && ifi.Flags&net.FlagPointToPoint == 0 {
+		if !routed && !s.PointToPoint {
 			continue
 		}
-		list = append(list, Interface{Name: ifi.Name, Title: titles[ifi.Name]})
+		list = append(list, Interface{Name: s.Name, Title: titles[s.Name]})
 	}
 	// The ports the system names come first, as it orders its own list.
 	sort.SliceStable(list, func(i, j int) bool { return list[i].Title != "" && list[j].Title == "" })
 	return list
 }
 
-// ipv4Of is an interface's first IPv4 address, or empty.
-func ipv4Of(ifi net.Interface) string {
+// ipv4Addrs returns an interface's IPv4 addresses in the order the
+// system lists them.
+func ipv4Addrs(ifi net.Interface) []netip.Addr {
 	addrs, err := ifi.Addrs()
 	if err != nil {
-		return ""
+		return nil
 	}
+	var out []netip.Addr
 	for _, addr := range addrs {
-		if ipnet, ok := addr.(*net.IPNet); ok && ipnet.IP.To4() != nil {
-			return ipnet.IP.To4().String()
+		if ipn, ok := addr.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(ipn.IP.To4()); ok {
+				out = append(out, ip)
+			}
 		}
 	}
-	return ""
+	return out
+}
+
+// readSeenInterfaces reads this Mac's interfaces and their IPv4
+// addresses once for both Interfaces and physical-interface discovery.
+func readSeenInterfaces() ([]seenInterface, error) {
+	all, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	seen := make([]seenInterface, 0, len(all))
+	for _, ifi := range all {
+		seen = append(seen, seenInterface{
+			Name:         ifi.Name,
+			Index:        ifi.Index,
+			Up:           ifi.Flags&net.FlagUp != 0,
+			Loopback:     ifi.Flags&net.FlagLoopback != 0,
+			PointToPoint: ifi.Flags&net.FlagPointToPoint != 0,
+			Hardware:     len(ifi.HardwareAddr) > 0,
+			Addrs:        ipv4Addrs(ifi),
+		})
+	}
+	return seen, nil
 }
 
 // portsMaxAge is how old the system's titles may be: a port is added or
@@ -195,7 +309,9 @@ func (p *portTitles) titles() map[string]string {
 	if !p.reading && time.Since(p.read) > portsMaxAge {
 		p.reading = true
 		go func() {
-			out, err := exec.Command("networksetup", "-listallhardwareports").Output()
+			ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+			out, err := exec.CommandContext(ctx, networksetupProgram, "-listallhardwareports").Output()
+			cancel()
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			if err == nil {

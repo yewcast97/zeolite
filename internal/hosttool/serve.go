@@ -2,6 +2,7 @@ package hosttool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -21,11 +22,14 @@ type Served struct {
 	slots chan struct{}
 
 	// ctx is done when the sandbox's Host Tools are served no more:
-	// every run ends with it.
-	ctx   context.Context
-	close context.CancelFunc
-	runs  sync.WaitGroup
-	once  sync.Once
+	// every run ends with it. mu synchronizes runs.Add with Close's
+	// closed flag and runs.Wait.
+	ctx    context.Context
+	close  context.CancelFunc
+	mu     sync.Mutex
+	closed bool
+	runs   sync.WaitGroup
+	once   sync.Once
 }
 
 // Serve readies the Host Tools of one sandbox: its Host Tool Scratch,
@@ -34,9 +38,33 @@ type Served struct {
 // /Applications itself. Until Close, the sandbox's Scratch is not
 // deleted.
 func (t *Tools) Serve(s Settings) (*Served, error) {
+	if t.installErr != nil {
+		return nil, t.installErr
+	}
+	if s.SharedFolder == "" || !filepath.IsAbs(s.SharedFolder) || filepath.Clean(s.SharedFolder) == "/" {
+		return nil, fmt.Errorf("the Shared Folder %q is not an absolute folder path", s.SharedFolder)
+	}
+	if !sandbox.ValidID(s.SandboxID) {
+		return nil, fmt.Errorf("%q is not a sandbox's ID", s.SandboxID)
+	}
 	if err := t.CheckApplications(s.Applications); err != nil {
 		return nil, err
 	}
+	t.mu.Lock()
+	if t.removing[s.SandboxID] {
+		t.mu.Unlock()
+		return nil, errors.New("the sandbox's Host Tool Scratch is being deleted")
+	}
+	t.serving[s.SandboxID]++
+	t.mu.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			t.releaseServing(s.SandboxID)
+		}
+	}()
+
 	sc, err := t.prepare(s.SandboxID)
 	if err != nil {
 		return nil, err
@@ -54,9 +82,7 @@ func (t *Tools) Serve(s Settings) (*Served, error) {
 			return nil, fmt.Errorf("the Homebrew Wrappers: %w", err)
 		}
 	}
-	t.mu.Lock()
-	t.serving[s.SandboxID]++
-	t.mu.Unlock()
+	committed = true
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Served{
 		t: t, settings: s, sc: sc,
@@ -74,14 +100,21 @@ func (t *Tools) Serve(s Settings) (*Served, error) {
 // checked before anything of it is run, and whatever it asks runs under
 // the Wall.
 func (sv *Served) Run(ctx context.Context, r sandbox.HostToolRequest) sandbox.HostToolResult {
+	sv.mu.Lock()
+	if sv.closed {
+		sv.mu.Unlock()
+		return sandbox.HostToolResult{Refused: "no more programs are run on the Mac from here"}
+	}
+	sv.runs.Add(1)
+	sv.mu.Unlock()
+	defer sv.runs.Done()
+
 	select {
 	case sv.slots <- struct{}{}:
 	default:
 		return sandbox.HostToolResult{Refused: fmt.Sprintf("%d runs are under way, which is as many as there are at once: wait for one to end", sandbox.HostToolMaxRuns)}
 	}
 	defer func() { <-sv.slots }()
-	sv.runs.Add(1)
-	defer sv.runs.Done()
 	// The run ends with whichever ends first: its asker, or the serving.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -97,10 +130,11 @@ func (sv *Served) Run(ctx context.Context, r sandbox.HostToolRequest) sandbox.Ho
 // its Scratch may then be deleted.
 func (sv *Served) Close() {
 	sv.once.Do(func() {
+		sv.mu.Lock()
+		sv.closed = true
+		sv.mu.Unlock()
 		sv.close()
 		sv.runs.Wait()
-		sv.t.mu.Lock()
-		sv.t.serving[sv.settings.SandboxID]--
-		sv.t.mu.Unlock()
+		sv.t.releaseServing(sv.settings.SandboxID)
 	})
 }

@@ -1,10 +1,12 @@
 package configstore
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"zeolite/internal/sandbox"
@@ -91,24 +93,124 @@ func TestAConfigHasNoPlaceForAKey(t *testing.T) {
 	}
 }
 
-// A file that is not JSON is an error, and is left as it is.
+// A file that is not valid config JSON is an error, and is left as it
+// is even if Save is called before or after Load.
 func TestAFileThatIsNotJSONIsNotLoaded(t *testing.T) {
+	for name, bad := range map[string]string{
+		"truncated JSON":   `{not json`,
+		"wrong field type": `[{"id":"s1","name":"Mine","resources":{"cpus":"2"}}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "zeolite")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "sandboxes.json")
+			if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store := Open(dir)
+			if _, err := store.Load(); err == nil {
+				t.Error("an unreadable config file was loaded")
+			}
+			if err := store.Save([]sandbox.Config{sandbox.NewConfig("s2", "Sandbox 1")}); err == nil {
+				t.Error("saved over a config file that could not be loaded")
+			}
+			if data, _ := os.ReadFile(path); string(data) != bad {
+				t.Errorf("an unreadable config file was written again: %q", data)
+			}
+			// Saving without a prior Load must refuse too.
+			fresh := Open(dir)
+			if err := fresh.Save(nil); err == nil {
+				t.Error("saved over an unreadable config file without loading first")
+			}
+			if data, _ := os.ReadFile(path); string(data) != bad {
+				t.Errorf("Save without prior Load overwrote the file: %q", data)
+			}
+		})
+	}
+}
+
+// Concurrent saves serialize through unique temporary files: none fails,
+// every loaded file is a complete snapshot, and no temporary file stays
+// behind.
+func TestConcurrentSavesLeaveACompleteFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "zeolite")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	s := Open(dir)
+	const rounds = 40
+	for round := range rounds {
+		var wg sync.WaitGroup
+		errs := make([]error, 8)
+		for i := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				configs := make([]sandbox.Config, 0, 40)
+				for j := range 40 {
+					configs = append(configs, sandbox.NewConfig(fmt.Sprintf("s%d", j), fmt.Sprintf("round %d save %d", round, i)))
+				}
+				errs[i] = s.Save(configs)
+			}()
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("round %d save %d failed: %v", round, i, err)
+			}
+		}
+		got, err := s.Load()
+		if err != nil {
+			t.Fatalf("round %d load failed: %v", round, err)
+		}
+		if len(got) != 40 {
+			t.Fatalf("round %d loaded %d configs, want 40", round, len(got))
+		}
+		firstName := got[0].Name
+		for _, cfg := range got {
+			if cfg.Name != firstName {
+				t.Fatalf("round %d mixed snapshots: saw %q beside %q", round, cfg.Name, firstName)
+			}
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "sandboxes.json")
-	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+	if len(entries) != 1 || entries[0].Name() != sandboxesFile {
+		t.Errorf("unexpected files left in store dir: %v", entries)
+	}
+}
+
+// Concurrent saves of different snapshots never fail or leave a corrupt
+// file, and whichever snapshot is written last is read back whole.
+func TestConcurrentSavesOfDifferentSnapshotsStayWhole(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "zeolite")
+	s := Open(dir)
+	first := []sandbox.Config{sandbox.NewConfig("s1", "first")}
+	second := []sandbox.Config{sandbox.NewConfig("s1", "second"), sandbox.NewConfig("s2", "created")}
+	for round := range 80 {
+		var wg sync.WaitGroup
+		var errA, errB error
+		wg.Add(2)
+		go func() { defer wg.Done(); errA = s.Save(first) }()
+		go func() { defer wg.Done(); errB = s.Save(second) }()
+		wg.Wait()
+		if errA != nil || errB != nil {
+			t.Fatalf("round %d save errors: %v, %v", round, errA, errB)
+		}
+		got, err := s.Load()
+		if err != nil {
+			t.Fatalf("round %d load error: %v", round, err)
+		}
+		if !reflect.DeepEqual(got, first) && !reflect.DeepEqual(got, second) {
+			t.Fatalf("round %d loaded %+v, want either snapshot whole", round, got)
+		}
+	}
+	if err := s.Save(second); err != nil {
 		t.Fatal(err)
 	}
-	store := Open(dir)
-	if _, err := store.Load(); err == nil {
-		t.Error("a file that is not JSON was loaded")
-	}
-	if err := store.Save(nil); err == nil {
-		t.Error("saved over a config file that could not be loaded")
-	}
-	if data, _ := os.ReadFile(path); string(data) != "{not json" {
-		t.Errorf("a file that is not JSON was written again: %q", data)
+	got, err := Open(dir).Load()
+	if err != nil || !reflect.DeepEqual(got, second) {
+		t.Fatalf("after final save loaded %+v (%v), want %+v", got, err, second)
 	}
 }

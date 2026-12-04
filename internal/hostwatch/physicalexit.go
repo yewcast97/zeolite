@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -53,10 +52,12 @@ type physicalInterface struct {
 
 // seenInterface is an interface of this Mac as the system lists it.
 type seenInterface struct {
-	Name     string
-	Index    int
-	Up       bool
-	Hardware bool
+	Name         string
+	Index        int
+	Up           bool
+	Loopback     bool
+	PointToPoint bool
+	Hardware     bool
 	// Addrs are its IPv4 addresses.
 	Addrs []netip.Addr
 }
@@ -85,26 +86,13 @@ func physicalOf(seen []seenInterface, routers map[int]netip.Addr) []physicalInte
 // lookAtPhysicalInterfaces reads this Mac's interfaces and its routing table,
 // and returns its physical Interfaces.
 func lookAtPhysicalInterfaces() ([]physicalInterface, error) {
-	all, err := net.Interfaces()
+	seen, err := readSeenInterfaces()
 	if err != nil {
 		return nil, err
 	}
 	routers, err := defaultRouters()
 	if err != nil {
 		return nil, err
-	}
-	seen := make([]seenInterface, 0, len(all))
-	for _, ifi := range all {
-		s := seenInterface{Name: ifi.Name, Index: ifi.Index, Up: ifi.Flags&net.FlagUp != 0, Hardware: len(ifi.HardwareAddr) > 0}
-		addrs, _ := ifi.Addrs()
-		for _, a := range addrs {
-			if ipn, ok := a.(*net.IPNet); ok {
-				if ip, ok := netip.AddrFromSlice(ipn.IP.To4()); ok {
-					s.Addrs = append(s.Addrs, ip)
-				}
-			}
-		}
-		seen = append(seen, s)
 	}
 	return physicalOf(seen, routers), nil
 }
@@ -207,9 +195,9 @@ func settingsKey(gate sandbox.GateConfig) string {
 // Round that is due is sent beside it.
 func (o *physicalExits) addresses(beside string, gate sandbox.GateConfig) (addrs []string, known bool) {
 	physical, err := o.look()
-	now := o.now()
 
 	o.mu.Lock()
+	now := o.now()
 	// What nobody asked for is dropped.
 	for key, r := range o.readings {
 		if age := now.Sub(r.wanted); age > physicalExitBelieved || age < 0 {
@@ -317,8 +305,8 @@ func (o *physicalExits) round(r *reading, epoch uint64, sent time.Time) {
 	r.asking = false
 	line := ""
 	switch {
-	case epoch != o.epoch:
-		// Forgotten since: there is nothing to say of it.
+	case epoch != o.epoch || !o.holdsLocked(r):
+		// Forgotten or replaced since: there is nothing to say of it.
 	case !answered && !r.silent:
 		r.silent = true
 		line = fmt.Sprintf("this Mac's physical exit address by %s is not read: %v", r.ifc.Name, why)
@@ -403,8 +391,14 @@ func (w *Watchdog) OnPhysicalExitChange(tell func()) {
 // known until they are read again, and the Wi-Fi networks are read
 // afresh.
 func (w *Watchdog) Forget() {
-	w.physical.forget()
+	if w.physical != nil {
+		w.physical.forget()
+	}
 	w.mu.Lock()
+	w.ssidEpoch++
+	w.ssids = nil
+	w.redacted = false
+	w.redactedLogged = false
 	w.readAt = time.Time{}
 	w.mu.Unlock()
 }

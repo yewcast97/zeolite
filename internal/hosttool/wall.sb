@@ -83,11 +83,14 @@
 ;; started. They hold paths of the home of whoever installed it, and so
 ;; that user's name. No program of the package reads them.
 (deny file-read* file-test-existence
-      (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/(INSTALL_RECEIPT\.json|homebrew\.[^/]+\.(plist|service))$"))
+      (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/(INSTALL_RECEIPT\.json|[^/]+\.(plist|service))$"))
+;; Writing into the two folders does not include attaching access
+;; control lists, which could keep a folder from being deleted.
+(deny file-write-acl)
 
 ;; --- What "deny default" leaves open, closed by name --------------------
 ;; The hardware's registry holds its serial number, its UUID and its
-;; network cards' addresses; the firmware's variables hold more.
+;; interfaces' addresses; the firmware's variables hold more.
 (deny iokit-get-properties)
 (deny iokit-open)
 (deny nvram*)
