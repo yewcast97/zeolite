@@ -279,15 +279,38 @@ func (c *carrier) leaseRemainingLocked(now time.Time) time.Duration {
 	return rem
 }
 
-// lookNow looks at this Mac's interfaces once. When the first usable
-// Allowed Interface is another than it was, every flow is reset, pending
-// dials are cancelled, nothing is carried, and the change is reported:
-// the Interface is taken into use only when the gatekeeper has ended the
-// lease kept under the one before.
+// lookNow looks at this Mac's interfaces once using caller-supplied now
+// (for deterministic fake-clock tests). Production code uses lookOnce,
+// which reads c.now() inside c.mu so a concurrent judge cannot advance
+// c.judged ahead of now.
 func (c *carrier) lookNow(now time.Time) {
 	seen := c.look()
 	first := choose(c.allowed, seen)
 	c.mu.Lock()
+	ended, report := c.applyLookLocked(seen, first, now)
+	c.mu.Unlock()
+	endAll(ended)
+	if report != nil {
+		c.report(*report)
+	}
+}
+
+// lookOnce looks at this Mac's interfaces outside c.mu, then reads
+// c.now() strictly inside c.mu so concurrent judgements never make now
+// appear earlier than c.judged.
+func (c *carrier) lookOnce() {
+	seen := c.look()
+	first := choose(c.allowed, seen)
+	c.mu.Lock()
+	ended, report := c.applyLookLocked(seen, first, c.now())
+	c.mu.Unlock()
+	endAll(ended)
+	if report != nil {
+		c.report(*report)
+	}
+}
+
+func (c *carrier) applyLookLocked(seen []seenInterface, first chosen, now time.Time) ([]*flow, *sandbox.CarrierReport) {
 	c.own = ownAddresses(seen)
 	var ended []*flow
 	var report *sandbox.CarrierReport
@@ -309,11 +332,7 @@ func (c *carrier) lookNow(now time.Time) {
 		c.open, c.held, c.openUntil, c.openWallUntil = false, false, time.Time{}, time.Time{}
 		ended = append(ended, c.takeFlows()...)
 	}
-	c.mu.Unlock()
-	endAll(ended)
-	if report != nil {
-		c.report(*report)
-	}
+	return ended, report
 }
 
 // watch looks at this Mac's interfaces until ctx ends.
@@ -321,7 +340,7 @@ func (c *carrier) watch(ctx context.Context) {
 	ticker := time.NewTicker(lookEvery)
 	defer ticker.Stop()
 	for {
-		c.lookNow(c.now())
+		c.lookOnce()
 		select {
 		case <-ctx.Done():
 			return
@@ -342,8 +361,29 @@ func (c *carrier) watch(ctx context.Context) {
 // An open gate is open for as long as its lease had to run when the
 // gatekeeper said so (clamped to LeaseDuration), counted from now: past
 // that, with no judgement since, the Carrier knows of no lease.
+// judge takes what the gatekeeper last said using caller-supplied now
+// (for deterministic fake-clock tests). Production code uses judgeNow,
+// which reads c.now() strictly inside c.mu.
 func (c *carrier) judge(j sandbox.CarrierJudgement, now time.Time) {
 	c.mu.Lock()
+	ended, paused := c.applyJudgeLocked(j, now)
+	c.mu.Unlock()
+	endAll(ended)
+	pauseAllOutbound(paused)
+}
+
+// judgeNow takes what the gatekeeper last said, reading c.now()
+// strictly inside c.mu so c.judged is always ordered with lookOnce and
+// leaseState.
+func (c *carrier) judgeNow(j sandbox.CarrierJudgement) {
+	c.mu.Lock()
+	ended, paused := c.applyJudgeLocked(j, c.now())
+	c.mu.Unlock()
+	endAll(ended)
+	pauseAllOutbound(paused)
+}
+
+func (c *carrier) applyJudgeLocked(j sandbox.CarrierJudgement, now time.Time) (ended, paused []*flow) {
 	current := j.InterfaceChange == c.change && j.Interface == c.first.name
 	if current && c.first != (chosen{}) {
 		c.inUse = c.first
@@ -363,7 +403,6 @@ func (c *carrier) judge(j sandbox.CarrierJudgement, now time.Time) {
 	}
 	c.held = j.Held && current && !c.open
 	c.judged = now
-	var ended, paused []*flow
 	if was && !c.open && !c.held {
 		ended = c.takeFlows()
 	} else if !c.open && c.held {
@@ -371,9 +410,7 @@ func (c *carrier) judge(j sandbox.CarrierJudgement, now time.Time) {
 	}
 	close(c.told)
 	c.told = make(chan struct{})
-	c.mu.Unlock()
-	endAll(ended)
-	pauseAllOutbound(paused)
+	return ended, paused
 }
 
 // leaves is whether what the sandbox sends on a flow may leave this Mac

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1935,5 +1936,62 @@ func TestMemoryHeldPerFlowIsBounded(t *testing.T) {
 	t.Logf("%d stalled flows held %d KiB/flow of live heap", flows, perFlow>>10)
 	if perFlow > 1<<20 {
 		t.Errorf("stalled flows held %d KiB/flow, exceeding 1 MiB/flow bound", perFlow>>10)
+	}
+}
+
+// Reading c.now() inside c.mu in lookOnce and judgeNow ensures a
+// judgement arriving while c.look() is scanning interfaces never causes
+// expiredSince to see wall < 0 and reset every live flow.
+func TestLookOnceWhileJudgeArrivesKeepsOpenFlows(t *testing.T) {
+	c, err := newCarrier(sandbox.CarrierConfig{
+		Resolver:          resolver.String(),
+		AllowedInterfaces: []string{"en0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inLook := make(chan struct{})
+	releaseLook := make(chan struct{})
+	base := time.Now()
+	var step atomic.Int64
+	c.now = func() time.Time {
+		n := step.Add(1)
+		return base.Add(time.Duration(n) * time.Millisecond)
+	}
+	en0 := []seenInterface{{Name: "en0", Index: 1, Up: true, Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}
+	c.look = func() []seenInterface { return en0 }
+	c.lookOnce()
+	c.judgeNow(sandbox.CarrierJudgement{Open: true, LeaseFor: sandbox.LeaseDuration, Interface: "en0", InterfaceChange: 1})
+
+	f, ok := c.admit(40000)
+	if !ok {
+		t.Fatal("failed to admit flow")
+	}
+	defer c.forget(f)
+
+	c.look = func() []seenInterface {
+		close(inLook)
+		<-releaseLook
+		return en0
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.lookOnce()
+	}()
+	<-inLook
+	// A fresh judgement arrives while lookOnce is inside c.look().
+	c.judgeNow(sandbox.CarrierJudgement{Open: true, LeaseFor: sandbox.LeaseDuration, Interface: "en0", InterfaceChange: 1})
+	close(releaseLook)
+	<-done
+
+	if f.ctx.Err() != nil {
+		t.Fatal("lookOnce reset a live flow when a concurrent judgement arrived during c.look()")
+	}
+	c.mu.Lock()
+	open, flows := c.open, len(c.flows)
+	c.mu.Unlock()
+	if !open || flows != 1 {
+		t.Fatalf("after concurrent lookOnce + judgeNow: open=%v flows=%d, want true, 1", open, flows)
 	}
 }

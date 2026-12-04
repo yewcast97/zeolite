@@ -72,7 +72,7 @@ func main() {
 			}
 			var j sandbox.CarrierJudgement
 			if json.Unmarshal(line, &j) == nil {
-				c.judge(j, c.now())
+				c.judgeNow(j)
 			}
 		}
 	}()
