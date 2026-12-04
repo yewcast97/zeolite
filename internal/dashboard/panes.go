@@ -3,6 +3,7 @@ package dashboard
 import (
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
@@ -143,7 +144,11 @@ func (v *sandboxView) openShell(p *pane) {
 				conn.Close()
 				return
 			}
-			opts := terminal.Options{Conn: conn, Theme: terminalTheme}
+			opts := terminal.Options{
+				Conn: conn, Theme: terminalTheme,
+				NoClipboardWrite: true,
+				ImageLimit:       32 << 20,
+			}
 			// Without the symbols' font a session still shows: the symbols
 			// no font has are boxes then.
 			if err := registerSymbolFont(); err == nil {
@@ -157,8 +162,13 @@ func (v *sandboxView) openShell(p *pane) {
 			// notification, on a goroutine of its own. What a notification
 			// says is the program's words, and is not taken.
 			s := &session{sv: v, id: conn.ID()}
+			var attentionPending atomic.Bool
 			asks := func() {
+				if !attentionPending.CompareAndSwap(false, true) {
+					return
+				}
 				d.update(func() {
+					attentionPending.Store(false)
 					if s.term != nil {
 						s.attention = true
 					}

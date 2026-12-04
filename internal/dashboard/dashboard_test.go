@@ -3877,6 +3877,7 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 		"Text": true, "Snapshot": true, "History": true, "Title": true, "Dir": true,
 		"NewMirror": true, "SearchStatus": true, "HoveredLink": true,
 	}
+	forbidden := map[string]bool{"ClipboardRead": true, "OnClipboardRequest": true, "OnCopy": true, "OnSearch": true}
 	pkgs, err := parser.ParseDir(token.NewFileSet(), ".", nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -3898,7 +3899,7 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 					if x, ok := sel.X.(*ast.Ident); ok && x.Name == "terminal" && sel.Sel.Name == "View" {
 						shows++
 					}
-					if reads[sel.Sel.Name] && len(n.Args) == 0 {
+					if sel.Sel.Name == "Search" || reads[sel.Sel.Name] && len(n.Args) == 0 {
 						t.Errorf("%s calls %s(): the dashboard reads what a Terminal Session printed", name, sel.Sel.Name)
 					}
 				case *ast.AssignStmt:
@@ -3906,6 +3907,9 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 						sel, ok := lhs.(*ast.SelectorExpr)
 						if !ok || i >= len(n.Rhs) {
 							continue
+						}
+						if forbidden[sel.Sel.Name] {
+							t.Errorf("%s sets terminal option %s", name, sel.Sel.Name)
 						}
 						switch sel.Sel.Name {
 						case "OnTitle":
@@ -3934,7 +3938,7 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 						}
 					}
 				case *ast.KeyValueExpr:
-					if key, ok := n.Key.(*ast.Ident); ok && (key.Name == "OnTitle" || key.Name == "OnNotify" || key.Name == "OpenLink") {
+					if key, ok := n.Key.(*ast.Ident); ok && (forbidden[key.Name] || key.Name == "OnTitle" || key.Name == "OnNotify" || key.Name == "OpenLink") {
 						t.Errorf("%s sets %s where the test does not look at it", name, key.Name)
 					}
 				}
