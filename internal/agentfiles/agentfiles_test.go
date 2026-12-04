@@ -44,11 +44,15 @@ func confined() int {
 		return 1
 	}
 	defer os.RemoveAll(dir)
-	// What go test itself has the binary write: its coverage, where it
-	// was asked for.
+	// Go's test driver supplies the destinations for its cache log and coverage.
 	writes := fmt.Sprintf("(literal \"/dev/null\") (subpath %q)", dir)
 	for _, arg := range os.Args[1:] {
-		for flag, filter := range map[string]string{"-test.gocoverdir=": "subpath", "-test.outputdir=": "subpath", "-test.coverprofile=": "literal"} {
+		for flag, filter := range map[string]string{
+			"-test.testlogfile=":  "literal",
+			"-test.gocoverdir=":   "subpath",
+			"-test.outputdir=":    "subpath",
+			"-test.coverprofile=": "literal",
+		} {
 			if path, ok := strings.CutPrefix(arg, flag); ok {
 				// Seatbelt names a path as it resolves.
 				if abs, err := filepath.Abs(path); err == nil {
