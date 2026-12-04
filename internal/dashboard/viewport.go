@@ -203,7 +203,11 @@ func (vp *viewportView) open() {
 			case <-vp.shown:
 			default:
 			}
-			d.update(func() { vp.show(frame) })
+			d.update(func() {
+				if ctx.Err() == nil {
+					vp.show(frame)
+				}
+			})
 			select {
 			case <-vp.shown:
 			case <-ctx.Done():
@@ -667,8 +671,9 @@ func (vp *viewportView) view(c *ui.Context, name string) {
 	if vp.stream == nil && !vp.opening && ready && vp.tab != "" {
 		vp.open()
 	}
+	behind := vp.stream != nil && vp.stream.Behind()
 	switch {
-	case vp.bitmap != nil:
+	case vp.bitmap != nil || behind:
 	case !ready:
 		vp.sv.note(c, "Waiting for "+vp.pack.Title+" to be ready…")
 		return
@@ -713,7 +718,6 @@ func (vp *viewportView) view(c *ui.Context, name string) {
 	})
 	// A Browser Tab that stands behind another draws nothing: the frame
 	// it last drew stays, and a line says why it stands still.
-	behind := vp.stream != nil && vp.stream.Behind()
 	if behind {
 		ui.Row(c.Key("viewport-behind")).Shrink(0).FillWidth().Padding(t.Space(1), t.Space(2)).Font(chromeFont).Background(panelTheme.Background).
 			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
@@ -728,6 +732,8 @@ func (vp *viewportView) view(c *ui.Context, name string) {
 		HandleInput(vp.handle).
 		TextCaret(ui.Rect{X: vp.caretX, Y: vp.caretY, W: 1, H: textBody}).
 		Children(func() {
-			ui.Image(c, vp.bitmap).Fit(ui.Contain).Fill()
+			if vp.bitmap != nil {
+				ui.Image(c, vp.bitmap).Fit(ui.Contain).Fill()
+			}
 		})
 }

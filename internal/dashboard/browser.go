@@ -220,7 +220,10 @@ func (v *sandboxView) memoryIsNearlyFull() bool {
 // nearlyFull is whether used is memoryFull hundredths of limit, or more:
 // never, of a limit that is not known.
 func nearlyFull(used, limit uint64) bool {
-	return limit > 0 && used*100 >= limit*memoryFull
+	// Round the threshold up to a whole byte. Divide before multiplying
+	// so even the largest reported memory limit fits in uint64.
+	threshold := limit/100*memoryFull + (limit%100*memoryFull+99)/100
+	return limit > 0 && used >= threshold
 }
 
 // showLabel is what the control that has a Pane show a pack's browser

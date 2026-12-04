@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -347,7 +348,10 @@ func TestTheBrowsersControlIsDimmedAndSaysWhy(t *testing.T) {
 	for _, c := range []struct {
 		used, limit uint64
 		full        bool
-	}{{85, 100, true}, {84, 100, false}, {849, 1000, false}, {850, 1000, true}, {100, 100, true}, {200, 100, true}, {5, 0, false}, {0, 0, false}, {0, 100, false}} {
+	}{{85, 100, true}, {84, 100, false}, {849, 1000, false}, {850, 1000, true}, {100, 100, true}, {200, 100, true}, {5, 0, false}, {0, 0, false}, {0, 100, false},
+		{math.MaxUint64, math.MaxUint64, true}, {1 << 63, math.MaxUint64, false},
+		{85, 101, false}, {86, 101, true},
+	} {
 		if got := nearlyFull(c.used, c.limit); got != c.full {
 			t.Errorf("%d in use of %d is nearly full: %v, want %v", c.used, c.limit, got, c.full)
 		}
@@ -624,4 +628,20 @@ func TestAViewportSaysThatItsBrowserTabIsBehind(t *testing.T) {
 	h.settle("a press to reach the page", func() bool {
 		return slices.ContainsFunc(stream.inputsSince(inputs), func(in string) bool { return strings.HasPrefix(in, "mousePressed") })
 	})
+}
+
+func TestAnInactiveTabCanBeBroughtForwardBeforeItsFirstFrame(t *testing.T) {
+	h, _, _ := browsing(t, 1280, 900, homeTab)
+	h.backend.putBehind(homeTab.ID, true)
+	vp := h.showBrowser(0)
+	h.settle("the inactive tab notice", func() bool { return h.tt.HasText(behindSays) })
+	if vp.bitmap != nil {
+		t.Fatal("the inactive tab produced a frame")
+	}
+	box, ok := h.tt.Find(viewport1)
+	if !ok {
+		t.Fatal("the inactive tab has no click target")
+	}
+	h.tt.ClickAt(box.X+box.W/2, box.Y+box.H/2)
+	h.settle("the tab's first frame", func() bool { return vp.bitmap != nil && !h.tt.HasText(behindSays) })
 }
