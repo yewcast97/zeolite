@@ -331,7 +331,13 @@ func TestACarrierRunsUnderTheWall(t *testing.T) {
 // it: the sandbox's device goes, and nothing of it can leave.
 func TestACarrierThatDiesEndsItsPacketStream(t *testing.T) {
 	s := start(t, sandbox.CarrierConfig{AllowedInterfaces: []string{"lo0"}, Resolver: "1.1.1.1"})
-	<-s.reports
+	select {
+	case <-s.reports:
+	case err := <-s.ended:
+		t.Fatalf("the Carrier ended before its first report: %v\n%s", err, s.saidAll())
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the Carrier sent no initial report\n%s", s.saidAll())
+	}
 	if err := s.c.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
