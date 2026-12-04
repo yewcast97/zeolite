@@ -88,6 +88,8 @@ type Interface struct {
 
 // Runtime is the state of what sandboxes run on.
 type Runtime struct {
+	// ConfigProblem explains why the saved configs could not be loaded.
+	ConfigProblem string
 	// Problem is why sandboxes cannot be trusted to run there, or empty.
 	Problem string
 	// SharedFolderRoot is the folder of this Mac that holds the Shared

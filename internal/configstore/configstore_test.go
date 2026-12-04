@@ -101,8 +101,12 @@ func TestAFileThatIsNotJSONIsNotLoaded(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(dir).Load(); err == nil {
+	store := Open(dir)
+	if _, err := store.Load(); err == nil {
 		t.Error("a file that is not JSON was loaded")
+	}
+	if err := store.Save(nil); err == nil {
+		t.Error("saved over a config file that could not be loaded")
 	}
 	if data, _ := os.ReadFile(path); string(data) != "{not json" {
 		t.Errorf("a file that is not JSON was written again: %q", data)

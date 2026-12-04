@@ -526,8 +526,12 @@ func banner(c *ui.Context, text string) {
 // runtimeBanner says, loudly, what is wrong where sandboxes run, and
 // the last thing that went wrong outside any sandbox.
 func (d *Dashboard) runtimeBanner(c *ui.Context) {
-	if problem := d.backend.Runtime().Problem; problem != "" {
-		banner(c, problem)
+	runtime := d.backend.Runtime()
+	if runtime.ConfigProblem != "" {
+		banner(c, runtime.ConfigProblem)
+	}
+	if runtime.Problem != "" {
+		banner(c, runtime.Problem)
 	}
 	if d.problem != "" {
 		banner(c, d.problem)

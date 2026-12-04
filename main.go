@@ -194,7 +194,8 @@ func main() {
 	})
 	configs, err := b.store.Load()
 	if err != nil {
-		log.Println("the saved sandboxes could not be read:", err)
+		b.runtime.ConfigProblem = "The saved sandboxes could not be read: " + err.Error()
+		log.Println(b.runtime.ConfigProblem)
 	}
 	board = dashboard.New(b, configs, onMain, func(width, height int) {
 		if win != nil {

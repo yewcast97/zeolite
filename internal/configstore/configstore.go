@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"zeolite/internal/sandbox"
 )
@@ -39,7 +40,10 @@ func Secure(dir string) error {
 // configs. Only the user can read it. It holds no secret: the app takes
 // no API key and keeps none.
 type Store struct {
-	dir string
+	dir     string
+	mu      sync.Mutex
+	loaded  bool
+	loadErr error
 }
 
 // sandboxesFile is the file of a Store.
@@ -52,6 +56,13 @@ func Open(dir string) *Store {
 
 // Load returns the saved configs, none when nothing was saved yet.
 func (s *Store) Load() ([]sandbox.Config, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.load()
+}
+
+func (s *Store) load() (configs []sandbox.Config, err error) {
+	defer func() { s.loaded, s.loadErr = true, err }()
 	data, err := os.ReadFile(filepath.Join(s.dir, sandboxesFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -59,7 +70,6 @@ func (s *Store) Load() ([]sandbox.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	var configs []sandbox.Config
 	if err := json.Unmarshal(data, &configs); err != nil {
 		return nil, err
 	}
@@ -69,6 +79,14 @@ func (s *Store) Load() ([]sandbox.Config, error) {
 // Save replaces the saved configs. The file is written beside its place
 // and moved there, so that it is never seen half written.
 func (s *Store) Save(configs []sandbox.Config) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.loaded {
+		s.load()
+	}
+	if s.loadErr != nil {
+		return s.loadErr
+	}
 	if configs == nil {
 		configs = []sandbox.Config{}
 	}
@@ -80,9 +98,23 @@ func (s *Store) Save(configs []sandbox.Config) error {
 		return err
 	}
 	path := filepath.Join(s.dir, sandboxesFile)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	tmp, err := os.CreateTemp(s.dir, sandboxesFile+".*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(append(data, '\n')); err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	dir, err := os.Open(s.dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }
