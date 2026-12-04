@@ -668,3 +668,90 @@ func f() {
 		t.Errorf("the guard found %d dialers without a Control in code with two", n)
 	}
 }
+
+func TestAProbeRejectsPlainHTTPBeforeDialing(t *testing.T) {
+	client, err := newClient("", func(context.Context, string, string) (net.Conn, error) {
+		t.Error("a plain HTTP probe reached the dialer")
+		return nil, errors.New("unexpected dial")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Fetch(context.Background(), "http://probe.example.com:443/ip"); err == nil {
+		t.Error("a plain HTTP probe was accepted")
+	}
+}
+
+// Does a dial that is under way end when its probe's context does?
+func TestCancelingAProbeEndsItsDial(t *testing.T) {
+	started := make(chan context.Context, 1)
+	c, err := newClient("", func(ctx context.Context, _, _ string) (net.Conn, error) {
+		started <- ctx
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.ExitAddress(ctx, "https://probe.example.com/ip")
+		done <- err
+	}()
+	dialCtx := <-started
+	cancel() // the Interface in use changed: underway.of ends the probe
+	if err := <-done; err == nil {
+		t.Fatal("answered")
+	}
+	select {
+	case <-dialCtx.Done():
+		t.Log("the dial ended with its probe")
+	case <-time.After(3 * time.Second):
+		_, hasDeadline := dialCtx.Deadline()
+		t.Errorf("3s after the probe was ended its dial is still under way (deadline: %v)", hasDeadline)
+	}
+}
+
+// A far end that takes the connection and then says nothing: is the
+// connection let go of when the probe is over?
+func TestAnExpiredProbeClosesASilentTLSConnection(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	closed := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		for {
+			if _, err := conn.Read(buf); err != nil { // reads the ClientHello, answers nothing
+				close(closed)
+				return
+			}
+		}
+	}()
+	c, err := newClient("", func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp4", ln.Addr().String())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := c.ExitAddress(ctx, "https://probe.example.com/ip"); err == nil {
+		t.Fatal("answered")
+	}
+	select {
+	case <-closed:
+		t.Log("the connection was closed with its probe")
+	case <-time.After(4 * time.Second):
+		t.Errorf("4s after the probe timed out, its connection is still open in the TLS handshake")
+	}
+}

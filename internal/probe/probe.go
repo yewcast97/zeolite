@@ -119,7 +119,7 @@ func newDialer(resolver netip.Addr, control Control) *dialer {
 			if strings.HasPrefix(network, "tcp") {
 				transport = "tcp4"
 			}
-			d := net.Dialer{Control: control}
+			d := net.Dialer{Control: control, Timeout: HoldTimeout}
 			return d.DialContext(ctx, transport, netip.AddrPortFrom(resolver, 53).String())
 		},
 	}
@@ -129,7 +129,7 @@ func newDialer(resolver netip.Addr, control Control) *dialer {
 			return names.LookupNetIP(ctx, "ip4", strings.TrimSuffix(name, ".")+".")
 		},
 		connect: func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
-			d := net.Dialer{Control: control}
+			d := net.Dialer{Control: control, Timeout: HoldTimeout}
 			return d.DialContext(ctx, "tcp4", to.String())
 		},
 		now: time.Now,
@@ -282,8 +282,9 @@ func newClient(pin string, dial func(ctx context.Context, network, address strin
 		// The transport names no proxy: a probe goes where its socket
 		// leads, whatever this process's environment says.
 		Transport: &http.Transport{
-			DialContext:     dial,
-			TLSClientConfig: tlsConfig,
+			DialContext:         dial,
+			TLSClientConfig:     tlsConfig,
+			TLSHandshakeTimeout: HoldTimeout,
 			// A new connection each time: the question is where a
 			// connection made now exits, not one made a minute ago.
 			DisableKeepAlives: true,
@@ -299,8 +300,14 @@ func (c *Client) Fetch(ctx context.Context, url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if req.URL.Scheme != "https" {
+		return "", errors.New("the probe requires an HTTPS endpoint")
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
+		// The transport detaches dials from request cancellation. Release any
+		// abandoned dial, including one waiting for a TLS handshake.
+		c.http.CloseIdleConnections()
 		return "", err
 	}
 	defer res.Body.Close()
