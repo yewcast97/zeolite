@@ -34,7 +34,10 @@ type Dashboard struct {
 	services ui.Services
 
 	configs []sandbox.Config
-	views   map[string]*sandboxView
+	// saves holds the latest pending snapshot. Only the UI thread sends or closes it.
+	saves     chan []sandbox.Config
+	savesDone chan struct{}
+	views     map[string]*sandboxView
 	// selected is what the page shows: the ID of a sandbox, or the key
 	// of a Shared Folder.
 	selected string
@@ -52,9 +55,9 @@ type Dashboard struct {
 	// somewhere for the answer to go.
 	foldersAsked bool
 
-	sidebarWidth float32
-	// problem is the last thing that went wrong outside any sandbox.
-	problem string
+	sidebarWidth   float32
+	saveProblem    string
+	foldersProblem string
 	// destroying is whether the alert that asks before a sandbox is
 	// destroyed is open.
 	destroying bool
@@ -126,8 +129,13 @@ func (d *Dashboard) Apply(u sandbox.Update) {
 }
 
 // Close ends what the dashboard holds open: Terminal Sessions and
-// Viewport Streams.
+// Viewport Streams. It waits for the latest config save to finish.
 func (d *Dashboard) Close() {
+	if d.saves != nil {
+		close(d.saves)
+		<-d.savesDone
+		d.saves = nil
+	}
 	for _, v := range d.views {
 		v.closeLive()
 	}
@@ -177,12 +185,47 @@ func newID() string {
 
 // save writes the configs, and shows what went wrong if it could not.
 func (d *Dashboard) save() {
-	configs := append([]sandbox.Config(nil), d.configs...)
-	go func() {
-		if err := d.backend.Save(configs); err != nil {
-			d.update(func() { d.problem = "Saving the sandboxes failed: " + err.Error() })
-		}
-	}()
+	configs := make([]sandbox.Config, len(d.configs))
+	for i, cfg := range d.configs {
+		configs[i] = copyConfig(cfg)
+	}
+	if d.saves == nil {
+		d.saves = make(chan []sandbox.Config, 1)
+		d.savesDone = make(chan struct{})
+		go d.writeConfigs(d.saves, d.savesDone)
+	}
+	// Replace any snapshot that the writer has not started.
+	select {
+	case <-d.saves:
+	default:
+	}
+	d.saves <- configs
+}
+
+func (d *Dashboard) writeConfigs(saves <-chan []sandbox.Config, done chan<- struct{}) {
+	defer close(done)
+	for configs := range saves {
+		err := d.backend.Save(configs)
+		d.update(func() {
+			d.saveProblem = ""
+			if err != nil {
+				d.saveProblem = "Saving the sandboxes failed: " + err.Error()
+			}
+		})
+	}
+}
+
+func copyConfig(cfg sandbox.Config) sandbox.Config {
+	cfg.AllowedInterfaces = slices.Clone(cfg.AllowedInterfaces)
+	for i := range cfg.AllowedInterfaces {
+		ifc := &cfg.AllowedInterfaces[i]
+		ifc.ExpectedExitAddresses = slices.Clone(ifc.ExpectedExitAddresses)
+	}
+	cfg.Gate.ProbeURLs = slices.Clone(cfg.Gate.ProbeURLs)
+	cfg.HostConditions = slices.Clone(cfg.HostConditions)
+	cfg.HostTools.Applications = slices.Clone(cfg.HostTools.Applications)
+	cfg.Packs = slices.Clone(cfg.Packs)
+	return cfg
 }
 
 // named is whether a sandbox other than the one with the ID except has
@@ -229,7 +272,7 @@ func (d *Dashboard) clone(id string) {
 	if src == nil {
 		return
 	}
-	cfg := *src
+	cfg := copyConfig(*src)
 	cfg.ID = newID()
 	cfg.Name = d.freeName(func(n int) string {
 		if n == 1 {
@@ -237,14 +280,6 @@ func (d *Dashboard) clone(id string) {
 		}
 		return fmt.Sprintf("%s copy %d", src.Name, n)
 	})
-	cfg.AllowedInterfaces = nil
-	for _, ifc := range src.AllowedInterfaces {
-		ifc.ExpectedExitAddresses = append([]string(nil), ifc.ExpectedExitAddresses...)
-		cfg.AllowedInterfaces = append(cfg.AllowedInterfaces, ifc)
-	}
-	cfg.Gate.ProbeURLs = append([]string(nil), src.Gate.ProbeURLs...)
-	cfg.HostConditions = append([]sandbox.HostCondition(nil), src.HostConditions...)
-	cfg.Packs = append([]string(nil), src.Packs...)
 	d.configs = append(d.configs, cfg)
 	d.selected = cfg.ID
 	d.save()
@@ -533,7 +568,10 @@ func (d *Dashboard) runtimeBanner(c *ui.Context) {
 	if runtime.Problem != "" {
 		banner(c, runtime.Problem)
 	}
-	if d.problem != "" {
-		banner(c, d.problem)
+	if d.saveProblem != "" {
+		banner(c, d.saveProblem)
+	}
+	if d.foldersProblem != "" {
+		banner(c, d.foldersProblem)
 	}
 }

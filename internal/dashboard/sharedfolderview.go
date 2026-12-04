@@ -42,14 +42,17 @@ func (d *Dashboard) sharedFolderNames() []string {
 func (d *Dashboard) listSharedFolders() {
 	go func() {
 		names, err := d.backend.SharedFolders()
-		d.update(func() {
-			if err != nil {
-				d.problem = "The Shared Folders could not be listed: " + err.Error()
-				return
-			}
-			d.folders = names
-		})
+		d.update(func() { d.listedSharedFolders(names, err) })
 	}()
+}
+
+func (d *Dashboard) listedSharedFolders(names []string, err error) {
+	if err != nil {
+		d.foldersProblem = "The Shared Folders could not be listed: " + err.Error()
+		return
+	}
+	d.foldersProblem = ""
+	d.folders = names
 }
 
 // sharedFolderView is what the dashboard shows and holds for one Shared
@@ -114,12 +117,10 @@ func (v *sharedFolderView) delete() {
 		names, listErr := d.backend.SharedFolders()
 		d.update(func() {
 			v.deleting = false
+			d.listedSharedFolders(names, listErr)
 			if err != nil {
 				v.problem = "The Shared Folder was not deleted: " + err.Error()
 				return
-			}
-			if listErr == nil {
-				d.folders = names
 			}
 			// A folder no sandbox is given is gone from the sidebar too.
 			if !slices.Contains(d.sharedFolderNames(), v.name) {

@@ -5200,3 +5200,38 @@ func TestTheSidebarKeepsItsBounds(t *testing.T) {
 		t.Errorf("with no window controls, dragged to the left edge, the sidebar ends at %v", at)
 	}
 }
+
+type blockedConfigStore struct {
+	fakeBackend
+	startedSave chan struct{}
+	finishSave  chan struct{}
+	first       sync.Once
+}
+
+func (b *blockedConfigStore) Save(configs []sandbox.Config) error {
+	b.first.Do(func() {
+		close(b.startedSave)
+		<-b.finishSave
+	})
+	return b.fakeBackend.Save(configs)
+}
+
+func TestCloseFlushesTheLatestConfigWhileAnEarlierSaveIsBusy(t *testing.T) {
+	b := &blockedConfigStore{startedSave: make(chan struct{}), finishSave: make(chan struct{})}
+	cfg := gated("s1", "First")
+	cfg.HostTools.Applications = []string{"First.app"}
+	d := New(b, []sandbox.Config{cfg}, func(func()) {}, nil)
+	d.save()
+	<-b.startedSave
+	d.configs[0].Name = "Second"
+	d.save()
+	d.configs[0].Name = "Last"
+	d.configs[0].HostTools.Applications[0] = "Last.app"
+	d.save()
+	close(b.finishSave)
+	d.Close()
+	if len(b.saved) != 2 || b.saved[0][0].Name != "First" || b.saved[0][0].HostTools.Applications[0] != "First.app" ||
+		b.saved[1][0].Name != "Last" || b.saved[1][0].HostTools.Applications[0] != "Last.app" {
+		t.Errorf("saved snapshots: %+v", b.saved)
+	}
+}
