@@ -120,7 +120,7 @@ func TestVirtualInterfaceExitAddress(t *testing.T) {
 	if out, _ := inSandbox(cfg.ID, banner(iface.ExitAddress())); strings.Contains(out, "SSH-") {
 		t.Error("the workstation reached the SSH port at the virtual Interface's exit address")
 	}
-	if got := attempt(t, cfg.ID, hostGateway(t).String(), port); got == answered {
+	if got := attempt(t, cfg.ID, macAddressFromVM(t).String(), port); got == answered {
 		t.Error("the Mac's listener answered a connection from the sandbox")
 	}
 	for _, addr := range vmAddresses(t) {

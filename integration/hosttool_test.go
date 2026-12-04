@@ -302,9 +302,11 @@ func TestHostToolExperiment(t *testing.T) {
 	cfg.Resources.MemoryMB = 6144
 	cfg.SharedFolder = name
 	cfg.HostTools = sandbox.HostTools{Enabled: true, GPU: true}
-	e := &experiment{t: t, cfg: cfg, key: key, secrets: map[string]string{key: "the API key", iface.ExitAddress(): "the exit address"}}
-	if physical, err := seenAt(); err == nil {
-		e.secrets[physical] = "this Mac's physical exit address"
+	e := &experiment{
+		t:      t,
+		cfg:    cfg,
+		key:    key,
+		redact: newRedactor(map[string]string{key: "the API key", iface.ExitAddress(): "the exit address"}),
 	}
 	startWith(t, cfg, nil, orchestrator.StartOptions{
 		SharedFolder: folder,

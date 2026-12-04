@@ -149,13 +149,13 @@ func (a *automation) press(n node) {
 }
 
 // start presses a control that starts the sandbox: Check, or Start.
-// While the app is still preparing the runtime, it says so: again,
-// until it has.
+// While the app is still preparing the VM, it says so: again, until it
+// has.
 func (a *automation) start(key string) {
 	a.t.Helper()
 	a.act(key, "press", "")
-	waitFor(a.t, 5*time.Minute, "the app to have prepared the runtime", func() bool {
-		if !hasNode(a, labelled("the runtime is not available")) {
+	waitFor(a.t, 5*time.Minute, "the app to have prepared the VM", func() bool {
+		if !hasNode(a, labelled("the VM is not available")) {
 			return true
 		}
 		time.Sleep(2 * time.Second)

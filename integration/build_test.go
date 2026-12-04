@@ -33,13 +33,13 @@ func newPack(name, step string) (m pack.Manifest, nonce string) {
 // refuses the sandbox it refuses them, at once.
 func TestAWorkstationsImageIsBuiltInItsSandboxsNamespace(t *testing.T) {
 	cfg := openConfig(t, "build-ns")
-	gateway := hostGateway(t)
+	macAddr := macAddressFromVM(t)
 	m, nonce := newPack("test-built-in-namespace", strings.Join([]string{
 		"mkdir /built && echo $nonce > /built/nonce",
 		"ls /sys/class/net | sort | tr '\\n' ' ' > /built/devices",
 		"grep -v '^#' /etc/resolv.conf | tr '\\n' ';' > /built/resolver",
 		"{ curl -s --max-time 30 " + publicProbeURL + " > /built/exit; echo $? > /built/public; }",
-		"{ curl -s --max-time 15 -o /dev/null http://" + gateway.String() + ":22; echo $? > /built/private; }",
+		"{ curl -s --max-time 15 -o /dev/null http://" + macAddr.String() + ":22; echo $? > /built/private; }",
 		// What a step holds that a workstation does not: its capabilities.
 		"grep CapEff /proc/self/status > /built/capabilities",
 	}, " && "))
@@ -73,7 +73,7 @@ func TestAWorkstationsImageIsBuiltInItsSandboxsNamespace(t *testing.T) {
 	// Refused at once, as the sandbox's ruleset refuses, and not left
 	// unanswered, as the Backstop leaves what is on a bridge.
 	if got := read("private"); got != "7" {
-		t.Errorf("the build's step tried the Mac at %s and curl ended with %s: want 7, refused at once", gateway, got)
+		t.Errorf("the build's step tried the Mac at %s and curl ended with %s: want 7, refused at once", macAddr, got)
 	}
 	t.Logf("a build's step holds %s", read("capabilities"))
 }

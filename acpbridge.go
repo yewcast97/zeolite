@@ -79,6 +79,14 @@ func (n *notesItsEnd) Read(p []byte) (int, error) {
 	return count, err
 }
 
+// acpAgentStream is the running agent connection returned by
+// orchestrator.StartACPAgent.
+type acpAgentStream interface {
+	io.ReadWriteCloser
+	SharedFolder() string
+	Wait(ctx context.Context) (int, error)
+}
+
 // acpBridge is a sandbox's ACP Bridge, from the words after
 // acpBridgeCommand to the status the program exits with. Why it cannot
 // start an agent, or why the agent ended, it says on said, in the app's
@@ -94,7 +102,7 @@ func acpBridge(words []string, in io.Reader, out, said io.Writer) int {
 	}
 	// The saved sandboxes are read, to say which sandbox it is. Nothing
 	// is written there.
-	dir, err := dataDirPath()
+	dir, _, err := dataDirPath()
 	if err != nil {
 		fail("%v", err)
 		return 1
@@ -122,32 +130,49 @@ func acpBridge(words []string, in io.Reader, out, said io.Writer) int {
 		fail("%s: %v", cfg.Name, err)
 		return 1
 	}
-	client := &notesItsEnd{Reader: in}
-	err = acpbridge.Serve(client, out, started, started.SharedFolder())
-	if err != nil {
-		fail("%s: %v", cfg.Name, err)
+	return runACPBridge(cfg.Name, agent, started, in, out, said)
+}
+
+// runACPBridge serves an already-started agent until either side ends,
+// always waits on started so its Docker client closes, preserves status
+// 127 and 126 hints when an uninstalled agent exits immediately, and
+// reports bridge errors before checking whether the client left.
+func runACPBridge(cfgName, agent string, started acpAgentStream, in io.Reader, out, said io.Writer) int {
+	fail := func(format string, args ...any) {
+		fmt.Fprintf(said, "zeolite acp-bridge: "+format+"\n", args...)
 	}
-	// The client left: the agent was ended for it, and how is nothing
-	// to say.
+	client := &notesItsEnd{Reader: in}
+	serveErr := acpbridge.Serve(client, out, started, started.SharedFolder())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	status, waitErr := started.Wait(ctx)
+	cancel()
+
+	known, _ := sandbox.KnownAgent(agent)
+	if waitErr == nil && len(known.ACP) > 0 && (status == 127 || status == 126) {
+		switch status {
+		case 127:
+			fail("%s: its workstation has no program %s, by which %s speaks the Agent Client Protocol: install it there, in a Terminal Session", cfgName, known.ACP[0], known.Title)
+		case 126:
+			fail("%s: its workstation cannot run %s, by which %s speaks the Agent Client Protocol", cfgName, known.ACP[0], known.Title)
+		}
+		return status
+	}
+	if serveErr != nil {
+		fail("%s: %v", cfgName, serveErr)
+		return 1
+	}
+	// The client left cleanly: the agent was ended for it, and how is
+	// nothing to say.
 	if client.ended.Load() {
 		return 0
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	status, waitErr := started.Wait(ctx)
-	known, _ := sandbox.KnownAgent(agent)
 	switch {
-	case err != nil:
-		return 1
 	case waitErr != nil:
-		fail("%s: how %s ended is not known: %v", cfg.Name, known.Title, waitErr)
+		fail("%s: how %s ended is not known: %v", cfgName, known.Title, waitErr)
 		return 1
-	case status == 127:
-		fail("%s: its workstation has no program %s, by which %s speaks the Agent Client Protocol: install it there, in a Terminal Session", cfg.Name, known.ACP[0], known.Title)
-	case status == 126:
-		fail("%s: its workstation cannot run %s, by which %s speaks the Agent Client Protocol", cfg.Name, known.ACP[0], known.Title)
 	case status != 0:
-		fail("%s: %s ended with status %d", cfg.Name, known.Title, status)
+		fail("%s: %s ended with status %d", cfgName, known.Title, status)
 	}
 	return status
 }

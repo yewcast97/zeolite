@@ -1,0 +1,517 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"zeolite/internal/hosttool"
+	"zeolite/internal/orchestrator"
+	"zeolite/internal/pack"
+	"zeolite/internal/sandbox"
+)
+
+type fakeOrchestrator struct {
+	mu              sync.Mutex
+	orphansErr      error
+	backstopErr     error
+	exposed         []string
+	mounted         bool
+	exposedErr      error
+	startErrs       []error
+	startHook       func(ctx context.Context, cfg sandbox.Config, opts orchestrator.StartOptions) error
+	removeHomeErr   error
+	terminalErr     error
+	dialErr         error
+	sessions        map[string]map[string]bool
+	mountedFolders  map[string]bool
+	suspendedCalls  []bool
+	onSuspend       func(bool)
+	orphanCalls     int
+	backstopCalls   int
+	exposedCalls    int
+	startCalls      int
+	stopCalls       []string
+	removeHomeCalls []string
+	closed          bool
+}
+
+func (f *fakeOrchestrator) RemoveOrphans(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.orphanCalls++
+	return f.orphansErr
+}
+
+func (f *fakeOrchestrator) LoadBackstop(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.backstopCalls++
+	return f.backstopErr
+}
+
+func (f *fakeOrchestrator) ExposedMacFolders(context.Context, orchestrator.SharedFolderRoot) ([]string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exposedCalls++
+	return f.exposed, f.mounted, f.exposedErr
+}
+
+func (f *fakeOrchestrator) SetSuspended(suspended bool) {
+	f.mu.Lock()
+	f.suspendedCalls = append(f.suspendedCalls, suspended)
+	hook := f.onSuspend
+	f.mu.Unlock()
+	if hook != nil {
+		hook(suspended)
+	}
+}
+
+func (f *fakeOrchestrator) BeatNow() {}
+
+func (f *fakeOrchestrator) Start(ctx context.Context, cfg sandbox.Config, _ []pack.Manifest, opts orchestrator.StartOptions) error {
+	f.mu.Lock()
+	f.startCalls++
+	hook := f.startHook
+	var err error
+	if len(f.startErrs) > 0 {
+		err = f.startErrs[0]
+		f.startErrs = f.startErrs[1:]
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, cfg, opts)
+	}
+	return err
+}
+
+func (f *fakeOrchestrator) Stop(_ context.Context, sandboxID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopCalls = append(f.stopCalls, sandboxID)
+}
+
+func (f *fakeOrchestrator) HasSession(sandboxID, sessionID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sessions[sandboxID][sessionID]
+}
+
+func (f *fakeOrchestrator) SharedFolderMounted(path string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.mountedFolders[path]
+}
+
+func (f *fakeOrchestrator) RemoveHome(_ context.Context, sandboxID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removeHomeCalls = append(f.removeHomeCalls, sandboxID)
+	return f.removeHomeErr
+}
+
+func (f *fakeOrchestrator) Close(context.Context) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+}
+
+func (f *fakeOrchestrator) OpenTerminalSession(context.Context, string) (*orchestrator.TerminalSession, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return nil, f.terminalErr
+}
+
+func (f *fakeOrchestrator) DialWorkstation(context.Context, string, int) (io.ReadWriteCloser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return nil, f.dialErr
+}
+
+func newTestBackend(t *testing.T, tell func(sandbox.Update)) *backend {
+	t.Helper()
+	catalog, err := pack.NewCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "zeolite", "shared.noindex")
+	return newBackend(t.TempDir(), root, t.TempDir(), "testinstance", catalog, tell)
+}
+
+// A raised hand over a sandbox's Link is accepted only for a Terminal
+// Session that the app actually opened in that sandbox.
+func TestRaiseHandRequiresAnOpenSession(t *testing.T) {
+	var got []sandbox.Update
+	b := newTestBackend(t, func(u sandbox.Update) { got = append(got, u) })
+
+	// Without a VM connected, hands are refused.
+	if refused := b.raiseHand("s1", "sess1"); refused == "" {
+		t.Error("raiseHand succeeded with no VM connected")
+	}
+	if len(got) != 0 {
+		t.Fatalf("updates sent with no VM: %+v", got)
+	}
+
+	fake := &fakeOrchestrator{
+		sessions: map[string]map[string]bool{
+			"s1": {"sess1": true},
+		},
+	}
+	b.orch = fake
+
+	if refused := b.raiseHand("s1", "forged"); refused == "" {
+		t.Error("raiseHand accepted an unknown session ID")
+	}
+	if refused := b.raiseHand("s2", "sess1"); refused == "" {
+		t.Error("raiseHand accepted a session belonging to another sandbox")
+	}
+	if len(got) != 0 {
+		t.Fatalf("updates sent for refused sessions: %+v", got)
+	}
+
+	if refused := b.raiseHand("s1", "sess1"); refused != "" {
+		t.Errorf("raiseHand refused an open session: %q", refused)
+	}
+	if len(got) != 1 || got[0].SandboxID != "s1" || got[0].Hand == nil || got[0].Hand.Session != "sess1" {
+		t.Errorf("updates = %+v, want one Hand for s1/sess1", got)
+	}
+}
+
+// When the Mac wakes, the Host Watchdog forgets its readings strictly
+// before the orchestrator resumes heartbeats; and a suspend arriving
+// before the VM connects is applied once the VM connects.
+func TestResumeForgetsWatchdogBeforeResumingHeartbeats(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	var order []string
+	fake := &fakeOrchestrator{
+		mounted: true,
+		onSuspend: func(suspended bool) {
+			if suspended {
+				order = append(order, "suspend")
+			} else {
+				order = append(order, "resume")
+			}
+		},
+	}
+	b.forgetWatchdog = func() {
+		order = append(order, "forget")
+	}
+
+	// Suspend before connect: stored and applied once connect succeeds.
+	b.setSuspended(true)
+	if len(order) != 0 {
+		t.Fatalf("order before connect = %v, want empty", order)
+	}
+	b.openVM = func(context.Context) (vmOrchestrator, error) { return fake, nil }
+	b.connect(context.Background())
+	if !slices.Equal(order, []string{"suspend"}) {
+		t.Fatalf("after connect with pre-connect suspend: order = %v, want [suspend]", order)
+	}
+
+	// Resume: Watchdog forgets strictly before orch.SetSuspended(false).
+	order = nil
+	b.setSuspended(false)
+	if !slices.Equal(order, []string{"forget", "resume"}) {
+		t.Errorf("resume order = %v, want [forget resume]", order)
+	}
+
+	// Suspend again: Watchdog does not forget on suspend.
+	order = nil
+	b.setSuspended(true)
+	if !slices.Equal(order, []string{"suspend"}) {
+		t.Errorf("suspend order = %v, want [suspend]", order)
+	}
+}
+
+// Reconnecting on demand: starting the app before Colima is up recovers
+// on Start and RemoveHome; a post-connect failure does not leave
+// "The VM is not available." or double the Backstop error prefix; a VM
+// restart reloads the Backstop; and a tampered Backstop is never
+// silently reloaded.
+func TestBackendReconnectsOnDemand(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	invalidated := 0
+	b.onRuntimeChange = func() { invalidated++ }
+
+	// 1. Launch before Colima is up.
+	vmUp := false
+	fake := &fakeOrchestrator{mounted: true}
+	b.openVM = func(context.Context) (vmOrchestrator, error) {
+		if !vmUp {
+			return nil, errors.New("connection refused")
+		}
+		return fake, nil
+	}
+	b.connect(context.Background())
+	if !strings.Contains(b.Runtime().Problem, "Colima profile") {
+		t.Fatalf("Problem when Colima is down = %q", b.Runtime().Problem)
+	}
+	if b.noSharedFolder != "The VM is not available." {
+		t.Errorf("noSharedFolder when VM down = %q", b.noSharedFolder)
+	}
+
+	// Colima starts afterwards: Start connects on demand and clears banner.
+	vmUp = true
+	cfg := sandbox.NewConfig("s0a1b2c3d4e", "Research")
+	if err := b.Start(cfg); err != nil {
+		t.Fatalf("Start after Colima came up: %v", err)
+	}
+	if b.Runtime().Problem != "" {
+		t.Errorf("Problem after reconnect = %q, want empty", b.Runtime().Problem)
+	}
+	if fake.orphanCalls != 1 || fake.backstopCalls != 1 || fake.exposedCalls != 1 || fake.startCalls != 1 {
+		t.Errorf("calls = orphans:%d backstop:%d exposed:%d start:%d", fake.orphanCalls, fake.backstopCalls, fake.exposedCalls, fake.startCalls)
+	}
+	if invalidated < 2 {
+		t.Errorf("onRuntimeChange called %d times, want >= 2", invalidated)
+	}
+
+	// 2. RemoveHome also reconnects on demand when starting from orch == nil.
+	b2 := newTestBackend(t, func(sandbox.Update) {})
+	fake2 := &fakeOrchestrator{mounted: true}
+	b2.openVM = func(context.Context) (vmOrchestrator, error) { return fake2, nil }
+	if err := b2.RemoveHome("s0a1b2c3d4e"); err != nil {
+		t.Fatalf("RemoveHome on-demand connect: %v", err)
+	}
+	if !slices.Equal(fake2.removeHomeCalls, []string{"s0a1b2c3d4e"}) {
+		t.Errorf("removeHomeCalls = %v", fake2.removeHomeCalls)
+	}
+
+	// 3. Post-connect failure: no double "loading the backstop:" prefix,
+	// and noSharedFolder does not claim "The VM is not available.".
+	b3 := newTestBackend(t, func(sandbox.Update) {})
+	fake3 := &fakeOrchestrator{backstopErr: errors.New("loading the backstop: nft exited 1")}
+	b3.openVM = func(context.Context) (vmOrchestrator, error) { return fake3, nil }
+	b3.connect(context.Background())
+	if want := "Loading the Backstop failed: nft exited 1"; b3.Runtime().Problem != want {
+		t.Errorf("Problem = %q, want %q", b3.Runtime().Problem, want)
+	}
+	if strings.Contains(b3.noSharedFolder, "not available") {
+		t.Errorf("noSharedFolder after post-connect failure = %q, must not say VM is not available", b3.noSharedFolder)
+	}
+
+	// 4. VM restarted while app stayed open: Start sees Backstop missing,
+	// reloads Backstop & rechecks mounts, and succeeds on retry.
+	fake.startErrs = []error{errors.New("the backstop is not in place: container not running")}
+	beforeBackstop, beforeExposed := fake.backstopCalls, fake.exposedCalls
+	if err := b.Start(cfg); err != nil {
+		t.Fatalf("Start after VM restart: %v", err)
+	}
+	if fake.backstopCalls != beforeBackstop+1 || fake.exposedCalls != beforeExposed+1 {
+		t.Errorf("VM restart did not reload Backstop and recheck mounts: backstop %d->%d, exposed %d->%d",
+			beforeBackstop, fake.backstopCalls, beforeExposed, fake.exposedCalls)
+	}
+
+	// 5. Tampered Backstop: MUST NOT reload and MUST fail.
+	fake.startErrs = []error{errors.New("the backstop in the VM is not the one the app loaded")}
+	beforeBackstop = fake.backstopCalls
+	if err := b.Start(cfg); err == nil || !strings.Contains(err.Error(), "not the one the app loaded") {
+		t.Fatalf("Start behind tampered Backstop: %v", err)
+	}
+	if fake.backstopCalls != beforeBackstop {
+		t.Errorf("tampered Backstop was silently reloaded (%d -> %d)", beforeBackstop, fake.backstopCalls)
+	}
+}
+
+// Stop cancels an in-flight Start (such as a hung image build) without
+// waiting for Start's 45-minute timeout.
+func TestStopCancelsInFlightStart(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	started := make(chan struct{})
+	fake := &fakeOrchestrator{
+		mounted: true,
+		startHook: func(ctx context.Context, _ sandbox.Config, _ orchestrator.StartOptions) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	b.orch = fake
+	b.vmReady = true
+	b.noSharedFolder = ""
+
+	cfg := sandbox.NewConfig("s0a1b2c3d4e", "Builder")
+	done := make(chan error, 1)
+	go func() { done <- b.Start(cfg) }()
+
+	<-started
+	b.Stop(cfg.ID)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Start returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not cancel in-flight Start")
+	}
+	if !slices.Equal(fake.stopCalls, []string{cfg.ID}) {
+		t.Errorf("stopCalls = %v, want [%s]", fake.stopCalls, cfg.ID)
+	}
+}
+
+// Host Tools checks run even when cfg.SharedFolder is empty (refusing
+// Host Tools without a Shared Folder instead of letting b.link panic or
+// pass CWD to Seatbelt).
+func TestHostToolsChecksRunWithoutSharedFolder(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	fake := &fakeOrchestrator{mounted: true}
+	b.orch = fake
+	b.vmReady = true
+	b.noSharedFolder = ""
+	b.hostTools = nil
+	b.noHostTools = errors.New("sandbox-exec missing")
+
+	cfg := sandbox.NewConfig("s0a1b2c3d4e", "Tools")
+	cfg.HostTools.Enabled = true
+	cfg.SharedFolder = ""
+	if err := b.Start(cfg); err == nil || !strings.Contains(err.Error(), "Shared Folder") {
+		t.Errorf("Start with HostTools enabled and empty SharedFolder: %v", err)
+	}
+	if fake.startCalls != 0 {
+		t.Errorf("orch.Start was called %d times", fake.startCalls)
+	}
+
+	cfg.SharedFolder = "work"
+	if err := b.Start(cfg); err == nil || !errors.Is(err, b.noHostTools) {
+		t.Errorf("Start with HostTools enabled and noHostTools: %v", err)
+	}
+}
+
+// RemoveHostToolScratch calls hostTools.RemoveScratch whenever
+// hostTools is non-nil even if Host Tools could not be installed to run
+// (so Destroy is not blocked by an install error), and returns
+// noHostTools when hostTools is nil.
+func TestRemoveHostToolScratchUsesToolsEvenWhenInstallFailed(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	tools, err := hosttool.Install(t.TempDir())
+	if err != nil {
+		t.Skipf("hosttool.Install unavailable here: %v", err)
+	}
+	b.hostTools = tools
+	b.noHostTools = errors.New("gpu shim failed to install")
+
+	if err := b.RemoveHostToolScratch("s0a1b2c3d4e"); err != nil {
+		t.Errorf("RemoveHostToolScratch with hostTools != nil and noHostTools != nil: %v", err)
+	}
+
+	b.hostTools = nil
+	if err := b.RemoveHostToolScratch("s0a1b2c3d4e"); !errors.Is(err, b.noHostTools) {
+		t.Errorf("RemoveHostToolScratch with hostTools == nil: %v, want %v", err, b.noHostTools)
+	}
+}
+
+// On error, interface-returning backend methods return a true nil
+// interface rather than a non-nil interface holding a nil pointer.
+func TestBackendReturnsTrueNilInterfacesOnError(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	b.orch = &fakeOrchestrator{
+		terminalErr: errors.New("exec failed"),
+		dialErr:     errors.New("dial failed"),
+	}
+	b.vmReady = true
+
+	conn, err := b.OpenTerminalSession("s0a1b2c3d4e")
+	if err == nil {
+		t.Fatal("OpenTerminalSession unexpectedly succeeded")
+	}
+	if conn != nil {
+		t.Errorf("OpenTerminalSession returned non-nil interface %T on error", conn)
+	}
+
+	vp, err := b.OpenViewport("s0a1b2c3d4e", pack.Manifest{ViewportStream: pack.ViewportStream{Port: 9222}}, "")
+	if err == nil {
+		t.Fatal("OpenViewport unexpectedly succeeded")
+	}
+	if vp != nil {
+		t.Errorf("OpenViewport returned non-nil interface %T on error", vp)
+	}
+
+	b.noCarrier = errors.New("no carrier")
+	c, err := b.carry("Research")(sandbox.CarrierConfig{}, nil, nil, nil)
+	if err == nil {
+		t.Fatal("carry unexpectedly succeeded")
+	}
+	if c != nil {
+		t.Errorf("carry returned non-nil interface %T on error", c)
+	}
+}
+
+func TestLogNameStripsControlCharacters(t *testing.T) {
+	got := logName("Research\nforged: line\r\x1b[31m\x7f")
+	if strings.ContainsAny(got, "\n\r\x1b\x7f") {
+		t.Errorf("logName left control characters in %q", got)
+	}
+	if !strings.Contains(got, "Research") {
+		t.Errorf("logName damaged readable name: %q", got)
+	}
+}
+
+// WorkstationStatus floods coalesce per sandbox behind one pending UI
+// dispatch, while every distinct MCPCall is preserved in order and
+// ordering across Status transitions is maintained.
+func TestUpdateQueueCoalescesWorkstationAndPreservesMCPCalls(t *testing.T) {
+	var pending []func()
+	var applied []sandbox.Update
+	q := newUpdateQueue(
+		func(fn func()) bool {
+			pending = append(pending, fn)
+			return true
+		},
+		func(u sandbox.Update) {
+			applied = append(applied, u)
+		},
+	)
+
+	// Flood 500 WorkstationStatus updates across two sandboxes interleaved
+	// with 5 distinct MCPCalls before the UI thread drains once.
+	for i := range 250 {
+		q.push(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "t-s1-" + string(rune('a'+i%26)), MemoryUsed: uint64(i)}})
+		q.push(sandbox.Update{SandboxID: "s2", Workstation: &sandbox.WorkstationStatus{Clock: "t-s2", MemoryUsed: uint64(i)}})
+		if i < 5 {
+			q.push(sandbox.Update{SandboxID: "s1", MCPCall: &sandbox.MCPCall{Server: "sandbox", Method: "tools/call", Summary: string(rune('0' + i))}})
+		}
+	}
+	// A Status transition splits coalescing so a later WorkstationStatus
+	// is not hoisted before the Status change.
+	q.push(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateStopped}})
+	q.push(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "after-stop", MemoryUsed: 999}})
+
+	if len(pending) != 1 {
+		t.Fatalf("dispatched %d UI callbacks for burst, want 1", len(pending))
+	}
+	pending[0]()
+
+	var s1WS, s2WS, mcpSummaries []string
+	var sawStopAt, sawAfterStopAt int
+	for i, u := range applied {
+		switch {
+		case u.Workstation != nil && u.SandboxID == "s1":
+			s1WS = append(s1WS, u.Workstation.Clock)
+			if u.Workstation.Clock == "after-stop" {
+				sawAfterStopAt = i
+			}
+		case u.Workstation != nil && u.SandboxID == "s2":
+			s2WS = append(s2WS, u.Workstation.Clock)
+		case u.MCPCall != nil:
+			mcpSummaries = append(mcpSummaries, u.MCPCall.Summary)
+		case u.Status != nil:
+			sawStopAt = i
+		}
+	}
+	if len(s1WS) != 2 || len(s2WS) != 1 {
+		t.Errorf("WorkstationStatus counts: s1=%v (want 2), s2=%v (want 1)", s1WS, s2WS)
+	}
+	if !slices.Equal(mcpSummaries, []string{"0", "1", "2", "3", "4"}) {
+		t.Errorf("MCPCalls = %v, want all 5 distinct calls in order", mcpSummaries)
+	}
+	if sawAfterStopAt <= sawStopAt {
+		t.Errorf("WorkstationStatus after Status transition ran at %d before Status at %d", sawAfterStopAt, sawStopAt)
+	}
+}

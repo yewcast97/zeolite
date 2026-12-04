@@ -297,13 +297,7 @@ func TestEveryKnownAgentDoesAJob(t *testing.T) {
 	noteLocks(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
 	capture := captureTUN(t, cfg.ID)
-	redact := func(text string) string {
-		text = strings.ReplaceAll(text, key, "[the API key]")
-		if physical, err := seenAt(); err == nil {
-			text = strings.ReplaceAll(text, physical, "[this Mac's physical exit address]")
-		}
-		return text
-	}
+	redact := newRedactor(map[string]string{key: "the API key"})
 
 	if len(agentJobs) != len(sandbox.KnownAgents) {
 		t.Errorf("the tests have %d ways to give a job for the %d agents the app knows", len(agentJobs), len(sandbox.KnownAgents))

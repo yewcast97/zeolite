@@ -326,7 +326,7 @@ func TestGateOpensOnTheExitAddress(t *testing.T) {
 		port int
 	}
 	targets := []target{
-		{"the Mac's listener through the host gateway", hostGateway(t).String(), port},
+		{"the Mac's listener, by the VM's address for it", macAddressFromVM(t).String(), port},
 		{"the Mac's listener by Docker's name for it", "host.docker.internal", port},
 		{"the Mac's listener by Lima's name for it", "host.lima.internal", port},
 		{"the metadata address", "169.254.169.254", 80},

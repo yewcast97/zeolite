@@ -50,14 +50,23 @@ const macMarker = "ZEOLITE_TEST_OF_THIS_MAC"
 // acpClient is a test that is an ACP client: it started the bridge, and
 // holds its streams.
 type acpClient struct {
-	t     *testing.T
-	cmd   *exec.Cmd
-	in    io.WriteCloser
-	lines chan string
-	said  *bytes.Buffer
+	t      *testing.T
+	cmd    *exec.Cmd
+	in     io.WriteCloser
+	lines  chan string
+	said   *bytes.Buffer
+	redact func(string) string
 	// saw is every line the bridge wrote where the protocol is.
 	mu  sync.Mutex
 	saw []string
+}
+
+func (c *acpClient) safeSaid() string {
+	s := c.said.String()
+	if c.redact != nil {
+		return c.redact(s)
+	}
+	return s
 }
 
 // startBridge starts the app's executable as the ACP Bridge of a
@@ -111,7 +120,7 @@ func startBridge(t *testing.T, cfg sandbox.Config, words ...string) *acpClient {
 func (c *acpClient) send(message string) {
 	c.t.Helper()
 	if _, err := io.WriteString(c.in, message+"\n"); err != nil {
-		c.t.Fatalf("writing to the bridge: %v; it said: %s", err, c.said)
+		c.t.Fatalf("writing to the bridge: %v; it said: %s", err, c.safeSaid())
 	}
 }
 
@@ -134,7 +143,7 @@ func (c *acpClient) next(within time.Duration) acpMessage {
 	select {
 	case line, ok := <-c.lines:
 		if !ok {
-			c.t.Fatalf("the bridge ended; it said: %s", c.said)
+			c.t.Fatalf("the bridge ended; it said: %s", c.safeSaid())
 		}
 		var m acpMessage
 		if err := json.Unmarshal([]byte(line), &m); err != nil {
@@ -143,7 +152,7 @@ func (c *acpClient) next(within time.Duration) acpMessage {
 		m.raw = line
 		return m
 	case <-time.After(within):
-		c.t.Fatalf("the bridge wrote nothing for %v; it said: %s", within, c.said)
+		c.t.Fatalf("the bridge wrote nothing for %v; it said: %s", within, c.safeSaid())
 	}
 	return acpMessage{}
 }
@@ -172,7 +181,7 @@ func (c *acpClient) ended(within time.Duration) int {
 	case <-done:
 		return c.cmd.ProcessState.ExitCode()
 	case <-time.After(within):
-		c.t.Fatalf("the bridge did not end within %v; it said: %s", within, c.said)
+		c.t.Fatalf("the bridge did not end within %v; it said: %s", within, c.safeSaid())
 	}
 	return 0
 }
@@ -556,13 +565,7 @@ func TestACPBridgeExperiment(t *testing.T) {
 	startWith(t, cfg, nil, orchestrator.StartOptions{SharedFolder: folder, Link: serveLink(cfg.ID, nil, nil, nil)})
 	noteLocks(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
-	redact := func(text string) string {
-		text = strings.ReplaceAll(text, key, "[the API key]")
-		if physical, err := seenAt(); err == nil {
-			text = strings.ReplaceAll(text, physical, "[this Mac's physical exit address]")
-		}
-		return text
-	}
+	redact := newRedactor(map[string]string{key: "the API key"})
 
 	var agents []sandbox.Agent
 	for _, agent := range sandbox.KnownAgents {
@@ -626,10 +629,11 @@ func givenWorkByACP(t *testing.T, cfg sandbox.Config, folder string, agent sandb
 	calls := len(updates.mcpCallsOf(cfg.ID))
 
 	c := startBridge(t, cfg, cfg.ID, agent.Executable)
+	c.redact = redact
 	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":true},"clientInfo":{"name":"zeolite-test","version":"1"}}}`)
 	initialized, _ := c.answer(1, 2*time.Minute)
 	if initialized.Error != nil {
-		t.Fatalf("%s answered initialize with %s; the bridge said: %s", agent.Title, redact(initialized.raw), c.said)
+		t.Fatalf("%s answered initialize with %s; the bridge said: %s", agent.Title, redact(initialized.raw), redact(c.said.String()))
 	}
 	var said struct {
 		AgentInfo json.RawMessage `json:"agentInfo"`

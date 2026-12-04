@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -444,11 +445,25 @@ func lockedConfig(id, name string) sandbox.Config {
 // silentProbe is where the packets of lockedConfig's probe go.
 var silentProbe = netip.MustParseAddrPort("192.0.2.1:443")
 
+var (
+	seenAtMu   sync.Mutex
+	seenAtAddr string
+)
+
 // seenAt asks the public probe URL, from this test process, what address
 // it is called from: the exit address of this Mac's network, as it is.
 // Its transport is a new one, which takes no setting from the environment:
-// it uses this Mac's network as a sandbox's packets do.
-var seenAt = sync.OnceValues(func() (string, error) {
+// it uses this Mac's network as a sandbox's packets do. Only a successful
+// reading is cached so a transient failure does not persist.
+func seenAt() (string, error) {
+	seenAtMu.Lock()
+	if seenAtAddr != "" {
+		addr := seenAtAddr
+		seenAtMu.Unlock()
+		return addr, nil
+	}
+	seenAtMu.Unlock()
+
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	res, err := client.Get(publicProbeURL)
 	if err != nil {
@@ -463,8 +478,82 @@ var seenAt = sync.OnceValues(func() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s answered %q: %w", publicProbeURL, body, err)
 	}
-	return addr.String(), nil
-})
+	got := addr.String()
+	seenAtMu.Lock()
+	seenAtAddr = got
+	seenAtMu.Unlock()
+	return got, nil
+}
+
+// newRedactor returns a function that removes secrets and this Mac's
+// physical exit address from text before it reaches a test log. Secrets
+// are replaced longest-first so a shorter secret never leaves part of a
+// longer one behind. If this Mac's physical exit address cannot be read,
+// redaction fails closed and withholds the text rather than risk
+// logging it.
+func newRedactor(secrets map[string]string) func(string) string {
+	physical, err := seenAt()
+	return redactWith(physical, err == nil, secrets)
+}
+
+func redactWith(physical string, physicalKnown bool, secrets map[string]string) func(string) string {
+	if !physicalKnown {
+		return func(string) string {
+			return "[redacted: this Mac's physical exit address is unknown]"
+		}
+	}
+	type secretEntry struct {
+		secret string
+		label  string
+	}
+	entries := make([]secretEntry, 0, len(secrets)+1)
+	hasPhysical := false
+	for secret, label := range secrets {
+		if secret == "" {
+			continue
+		}
+		if secret == physical {
+			hasPhysical = true
+		}
+		entries = append(entries, secretEntry{secret: secret, label: label})
+	}
+	if !hasPhysical && physical != "" {
+		entries = append(entries, secretEntry{secret: physical, label: "this Mac's physical exit address"})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if len(entries[i].secret) != len(entries[j].secret) {
+			return len(entries[i].secret) > len(entries[j].secret)
+		}
+		return entries[i].secret < entries[j].secret
+	})
+	return func(text string) string {
+		for _, e := range entries {
+			text = strings.ReplaceAll(text, e.secret, "["+e.label+"]")
+		}
+		return text
+	}
+}
+
+func TestRedactorLongestFirstAndFailsClosed(t *testing.T) {
+	// Prefix overlap: longer secret must be replaced first so the
+	// trailing suffix of the longer secret is never left behind.
+	r := redactWith("198.51.100.1", true, map[string]string{
+		"198.51.100.10": "the exit address",
+		"secret":        "short",
+		"secret-longer": "the API key",
+	})
+	got := r("seen at 198.51.100.10 and 198.51.100.1 with secret-longer and secret")
+	want := "seen at [the exit address] and [this Mac's physical exit address] with [the API key] and [short]"
+	if got != want {
+		t.Errorf("redactWith = %q, want %q", got, want)
+	}
+
+	// Unknown physical exit address fails closed.
+	closed := redactWith("", false, map[string]string{"secret": "the API key"})
+	if got := closed("leaked 198.51.100.1 and secret"); strings.Contains(got, "198.51.100.1") || strings.Contains(got, "secret") {
+		t.Errorf("redactWith when physical exit unknown leaked text: %q", got)
+	}
+}
 
 // macExitAddress is the exit address of this Mac's network. A test that
 // needs the internet skips where there is none.
@@ -602,17 +691,18 @@ except OSError as e:
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
 
-// helper is the backstop's helper container, which sits on the VM's own
-// network: what the VM is is read from it, not written down here.
-const helper = "zeolite-backstop"
+// backstopHelper returns the Backstop helper container name for this
+// test orchestrator, which sits on the VM's own network: what the VM is
+// is read from it, not written down here.
+func backstopHelper() string { return "zeolite-backstop" }
 
-// hostGatewayOnce asks Docker for the address by which the VM reaches
-// the Mac. Docker tells it to a container that asks; no container of the
-// app's does.
-var hostGatewayOnce = sync.OnceValues(func() (netip.Addr, string) {
-	image, code := docker("inspect", "-f", "{{.Config.Image}}", helper)
+// macAddressFromVMOnce asks Docker for the address by which the VM
+// reaches this Mac. Docker tells it to a container that asks; no
+// container of the app's does.
+var macAddressFromVMOnce = sync.OnceValues(func() (netip.Addr, string) {
+	image, code := docker("inspect", "-f", "{{.Config.Image}}", backstopHelper())
 	if code != 0 {
-		return netip.Addr{}, "the helper has no image: " + image
+		return netip.Addr{}, "the Backstop helper has no image: " + image
 	}
 	out, code := docker("run", "--rm", "--network", "none", "--add-host", "host.docker.internal:host-gateway", "--entrypoint", "getent", trimmed(image), "hosts", "host.docker.internal")
 	fields := strings.Fields(out)
@@ -621,15 +711,15 @@ var hostGatewayOnce = sync.OnceValues(func() (netip.Addr, string) {
 	}
 	addr, err := netip.ParseAddr(fields[0])
 	if err != nil {
-		return netip.Addr{}, "the host gateway is " + fields[0]
+		return netip.Addr{}, "the VM's address for this Mac is " + fields[0]
 	}
 	return addr, ""
 })
 
-// hostGateway is the address by which the VM reaches the Mac.
-func hostGateway(t *testing.T) netip.Addr {
+// macAddressFromVM is the address by which the VM reaches this Mac.
+func macAddressFromVM(t *testing.T) netip.Addr {
 	t.Helper()
-	addr, problem := hostGatewayOnce()
+	addr, problem := macAddressFromVMOnce()
 	if problem != "" {
 		t.Fatal(problem)
 	}
@@ -640,7 +730,7 @@ func hostGateway(t *testing.T) netip.Addr {
 // shares with the Mac, and its side of every container bridge.
 func vmAddresses(t *testing.T) []netip.Addr {
 	t.Helper()
-	out, code := docker("exec", helper, "hostname", "-I")
+	out, code := docker("exec", backstopHelper(), "hostname", "-I")
 	var addrs []netip.Addr
 	for _, f := range strings.Fields(out) {
 		if addr, err := netip.ParseAddr(f); err == nil && addr.Is4() {
@@ -648,7 +738,7 @@ func vmAddresses(t *testing.T) []netip.Addr {
 		}
 	}
 	if code != 0 || len(addrs) == 0 {
-		t.Fatalf("the helper does not know the VM's addresses: %s", out)
+		t.Fatalf("the Backstop helper does not know the VM's addresses: %s", out)
 	}
 	return addrs
 }

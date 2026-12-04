@@ -30,7 +30,7 @@ cmd/masthead/           draws docs/masthead.gif, the README's Masthead: the cage
 integration/            tests against the Colima profile
 ```
 
-Imports point inward to `internal/sandbox`. The UI is [MyGo](https://github.com/egoist/mygo) native UI, pinned at v0.10.0; only the main package and `internal/dashboard` use it, so an upgrade that changes its API, or another UI, touches one package. MyGo is young and changes fast: upgrade it deliberately and rerun every [test](tests.md).
+Imports point inward to `internal/sandbox`. The UI is [MyGo](https://github.com/egoist/mygo) native UI, pinned at v0.11.1; only the main package and `internal/dashboard` use it, so an upgrade that changes its API, or another UI, touches one package. MyGo is young and changes fast: upgrade it deliberately and rerun every [test](tests.md).
 
 The terminal is MyGo's terminal plugin, which loads Ghostty's `libghostty-vt`. `go tool mygo build` puts the library in the app and signs it; `go test` and `go run` download it once into `~/Library/Caches/mygo/natives/` and check its hash against the one the plugin pins.
 
@@ -38,6 +38,6 @@ The terminal is MyGo's terminal plugin, which loads Ghostty's `libghostty-vt`. `
 
 `--activate=false` leaves your current Docker context alone; the app talks to the profile's own socket. At launch the app reads the VM's mount table and says in a banner if the VM mounts any other folder of the Mac. A VM started with `--mount none` works too: no sandbox can then be started with a Shared Folder.
 
-Each sandbox has a **Home**, a Docker volume in the VM named `zeolite-<id>-home`, which its workstation mounts at `/workspace`. Destroy deletes it, and nothing else does: `colima delete --data` deletes every Home with the VM's disk, and `docker volume ls --filter label=zeolite.sandbox` on the profile's socket lists them, a Home whose sandbox was lost among them.
+Each sandbox has a **Home**, a Docker volume in the VM named `zeolite-<id>-home`, which its workstation mounts at `/workspace`. Destroy deletes it, and nothing else does: `colima delete --data` deletes every Home with the VM's disk, and `docker volume ls --filter label=zeolite.sandbox` on the profile's socket lists Homes (a Home whose sandbox was lost among them) together with any running workstation's unnamed `/tmp` volume.
 
 The app keeps its data in `~/Library/Application Support/zeolite/`: `sandboxes.json` (readable only by you), your own packs in `packs/*.yaml`, and the Carrier's program, which the app writes at launch: `bin/carrier`. The directory itself is yours alone. What agents keep in a Shared Folder lives elsewhere, in `/Users/Shared/zeolite/shared.noindex/`, and beside it, in `/Users/Shared/zeolite/hosttool.noindex/`, what their [Host Tools](host-tools.md) keep, and in its `gpu/` the GPU Shim with the Shell Startup File and the Homebrew Wrappers.

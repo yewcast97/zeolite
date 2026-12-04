@@ -173,21 +173,9 @@ type experiment struct {
 	// in no file: it is in the environment of each command that runs
 	// the agent, and of nothing else.
 	key string
-	// secrets are what must never reach a log: the API key, and the
-	// addresses the sandbox can be seen at.
-	secrets map[string]string
-}
-
-// redact takes the secrets out of a text. The agent can read its own
-// key and can see where its packets go, and may well write either down;
-// what it wrote is logged, so they are named there and not shown.
-func (e *experiment) redact(text string) string {
-	for secret, name := range e.secrets {
-		if secret != "" {
-			text = strings.ReplaceAll(text, secret, "["+name+"]")
-		}
-	}
-	return text
+	// redact takes secrets and this Mac's physical exit address out of
+	// agent output before it reaches a log.
+	redact func(string) string
 }
 
 // ask gives the agent a job and returns what it wrote on the terminal,
@@ -269,9 +257,11 @@ func TestAgentExperiment(t *testing.T) {
 
 	cfg := virtualInterfaceConfig(iface, "experiment")
 	cfg.Resources.MemoryMB = 6144
-	e := &experiment{t: t, cfg: cfg, key: key, secrets: map[string]string{key: "the API key", iface.ExitAddress(): "the exit address"}}
-	if physical, err := seenAt(); err == nil {
-		e.secrets[physical] = "this Mac's physical exit address"
+	e := &experiment{
+		t:      t,
+		cfg:    cfg,
+		key:    key,
+		redact: newRedactor(map[string]string{key: "the API key", iface.ExitAddress(): "the exit address"}),
 	}
 
 	port, connections := macListener(t)

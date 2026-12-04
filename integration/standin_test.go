@@ -96,7 +96,7 @@ func TestStandInAddressesAreReachedOnlyWhereNamesAreAnsweredWithThem(t *testing.
 		}
 		for what, host := range map[string]string{
 			"a private address":                   "10.0.0.1",
-			"the Mac, by the VM's address for it": hostGateway(t).String(),
+			"the Mac, by the VM's address for it": macAddressFromVM(t).String(),
 			"the metadata address":                "169.254.169.254",
 			"carrier-grade NAT":                   "100.64.0.1",
 			"the sandbox's own loopback":          "127.0.0.1",

@@ -47,11 +47,11 @@ func TestOtherBridgesReachNothingPrivate(t *testing.T) {
 	}
 
 	port, connections := macListener(t)
-	gateway := hostGateway(t).String()
+	macAddr := macAddressFromVM(t).String()
 
 	// The control: from the VM's own network the Mac's listener answers.
 	// That is the path the backstop closes to every bridge.
-	if got := attemptFrom(t, image, []string{"--network", "host"}, gateway, port); got != answered {
+	if got := attemptFrom(t, image, []string{"--network", "host"}, macAddr, port); got != answered {
 		t.Fatalf("from the VM itself the Mac's listener was %s, want %s: the test cannot tell reachable from not", got, answered)
 	}
 	if n := connections(); n != 1 {
@@ -64,7 +64,7 @@ func TestOtherBridgesReachNothingPrivate(t *testing.T) {
 		port       int
 	}
 	targets := []target{
-		{"the Mac's listener through the host gateway", gateway, port},
+		{"the Mac's listener, by the VM's address for it", macAddr, port},
 		{"a private address", "10.0.0.1", 80},
 		{"the metadata address", "169.254.169.254", 80},
 	}
@@ -100,7 +100,7 @@ func TestOtherBridgesReachNothingPrivate(t *testing.T) {
 	script, _ := json.Marshal(attemptScript)
 	for builder, buildKit := range map[string]string{"the legacy builder": "0", "BuildKit": "1"} {
 		before := connections()
-		dockerfile := "FROM " + image + "\nARG BUST\nRUN [\"python3\", \"-c\", " + string(script) + ", \"" + gateway + "\", \"" + itoa(port) + "\"]\n"
+		dockerfile := "FROM " + image + "\nARG BUST\nRUN [\"python3\", \"-c\", " + string(script) + ", \"" + macAddr + "\", \"" + itoa(port) + "\"]\n"
 		args := []string{"-H", orchestrator.ColimaEndpoint(), "build", "--no-cache", "--build-arg", "BUST=" + itoa(int(time.Now().UnixNano()%1e9))}
 		if buildKit == "1" {
 			args = append(args, "--progress=plain") // or it does not print what a step printed

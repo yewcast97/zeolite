@@ -104,7 +104,7 @@ func TestAStandInAddressAnswersByTheTunnelThatHandsItOut(t *testing.T) {
 	// What is not public and no stand-in address is refused as ever.
 	for what, host := range map[string]string{
 		"a private address":                   "10.0.0.1",
-		"the Mac, by the VM's address for it": hostGateway(t).String(),
+		"the Mac, by the VM's address for it": macAddressFromVM(t).String(),
 		"the tunnel's own address":            "198.18.0.1",
 	} {
 		if got := attempt(t, said.ID, host, 80); got == answered || got == closed {

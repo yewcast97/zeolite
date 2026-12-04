@@ -4,9 +4,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -22,48 +28,160 @@ import (
 	"zeolite/internal/sharedfolder"
 )
 
-// dataDirPath is where the app's data directory is: ZEOLITE_DATA_DIR
-// when it is set, so that a test run does not touch the user's
-// sandboxes, and else the one configstore names. It makes nothing and
-// changes nothing there.
-func dataDirPath() (string, error) {
-	if dir := os.Getenv("ZEOLITE_DATA_DIR"); dir != "" {
-		return dir, nil
-	}
-	return configstore.Dir()
+// appDirs are the directories on this Mac where one instance of the app
+// keeps its data, Shared Folders and Host Tools.
+type appDirs struct {
+	data         string
+	sharedFolder string
+	hostTool     string
 }
 
-// dataDir is the app's data directory, made for the user alone. The UI
-// toolkit is told the same directory and the same name, so that the
-// app's data is in one place.
-func dataDir() (string, error) {
-	dir, err := dataDirPath()
+// dataDirPath returns the app's data directory and whether it came from
+// ZEOLITE_DATA_DIR. Setting ZEOLITE_DATA_DIR gives a run its own saved
+// configs, Shared Folders, Host Tools, single-instance lock, and
+// instance key (scoping its containers and Backstop helper in the VM;
+// the kernel Backstop table itself is shared across the VM). It makes
+// nothing and changes nothing there.
+func dataDirPath() (dir string, custom bool, err error) {
+	if dir := os.Getenv("ZEOLITE_DATA_DIR"); dir != "" {
+		return dir, true, nil
+	}
+	dir, err = configstore.Dir()
+	return dir, false, err
+}
+
+// dataDir prepares the app's data directory for the user alone, tells
+// the UI toolkit to keep its data in the same place, and returns the
+// directories for this instance.
+func dataDir() (appDirs, error) {
+	dir, custom, err := dataDirPath()
 	if err != nil {
-		return "", err
+		return appDirs{}, err
 	}
 	mygo.App.SetName(configstore.DirName)
 	mygo.App.SetPath(mygo.PathUserData, dir)
-	return dir, configstore.Secure(dir)
+	if err := configstore.Secure(dir); err != nil {
+		return appDirs{}, err
+	}
+	dirs := appDirs{
+		data:         dir,
+		sharedFolder: sharedfolder.DefaultRoot,
+		hostTool:     hosttool.DefaultRoot,
+	}
+	if custom {
+		dirs.sharedFolder = filepath.Join(dir, filepath.Base(sharedfolder.DefaultRoot))
+		dirs.hostTool = filepath.Join(dir, filepath.Base(hosttool.DefaultRoot))
+	}
+	return dirs, nil
 }
 
-// sharedFolderRoot is the folder that holds the Shared Folders: the one
-// sharedfolder names, or one under ZEOLITE_DATA_DIR when that is set, so that
-// a test run does not touch the user's.
-func sharedFolderRoot() string {
-	if dir := os.Getenv("ZEOLITE_DATA_DIR"); dir != "" {
-		return filepath.Join(dir, filepath.Base(sharedfolder.DefaultRoot))
+// instanceLockFile is the flock file inside an instance's data
+// directory that keeps two GUI instances from sharing one directory.
+const instanceLockFile = "zeolite.lock"
+
+// acquireInstanceLock takes a non-blocking exclusive flock on a lock
+// file inside dir so a second GUI instance on the same data directory
+// exits cleanly instead of racing on sandboxes.json or touching the
+// first instance's containers. The kernel releases the lock if the
+// process exits or crashes.
+func acquireInstanceLock(dir string) (release func(), alreadyRunning bool, err error) {
+	path := filepath.Join(dir, instanceLockFile)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false, err
 	}
-	return sharedfolder.DefaultRoot
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, false, nil
 }
 
-// hostToolRoot is the folder that holds the Host Tools' folders: the one
-// hosttool names, or one under ZEOLITE_DATA_DIR when that is set, so that
-// a test run does not touch the user's.
-func hostToolRoot() string {
-	if dir := os.Getenv("ZEOLITE_DATA_DIR"); dir != "" {
-		return filepath.Join(dir, filepath.Base(hosttool.DefaultRoot))
+// instanceKey derives a short deterministic hex identifier for an
+// instance from its canonical data directory, ready to scope its
+// containers and Backstop helper in the VM.
+func instanceKey(dir string) string {
+	canonical := dir
+	if abs, err := filepath.Abs(dir); err == nil {
+		canonical = abs
 	}
-	return hosttool.DefaultRoot
+	if resolved, err := filepath.EvalSymlinks(canonical); err == nil {
+		canonical = resolved
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(canonical)))
+	return hex.EncodeToString(sum[:6])
+}
+
+// updateQueue batches sandbox updates onto the UI thread behind a
+// single pending dispatch at a time so a burst of workstation reports
+// cannot flood the UI queue. Repeated WorkstationStatus updates for a
+// sandbox coalesce to the latest one, while every distinct MCPCall and
+// every Status, Gate and Hand update is preserved in order.
+type updateQueue struct {
+	dispatch func(func()) bool
+	apply    func(sandbox.Update)
+
+	mu        sync.Mutex
+	scheduled bool
+	pending   []sandbox.Update
+	wsIndex   map[string]int
+}
+
+func newUpdateQueue(dispatch func(func()) bool, apply func(sandbox.Update)) *updateQueue {
+	return &updateQueue{
+		dispatch: dispatch,
+		apply:    apply,
+		wsIndex:  map[string]int{},
+	}
+}
+
+func (q *updateQueue) push(u sandbox.Update) {
+	q.mu.Lock()
+	if u.Workstation != nil {
+		if idx, ok := q.wsIndex[u.SandboxID]; ok {
+			q.pending[idx] = u
+		} else {
+			q.wsIndex[u.SandboxID] = len(q.pending)
+			q.pending = append(q.pending, u)
+		}
+	} else {
+		if u.Status != nil {
+			delete(q.wsIndex, u.SandboxID)
+		}
+		q.pending = append(q.pending, u)
+	}
+	if q.scheduled {
+		q.mu.Unlock()
+		return
+	}
+	q.scheduled = true
+	q.mu.Unlock()
+	if !q.dispatch(q.flush) {
+		q.mu.Lock()
+		q.scheduled = false
+		clear(q.pending)
+		q.pending = q.pending[:0]
+		clear(q.wsIndex)
+		q.mu.Unlock()
+	}
+}
+
+func (q *updateQueue) flush() {
+	q.mu.Lock()
+	batch := q.pending
+	q.pending = nil
+	clear(q.wsIndex)
+	q.scheduled = false
+	q.mu.Unlock()
+	for _, u := range batch {
+		q.apply(u)
+	}
 }
 
 // windowOptions are the options of the app's one window. Its look is the
@@ -159,47 +277,66 @@ func main() {
 		os.Exit(acpBridge(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 
+	dirs, err := dataDir()
+	if err != nil {
+		log.Fatal(err)
+	}
+	releaseLock, alreadyRunning, err := acquireInstanceLock(dirs.data)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if alreadyRunning {
+		log.Println("another zeolite instance is already running for", dirs.data)
+		return
+	}
+	defer releaseLock()
+
 	// The window is dark whatever the system's appearance is: its colors
 	// are the palette's.
 	mygo.Theme.SetSource(mygo.ThemeDark)
 
-	dir, err := dataDir()
-	if err != nil {
-		log.Fatal(err)
-	}
 	catalog, err := pack.NewCatalog()
 	if err != nil {
 		log.Fatal(err)
 	}
-	for _, err := range catalog.LoadDir(filepath.Join(dir, "packs")) {
+	for _, err := range catalog.LoadDir(filepath.Join(dirs.data, "packs")) {
 		log.Println("a Capability Pack was left out:", err)
 	}
 
 	// Until the window exists there is nowhere to send news.
-	var win *mygo.Window
+	var win atomic.Pointer[mygo.Window]
 	var board *dashboard.Dashboard
-	onMain := func(fn func()) {
-		if win != nil {
-			win.Update(fn)
+	dispatch := func(fn func()) bool {
+		if w := win.Load(); w != nil {
+			w.Update(fn)
+			return true
 		}
+		return false
 	}
+	onMain := func(fn func()) { dispatch(fn) }
+	updates := newUpdateQueue(dispatch, func(u sandbox.Update) { board.Apply(u) })
 	// While a sandbox is starting or runs, this Mac does not sleep by
 	// itself: its display may turn off, and its lid still puts it to
 	// sleep.
 	stay := newAwake(func() func() { return mygo.Power.KeepAwake("A sandbox is running", false) })
 	go stay.run()
-	b := newBackend(dir, sharedFolderRoot(), hostToolRoot(), catalog, func(u sandbox.Update) {
+	b := newBackend(dirs.data, dirs.sharedFolder, dirs.hostTool, instanceKey(dirs.data), catalog, func(u sandbox.Update) {
 		stay.note(u)
-		onMain(func() { board.Apply(u) })
+		updates.push(u)
 	})
+	b.onRuntimeChange = func() {
+		if w := win.Load(); w != nil {
+			w.Invalidate()
+		}
+	}
 	configs, err := b.store.Load()
 	if err != nil {
 		b.runtime.ConfigProblem = "The saved sandboxes could not be read: " + err.Error()
 		log.Println(b.runtime.ConfigProblem)
 	}
 	board = dashboard.New(b, configs, onMain, func(width, height int) {
-		if win != nil {
-			keepNoSmaller(win, width, height)
+		if w := win.Load(); w != nil {
+			keepNoSmaller(w, width, height)
 		}
 	})
 	board.ShowOpening()
@@ -210,16 +347,17 @@ func main() {
 			log.Println("the terminal's library did not load:", err)
 		}
 		mygo.App.SetMenu(mygo.NewMenu(menu()))
-		win = mygo.NewWindow(windowOptions(ui.View(board.View)))
+		w := mygo.NewWindow(windowOptions(ui.View(board.View)))
+		win.Store(w)
 		// Closing the window hides it, and the sandboxes run on: only a
 		// quit closes it. The Dock icon shows it again.
-		closer := &windowCloser{hide: func() { hideWindow(win) }}
+		closer := &windowCloser{hide: func() { hideWindow(w) }}
 		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { closer.quitting = true })
 		mygo.App.OnQuitCanceled(func() { closer.quitting = false })
-		win.OnClose(closer.closing)
+		w.OnClose(closer.closing)
 		mygo.App.OnActivate(func(hasVisibleWindows bool) {
 			if !hasVisibleWindows {
-				win.Show()
+				w.Show()
 			}
 		})
 		// Heartbeats must keep their pace while the window is covered or
@@ -235,7 +373,6 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()
 			b.connect(ctx)
-			win.Invalidate() // the runtime banner may have changed
 		}()
 	})
 	err = mygo.App.Run()

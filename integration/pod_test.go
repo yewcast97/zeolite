@@ -116,6 +116,24 @@ func TestGatekeeperLossEndsTheSandbox(t *testing.T) {
 	}
 }
 
+func TestWorkstationLossEndsTheSandbox(t *testing.T) {
+	cfg := lockedConfig("ws-loss", "Workstation loss")
+	start(t, cfg, nil, nil)
+	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
+
+	if out, _ := docker("inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", orchestrator.WorkstationContainer(cfg.ID)); trimmed(out) != "no" {
+		t.Errorf("the workstation's restart policy is %q", trimmed(out))
+	}
+	docker("kill", orchestrator.WorkstationContainer(cfg.ID))
+	status := waitState(t, cfg.ID, sandbox.StateError, 15*time.Second)
+	if !strings.Contains(status.Error, "workstation") {
+		t.Errorf("error %q", status.Error)
+	}
+	if _, code := docker("inspect", orchestrator.GatekeeperContainer(cfg.ID)); code == 0 {
+		t.Error("the gatekeeper outlived its workstation")
+	}
+}
+
 func TestOrphansAreRemovedAtLaunch(t *testing.T) {
 	cfg := lockedConfig("orphan", "Orphan")
 	start(t, cfg, nil, nil)
@@ -155,7 +173,7 @@ func TestOrphansAreRemovedAtLaunch(t *testing.T) {
 // loaded: someone, or something that got into the VM, changed it.
 func TestNoSandboxStartsBehindAnotherBackstop(t *testing.T) {
 	// A rule that lets every bridge through, slipped in ahead of the rest.
-	if out, code := docker("exec", helper, "nft", "insert", "rule", "inet", "zeolite_backstop", "bridged_forward", "accept"); code != 0 {
+	if out, code := docker("exec", backstopHelper(), "nft", "insert", "rule", "inet", "zeolite_backstop", "bridged_forward", "accept"); code != 0 {
 		t.Fatalf("changing the backstop: %s", out)
 	}
 	// Loading it afresh puts it right, whatever this test finds.
