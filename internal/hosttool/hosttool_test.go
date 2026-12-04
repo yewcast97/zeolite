@@ -564,16 +564,12 @@ func TestAHostToolsEnvironmentIsItsOwn(t *testing.T) {
 	if path := w.tools.path(gpu); !strings.HasSuffix(path, ":"+filepath.Join(w.tools.root, "gpu", "bin")+":/opt/homebrew/bin:/usr/bin:/bin") {
 		t.Errorf("with the GPU a Host Tool's PATH is %q", path)
 	}
-	// A request names neither file to a shell, and cannot override
+	// A request names neither file to a shell, and cannot set
 	// CYCLES_METAL_DISABLE_BINARY_ARCHIVES.
-	for _, name := range []string{"BASH_ENV", "ZDOTDIR"} {
+	for _, name := range []string{"BASH_ENV", "ZDOTDIR", "CYCLES_METAL_DISABLE_BINARY_ARCHIVES"} {
 		if result := w.run(gpu, sandbox.HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{name: w.shared}}); result.Refused == "" {
 			t.Errorf("a request that sets %s was run: %+v", name, result)
 		}
-	}
-	gotOverride, overrideRes := names(gpu, map[string]string{"CYCLES_METAL_DISABLE_BINARY_ARCHIVES": "0"})
-	if overrideRes.Refused == "" && gotOverride["CYCLES_METAL_DISABLE_BINARY_ARCHIVES"] != "1" {
-		t.Errorf("a request overrode CYCLES_METAL_DISABLE_BINARY_ARCHIVES to %q", gotOverride["CYCLES_METAL_DISABLE_BINARY_ARCHIVES"])
 	}
 
 	// Standard input is the null device: a program that reads it gets

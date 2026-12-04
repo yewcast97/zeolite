@@ -14,6 +14,8 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -231,10 +233,15 @@ func (r *recorder) workstationOf(id string) (sandbox.WorkstationStatus, bool) {
 	return w, ok
 }
 
+var testInstance string
+
 func TestMain(m *testing.M) {
 	ctx := context.Background()
+	var raw [4]byte
+	_, _ = rand.Read(raw[:])
+	testInstance = "test-" + hex.EncodeToString(raw[:])
 	var err error
-	orch, err = orchestrator.New(ctx, orchestrator.ColimaEndpoint(), updates.listen)
+	orch, err = orchestrator.NewForInstance(ctx, orchestrator.ColimaEndpoint(), testInstance, updates.listen)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "integration tests need the Colima profile `zeolite`:", err)
 		os.Exit(1)
@@ -667,7 +674,7 @@ except OSError as e:
 // answered in a protocol it does not speak.
 func attempt(t *testing.T, sandboxID, host string, port int) string {
 	t.Helper()
-	out, code := inSandbox(sandboxID, "python3 -c "+shellQuote(attemptScript)+" "+shellQuote(host)+" "+fmt.Sprint(port))
+	out, code := inSandbox(sandboxID, "python3 -c "+sandbox.ShellQuote(attemptScript)+" "+sandbox.ShellQuote(host)+" "+fmt.Sprint(port))
 	result := trimmed(out)
 	switch result {
 	case answered, closed, refused, timedOut, unresolved:
@@ -689,12 +696,10 @@ except OSError as e:
 '`, host)
 }
 
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
-
 // backstopHelper returns the Backstop helper container name for this
 // test orchestrator, which sits on the VM's own network: what the VM is
 // is read from it, not written down here.
-func backstopHelper() string { return "zeolite-backstop" }
+func backstopHelper() string { return orch.BackstopHelperContainer() }
 
 // macAddressFromVMOnce asks Docker for the address by which the VM
 // reaches this Mac. Docker tells it to a container that asks; no

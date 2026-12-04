@@ -146,7 +146,7 @@ func installByHand(t *testing.T, sandboxID, executable string, limit time.Durati
 	if !ok {
 		t.Fatalf("the tests have no installer for %q", executable)
 	}
-	out, _ := inLoginShell(sandboxID, "timeout "+itoa(int(limit.Seconds()))+" bash -c "+shellQuote(line)+" 2>&1")
+	out, _ := inLoginShell(sandboxID, "timeout "+itoa(int(limit.Seconds()))+" bash -c "+sandbox.ShellQuote(line)+" 2>&1")
 	if len(out) > 1200 {
 		out = out[len(out)-1200:]
 	}
@@ -178,7 +178,7 @@ func installedByHand(t *testing.T, sandboxID string, agent sandbox.Agent) string
 // whereInstalled is where a login shell of a workstation finds an
 // executable by its name, empty where it finds none.
 func whereInstalled(sandboxID, executable string) string {
-	out, _ := inLoginShell(sandboxID, "type -P "+shellQuote(executable))
+	out, _ := inLoginShell(sandboxID, "type -P "+sandbox.ShellQuote(executable))
 	return trimmed(out)
 }
 

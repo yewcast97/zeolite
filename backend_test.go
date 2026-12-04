@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -390,15 +391,38 @@ func TestHostToolsChecksRunWithoutSharedFolder(t *testing.T) {
 // noHostTools when hostTools is nil.
 func TestRemoveHostToolScratchUsesToolsEvenWhenInstallFailed(t *testing.T) {
 	b := newTestBackend(t, func(sandbox.Update) {})
-	tools, err := hosttool.Install(t.TempDir())
-	if err != nil {
-		t.Skipf("hosttool.Install unavailable here: %v", err)
+
+	// Real failed hosttool.Install (a regular file blocking the gpu
+	// folder): Install returns both a usable *Tools and a non-nil error.
+	blockedRoot := filepath.Join(t.TempDir(), "hosttool")
+	if err := os.MkdirAll(filepath.Join(blockedRoot, "scratch", "s0a1b2c3d4e"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blockedRoot, "scratch", "s0a1b2c3d4e", "leftover"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blockedRoot, "gpu"), []byte("not a folder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tools, err := hosttool.Install(blockedRoot)
+	if err == nil {
+		t.Fatal("hosttool.Install unexpectedly succeeded with gpu blocked by a file")
+	}
+	if tools == nil {
+		t.Fatal("hosttool.Install returned nil *Tools on error")
 	}
 	b.hostTools = tools
-	b.noHostTools = errors.New("gpu shim failed to install")
+	b.noHostTools = err
 
+	// An existing Scratch is deleted, and a missing Scratch returns nil.
 	if err := b.RemoveHostToolScratch("s0a1b2c3d4e"); err != nil {
-		t.Errorf("RemoveHostToolScratch with hostTools != nil and noHostTools != nil: %v", err)
+		t.Errorf("RemoveHostToolScratch on existing Scratch after failed Install: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(blockedRoot, "scratch", "s0a1b2c3d4e")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("Scratch still exists after RemoveHostToolScratch: %v", statErr)
+	}
+	if err := b.RemoveHostToolScratch("s9999999999"); err != nil {
+		t.Errorf("RemoveHostToolScratch on absent Scratch after failed Install: %v", err)
 	}
 
 	b.hostTools = nil

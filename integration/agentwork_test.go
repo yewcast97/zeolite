@@ -75,7 +75,7 @@ var agentJobs = map[string]agentJob{
 	"codex": {
 		model: codexModel,
 		environment: []string{
-			"export CODEX_CONFIG=" + shellQuote(codexConfig()),
+			"export CODEX_CONFIG=" + sandbox.ShellQuote(codexConfig()),
 			"export INITIAL_AGENT_MODE=agent-full-access",
 		},
 		command: func(prompt string) string {
@@ -209,7 +209,7 @@ func startTranslator(t *testing.T, sandboxID, key, model string) {
 // is deleted with the test's sandbox.
 func tellOfTheModels(t *testing.T, sandboxID, key string) {
 	t.Helper()
-	lines := []string{"export " + keyVariable + "=" + shellQuote(key)}
+	lines := []string{"export " + keyVariable + "=" + sandbox.ShellQuote(key)}
 	for _, agent := range sandbox.KnownAgents {
 		lines = append(lines, agentJobs[agent.Executable].environment...)
 	}
@@ -224,7 +224,7 @@ func tellOfTheModels(t *testing.T, sandboxID, key string) {
 		}
 		file := sandbox.HomePath + "/" + job.configFile
 		if out, code := dockerWith(nil, job.config, "exec", "-i", workstation, "sh", "-c",
-			"mkdir -p \"$(dirname "+shellQuote(file)+")\" && cat >> "+shellQuote(file)); code != 0 {
+			"mkdir -p \"$(dirname "+sandbox.ShellQuote(file)+")\" && cat >> "+sandbox.ShellQuote(file)); code != 0 {
 			t.Fatalf("telling %s of its model in %s: %s", agent.Title, job.configFile, out)
 		}
 	}
@@ -259,7 +259,7 @@ func givenWork(t *testing.T, sandboxID string, agent sandbox.Agent, redact func(
 	prompt := "Create the file " + file + " containing exactly the word READY. " +
 		"Then call the tool raise_hand of the MCP server sandbox once, and then stop."
 	began := time.Now()
-	shown.run(job.command(shellQuote(prompt)) + "; echo $? > " + ended)
+	shown.run(job.command(sandbox.ShellQuote(prompt)) + "; echo $? > " + ended)
 	done := shown.until(5*time.Minute, func() bool {
 		_, code := inSandbox(sandboxID, "test -s "+ended)
 		return code == 0

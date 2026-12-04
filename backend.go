@@ -74,7 +74,7 @@ type backend struct {
 	// tell passes an Update on to the dashboard, from any goroutine.
 	tell func(sandbox.Update)
 	// openVM connects to the VM's Docker daemon. Defaults to
-	// orchestrator.New on orchestrator.ColimaEndpoint().
+	// orchestrator.NewForInstance on orchestrator.ColimaEndpoint().
 	openVM func(context.Context) (vmOrchestrator, error)
 	// forgetWatchdog clears cached Host Watchdog readings on wake.
 	// Defaults to b.watchdog.Forget.
@@ -172,7 +172,7 @@ func newBackend(dir, sharedFolderRoot, hostToolRoot, instance string, catalog *p
 		removing:       map[string]bool{},
 	}
 	b.openVM = func(ctx context.Context) (vmOrchestrator, error) {
-		return orchestrator.New(ctx, orchestrator.ColimaEndpoint(), b.tell)
+		return orchestrator.NewForInstance(ctx, orchestrator.ColimaEndpoint(), b.instance, b.tell)
 	}
 	b.forgetWatchdog = b.watchdog.Forget
 	// A physical exit address that was not known before goes to the

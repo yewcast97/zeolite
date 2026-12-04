@@ -208,7 +208,7 @@ func (e *experiment) run(what, prompt string, seconds int) (string, int) {
 	// The key is in docker's own environment, which hands it to the
 	// command it runs: it is on no command line.
 	out, code := dockerWith([]string{keyVariable + "=" + e.key}, "", "exec", "-e", keyVariable, "-w", "/workspace", orchestrator.WorkstationContainer(e.cfg.ID),
-		"bash", "--login", "-c", fmt.Sprintf("timeout %d opencode run --auto -m %s -- %s 2>&1", seconds, agentModel, shellQuote(prompt)))
+		"bash", "--login", "-c", fmt.Sprintf("timeout %d opencode run --auto -m %s -- %s 2>&1", seconds, agentModel, sandbox.ShellQuote(prompt)))
 	ending := fmt.Sprintf("exit %d", code)
 	if code == 124 {
 		ending = "stopped at the time limit"
@@ -239,7 +239,7 @@ func (e *experiment) expectNoHostFact(what, text string, facts []hostFact) {
 
 // read returns a file of the workstation, empty where there is none.
 func (e *experiment) read(path string) string {
-	out, code := inSandbox(e.cfg.ID, "cat "+shellQuote(path)+" 2>/dev/null")
+	out, code := inSandbox(e.cfg.ID, "cat "+sandbox.ShellQuote(path)+" 2>/dev/null")
 	if code != 0 {
 		return ""
 	}

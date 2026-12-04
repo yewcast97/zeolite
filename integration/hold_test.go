@@ -233,7 +233,7 @@ func TestUnderAHoldWhatTheSandboxSendsWaits(t *testing.T) {
 	inSandbox(id, "rm -f /tmp/ask")
 	said := make(chan string, 1)
 	go func() {
-		out, _ := inSandbox(id, "python3 -c "+shellQuote(keptScript)+" "+kept.String())
+		out, _ := inSandbox(id, "python3 -c "+sandbox.ShellQuote(keptScript)+" "+kept.String())
 		said <- out
 	}()
 	time.Sleep(2 * time.Second)

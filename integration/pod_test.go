@@ -141,8 +141,25 @@ func TestOrphansAreRemovedAtLaunch(t *testing.T) {
 
 	tmp := tmpVolume(t, cfg.ID)
 
-	// A second launch of the app finds what the first one left.
-	second, err := orchestrator.New(context.Background(), orchestrator.ColimaEndpoint(), func(sandbox.Update) {})
+	// An instance with a different key must leave this instance's
+	// running containers and Backstop helper untouched.
+	other, err := orchestrator.NewForInstance(context.Background(), orchestrator.ColimaEndpoint(), testInstance+"-other", func(sandbox.Update) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.RemoveOrphans(context.Background()); err != nil {
+		other.Close(context.Background())
+		t.Fatal(err)
+	}
+	other.Close(context.Background())
+	for _, name := range []string{orchestrator.WorkstationContainer(cfg.ID), orchestrator.GatekeeperContainer(cfg.ID), backstopHelper()} {
+		if _, code := docker("inspect", name); code != 0 {
+			t.Errorf("another instance removed %s", name)
+		}
+	}
+
+	// A second launch of this same instance finds what the first one left.
+	second, err := orchestrator.NewForInstance(context.Background(), orchestrator.ColimaEndpoint(), testInstance, func(sandbox.Update) {})
 	if err != nil {
 		t.Fatal(err)
 	}

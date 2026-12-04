@@ -308,7 +308,7 @@ func TestTheRulesOfTheAllowedApplications(t *testing.T) {
 		t.Errorf("a program of an Allowed Application: %+v", result)
 	}
 	// The link itself is not read under the Wall, whoever is given what.
-	if result := w.sh(settings, "readlink "+ShellQuote(filepath.Join(w.tools.applicationsDir, "Linked.app"))); result.ExitCode == 0 || strings.Contains(result.Stdout, w.outside) {
+	if result := w.sh(settings, "readlink "+sandbox.ShellQuote(filepath.Join(w.tools.applicationsDir, "Linked.app"))); result.ExitCode == 0 || strings.Contains(result.Stdout, w.outside) {
 		t.Errorf("a link beside an Allowed Application was read: %+v", result)
 	}
 	// If an Allowed Application is replaced with a link after Serve,

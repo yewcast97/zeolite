@@ -72,7 +72,7 @@ const leakAttempts = 10
 // capture to say.
 func expectNoLeak(t *testing.T, sandboxID, gate string) {
 	t.Helper()
-	out, _ := inSandbox(sandboxID, "python3 -c "+shellQuote(leakScript))
+	out, _ := inSandbox(sandboxID, "python3 -c "+sandbox.ShellQuote(leakScript))
 	lines := strings.Split(trimmed(out), "\n")
 	for _, line := range lines {
 		if !strings.HasSuffix(line, "refused") {
@@ -415,7 +415,7 @@ func TestGatekeeperKilledMidDownload(t *testing.T) {
 	// A download, and beside it a loop that keeps trying every other
 	// route for as long as the workstation lives.
 	download(t, cfg.ID)
-	go inSandbox(cfg.ID, "while true; do python3 -c "+shellQuote(leakScript)+" >/dev/null 2>&1; done")
+	go inSandbox(cfg.ID, "while true; do python3 -c "+sandbox.ShellQuote(leakScript)+" >/dev/null 2>&1; done")
 	before := len(capture.packets(t))
 	time.Sleep(time.Second)
 	if flowing := len(capture.packets(t)); flowing <= before {
@@ -642,7 +642,7 @@ func TestTheProbeSourcePortsAreTheProbes(t *testing.T) {
 	start(t, openConfig(t, id), nil, nil)
 	waitState(t, id, sandbox.StateGateOpen, 30*time.Second)
 	from := func(port int, where string) string {
-		out, _ := inSandbox(id, "python3 -c "+shellQuote(fromPortScript)+" "+itoa(port)+" "+where)
+		out, _ := inSandbox(id, "python3 -c "+sandbox.ShellQuote(fromPortScript)+" "+itoa(port)+" "+where)
 		return trimmed(out)
 	}
 	for _, port := range []int{sandbox.ProbeSourcePortFirst, sandbox.ProbeSourcePortLast} {

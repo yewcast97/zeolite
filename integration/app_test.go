@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"zeolite/internal/orchestrator"
+	"zeolite/internal/sandbox"
 )
 
 // automation is a connection to the automation plugin of a running app:
@@ -206,7 +207,7 @@ func TestBuiltApp(t *testing.T) {
 	if err := app.Start(); err != nil {
 		t.Fatal(err)
 	}
-	var sandboxID string
+	var sandboxID, appInstance string
 	t.Cleanup(func() {
 		app.Process.Kill()
 		app.Wait()
@@ -221,6 +222,9 @@ func TestBuiltApp(t *testing.T) {
 			if err := removeHome(sandboxID); err != nil {
 				t.Errorf("deleting the Home of the sandbox the test's app made: %v", err)
 			}
+		}
+		if appInstance != "" && appInstance != "default" {
+			docker("rm", "-f", "zeolite-backstop-"+appInstance)
 		}
 		if t.Failed() {
 			t.Logf("the app's log:\n%s", log.String())
@@ -262,6 +266,12 @@ func TestBuiltApp(t *testing.T) {
 	// it.
 	a.start("check")
 	a.waitNode("the gate to be locked on a mismatch", 3*time.Minute, labelled("GATE LOCKED [Exit Address Mismatch]"))
+	if inst, code := docker("inspect", "-f", `{{index .Config.Labels "zeolite.instance"}}`, orchestrator.GatekeeperContainer(sandboxID)); code == 0 {
+		appInstance = trimmed(inst)
+	}
+	if _, code := docker("inspect", backstopHelper()); code != 0 {
+		t.Errorf("the built app with its own ZEOLITE_DATA_DIR removed the test harness's Backstop helper %s", backstopHelper())
+	}
 	a.waitNode("the Setup to say so", 10*time.Second, func(n node) bool {
 		return n.Key == "gate-status" && n.Label == "GATE LOCKED [Exit Address Mismatch]"
 	})
@@ -402,7 +412,7 @@ func agentAtWorkInTheBuiltApp(t *testing.T, a *automation, sandboxID, key string
 	// The app takes no key. The key crosses on a command's standard
 	// input, and is on no command line and in no picture.
 	installAgent(t, sandboxID)
-	if out, code := dockerWith(nil, "export "+keyVariable+"="+shellQuote(key)+"\n", "exec", "-i", orchestrator.WorkstationContainer(sandboxID), "sh", "-c", "umask 077 && cat >> /workspace/.bashrc"); code != 0 {
+	if out, code := dockerWith(nil, "export "+keyVariable+"="+sandbox.ShellQuote(key)+"\n", "exec", "-i", orchestrator.WorkstationContainer(sandboxID), "sh", "-c", "umask 077 && cat >> /workspace/.bashrc"); code != 0 {
 		t.Fatalf("giving the agent its key: exit %d (%d bytes said)", code, len(out))
 	}
 	defineModel(t, sandboxID)

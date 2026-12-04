@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -49,20 +48,9 @@ func acpBridgeArguments(words []string) (sandboxID, agent string, added []string
 func acpBridgeCommandLine(executable, sandboxID, agent string) string {
 	words := []string{executable, acpBridgeCommand, sandboxID, agent}
 	for i, word := range words {
-		words[i] = quoted(word)
+		words[i] = sandbox.ShellWord(word)
 	}
 	return strings.Join(words, " ")
-}
-
-var plainWord = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
-
-// quoted writes a word as a shell reads one word: as it is where it
-// holds nothing a shell reads, and between single quotes otherwise.
-func quoted(word string) string {
-	if plainWord.MatchString(word) {
-		return word
-	}
-	return "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
 }
 
 // notesItsEnd is a stream that says whether it was read to its end.

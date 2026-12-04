@@ -6,7 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"zeolite/internal/sandbox"
 )
 
 // shimVariable is the loader's variable that loads the GPU Shim into a
@@ -54,10 +55,10 @@ func (t *Tools) installGPU() error {
 			return err
 		}
 	}
-	set := "export " + shimVariable + "=" + ShellQuote(t.gpu.shim) + "\n"
+	set := "export " + shimVariable + "=" + sandbox.ShellQuote(t.gpu.shim) + "\n"
 	// The wrapper is started under the name of its link, which is the
 	// program's: it becomes Homebrew's program of that name.
-	wrapper := "#!/bin/sh\n" + set + "exec " + ShellQuote(t.homebrewBin) + `/"${0##*/}" "$@"` + "\n"
+	wrapper := "#!/bin/sh\n" + set + "exec " + sandbox.ShellQuote(t.homebrewBin) + `/"${0##*/}" "$@"` + "\n"
 	for _, file := range []struct {
 		path string
 		data []byte
@@ -100,11 +101,6 @@ func writeFile(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
-}
-
-// ShellQuote writes a string as one single-quoted word of a shell's.
-func ShellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // syncWrappers makes the folder of the Homebrew Wrappers hold one for
