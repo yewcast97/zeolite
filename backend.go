@@ -437,7 +437,7 @@ func (b *backend) Start(cfg sandbox.Config) error {
 
 	if cfg.HostTools.Enabled {
 		if cfg.SharedFolder == "" {
-			return errors.New("Host Tools require a Shared Folder")
+			return errors.New("a sandbox with Host Tools requires a Shared Folder")
 		}
 		if b.noHostTools != nil {
 			return fmt.Errorf("the sandbox is given Host Tools, which cannot be run: %w", b.noHostTools)
@@ -473,7 +473,7 @@ func (b *backend) Start(cfg sandbox.Config) error {
 		b.folderMu.Lock()
 		if b.removing[name] {
 			b.folderMu.Unlock()
-			return errors.New("Shared Folder is being deleted. Try again once deletion finishes.")
+			return errors.New("the Shared Folder is being deleted: try again once deletion finishes")
 		}
 		err := b.folders.Create(name)
 		if err == nil {
@@ -536,9 +536,9 @@ func (b *backend) link(cfg sandbox.Config, sharedFolder string) func(io.ReadWrit
 			case b.noHostTools != nil:
 				err = b.noHostTools
 			case b.hostTools == nil:
-				err = errors.New("Host Tools are not available")
+				err = errors.New("the sandbox's Host Tools are not available")
 			case sharedFolder == "":
-				err = errors.New("Host Tools require a Shared Folder")
+				err = errors.New("a sandbox with Host Tools requires a Shared Folder")
 			default:
 				settings := hosttool.Settings{SandboxID: cfg.ID, SharedFolder: sharedFolder, GPU: cfg.HostTools.GPU, MacName: cfg.HostTools.MacName, Applications: cfg.HostTools.Applications}
 				served, err = b.hostTools.Serve(settings)
@@ -613,7 +613,7 @@ func (b *backend) RemoveSharedFolder(name string) error {
 	b.folderMu.Lock()
 	if b.removing[name] {
 		b.folderMu.Unlock()
-		return errors.New("Shared Folder is already being deleted.")
+		return errors.New("the Shared Folder is already being deleted")
 	}
 	mounted := b.mounting[name] > 0
 	if orch := b.currentOrchestrator(); orch != nil && orch.SharedFolderMounted(b.folders.Path(name)) {
@@ -621,7 +621,7 @@ func (b *backend) RemoveSharedFolder(name string) error {
 	}
 	if mounted {
 		b.folderMu.Unlock()
-		return errors.New("Shared Folder is in use by a running sandbox. Stop those sandboxes first.")
+		return errors.New("the Shared Folder is in use by a running sandbox: stop those sandboxes first")
 	}
 	b.removing[name] = true
 	b.folderMu.Unlock()
