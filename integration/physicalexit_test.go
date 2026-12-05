@@ -56,12 +56,13 @@ func (o *physicalExits) say(known bool, addrs ...string) time.Time {
 // the gate does with them is seen against a real gatekeeper, a real
 // Carrier and the real internet.
 func TestGateExpectsAnyExitAddressButPhysical(t *testing.T) {
-	exit := macExitAddress(t)
+	way := openWay(t)
+	exit := way.exit
 	physical := &physicalExits{}
 	cfg := openConfig(t, "gate-but-physical")
 	iface := cfg.AllowedInterfaces[0].Name
-	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: iface, AnyExitAddressButPhysical: true}}
-	cfg.Gate.ProbeURLs = []string{publicProbeURL}
+	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: iface, AnyExitAddressButPhysical: true, StandInAddresses: way.standIns}}
+	cfg.Gate.ProbeURLs = []string{way.probeURL}
 	startWith(t, cfg, nil, orchestrator.StartOptions{PhysicalExits: physical.ask})
 	capture := captureTUN(t, cfg.ID)
 
@@ -89,7 +90,7 @@ func TestGateExpectsAnyExitAddressButPhysical(t *testing.T) {
 	if status.ExitAddress != exit {
 		t.Errorf("open on %q, want the address this Mac's network leaves from", status.ExitAddress)
 	}
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code != 0 || trimmed(out) != exit {
+	if out, code := inSandbox(cfg.ID, fetchOpen(way.probeURL)); code != 0 || trimmed(out) != exit {
 		t.Fatalf("the workstation's address as the internet sees it: %q (exit %d), want %s", trimmed(out), code, exit)
 	}
 	waitFor(t, 5*time.Second, "the gatekeeper to report the physical exit addresses it took note of", func() bool {
@@ -117,7 +118,7 @@ func TestGateExpectsAnyExitAddressButPhysical(t *testing.T) {
 	})
 	expectCut(t, done, said, 6*time.Second, "the address becoming this Mac's physical exit address")
 	expectStopped(t, capture, server, "the address became this Mac's physical exit address")
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code == 0 {
+	if out, code := inSandbox(cfg.ID, fetch(way.probeURL)); code == 0 {
 		t.Errorf("a request succeeded while the sandbox left from this Mac's physical exit address: %q", out)
 	}
 	// It stays locked for as long as the probe sees that address.
@@ -146,7 +147,7 @@ func TestGateExpectsAnyExitAddressButPhysical(t *testing.T) {
 	// Known again: open again, and the workstation is seen where it was.
 	physical.say(true)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 15*time.Second)
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code != 0 || trimmed(out) != exit {
+	if out, code := inSandbox(cfg.ID, fetchOpen(way.probeURL)); code != 0 || trimmed(out) != exit {
 		t.Errorf("after the gate opened again: %q (exit %d)", trimmed(out), code)
 	}
 
@@ -164,12 +165,13 @@ func TestGateExpectsAnyExitAddressButPhysical(t *testing.T) {
 // the probe sees one of those, against a real gatekeeper, a real
 // Carrier and the real internet.
 func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
-	exit := macExitAddress(t)
+	way := openWay(t)
+	exit := way.exit
 	physical := &physicalExits{}
 	cfg := openConfig(t, "gate-physical")
 	iface := cfg.AllowedInterfaces[0].Name
-	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: iface, PhysicalExitAddress: true}}
-	cfg.Gate.ProbeURLs = []string{publicProbeURL}
+	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: iface, PhysicalExitAddress: true, StandInAddresses: way.standIns}}
+	cfg.Gate.ProbeURLs = []string{way.probeURL}
 	startWith(t, cfg, nil, orchestrator.StartOptions{PhysicalExits: physical.ask})
 	capture := captureTUN(t, cfg.ID)
 
@@ -191,7 +193,7 @@ func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
 	if status := updates.statusOf(cfg.ID); status.ExitAddress != exit {
 		t.Errorf("the mismatch names %q, want the address the sandbox leaves from", status.ExitAddress)
 	}
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code == 0 {
+	if out, code := inSandbox(cfg.ID, fetch(way.probeURL)); code == 0 {
 		t.Errorf("a request succeeded while the sandbox left from an address that is not this Mac's physical exit address: %q", out)
 	}
 	capture.expectProbesOnly(t)
@@ -204,7 +206,7 @@ func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
 	if status.ExitAddress != exit {
 		t.Errorf("open on %q, want this Mac's physical exit address", status.ExitAddress)
 	}
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code != 0 || trimmed(out) != exit {
+	if out, code := inSandbox(cfg.ID, fetchOpen(way.probeURL)); code != 0 || trimmed(out) != exit {
 		t.Fatalf("the workstation's address as the internet sees it: %q (exit %d), want %s", trimmed(out), code, exit)
 	}
 	waitFor(t, 5*time.Second, "the gatekeeper to report the physical exit addresses it took note of", func() bool {
@@ -244,8 +246,9 @@ func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
 // physical Interface and expects this Mac's physical exit address opens:
 // what its probe sees is what the Watchdog reads by the same interface.
 func TestASandboxAtThisMacsPhysicalExitAddressOpens(t *testing.T) {
-	exit := macExitAddress(t)
-	cfg := openConfig(t, "gate-physical-watchdog")
+	way := physicalWay(t)
+	exit := way.exit
+	cfg := physicalOpenConfig(t, "gate-physical-watchdog")
 	iface := cfg.AllowedInterfaces[0].Name
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: iface, PhysicalExitAddress: true}}
 	watchdog := hostwatch.New()
@@ -268,7 +271,7 @@ func TestASandboxAtThisMacsPhysicalExitAddressOpens(t *testing.T) {
 	if status := updates.statusOf(cfg.ID); status.State != sandbox.StateGateOpen {
 		t.Errorf("after the Watchdog's next Rounds the sandbox is %+v", status)
 	}
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code != 0 || trimmed(out) != exit {
+	if out, code := inSandbox(cfg.ID, fetchOpen(way.probeURL)); code != 0 || trimmed(out) != exit {
 		t.Errorf("the workstation's address as the internet sees it: %q (exit %d), want %s", trimmed(out), code, exit)
 	}
 	capture.expectGated(t)
@@ -298,7 +301,7 @@ func TestAGateThatListsItsAddressesAsksForNoPhysicalExitAddress(t *testing.T) {
 // bridge, is not asked: it would never answer, and nothing would be
 // known.
 func TestTheWatchdogReadsThisMacsPhysicalExitAddress(t *testing.T) {
-	exit := macExitAddress(t)
+	exit := physicalExitAddress(t)
 	iface, err := physicalInterface()
 	if err != nil {
 		t.Skipf("this Mac's physical Interface could not be found: %v", err)
@@ -321,7 +324,7 @@ func TestTheWatchdogReadsThisMacsPhysicalExitAddress(t *testing.T) {
 		default:
 		}
 	})
-	gate := sandbox.GateConfig{ProbeURLs: append([]string{publicProbeURL}, sandbox.DefaultProbeURLs...), Resolver: sandbox.DefaultResolver}
+	gate := sandbox.GateConfig{ProbeURLs: append([]string{publicProbeURL}, sandbox.DefaultProbeURLs...), Resolver: physicalResolver()}
 
 	// For a sandbox that leaves by another Interface: not known at once,
 	// and known when the first probe is answered, which is told.

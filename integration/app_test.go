@@ -183,11 +183,11 @@ func (a *automation) capture(name string) {
 // agent is installed and started there by hand, and the sandbox is
 // stopped, started on the Home it had, and destroyed.
 func TestBuiltApp(t *testing.T) {
-	exit := macExitAddress(t)
-	physical, err := physicalInterface()
-	if err != nil {
-		t.Skipf("this Mac's physical way out could not be found: %v", err)
-	}
+	way := openWay(t)
+	built(t, nil)
+	exit := way.exit
+	key, _ := experimentKey()
+	redact := newRedactor(map[string]string{key: "the API key", exit: "the exit address"})
 
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "zeolite")
@@ -200,14 +200,20 @@ func TestBuiltApp(t *testing.T) {
 	// not the test's.
 	socket := filepath.Join(os.TempDir(), "zeolite-test.sock")
 	os.Remove(socket)
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	appInstance := orchestrator.InstanceForDir(dataDir)
+
 	app := exec.Command(binary)
-	app.Env = append(os.Environ(), "ZEOLITE_DATA_DIR="+filepath.Join(dir, "data"), "MYGO_AUTOMATION="+socket)
+	app.Env = append(os.Environ(), "ZEOLITE_DATA_DIR="+dataDir, "MYGO_AUTOMATION="+socket)
 	var log bytes.Buffer
 	app.Stdout, app.Stderr = &log, &log
 	if err := app.Start(); err != nil {
 		t.Fatal(err)
 	}
-	var sandboxID, appInstance string
+	var sandboxID string
 	t.Cleanup(func() {
 		app.Process.Kill()
 		app.Wait()
@@ -224,10 +230,10 @@ func TestBuiltApp(t *testing.T) {
 			}
 		}
 		if appInstance != "" && appInstance != "default" {
-			docker("rm", "-f", "zeolite-backstop-"+appInstance)
+			docker("rm", "-f", orchestrator.BackstopContainer(appInstance))
 		}
 		if t.Failed() {
-			t.Logf("the app's log:\n%s", log.String())
+			t.Logf("the app's log:\n%s", redact(log.String()))
 		}
 	})
 
@@ -251,14 +257,20 @@ func TestBuiltApp(t *testing.T) {
 	// The network, as a user fills it: with an exit address that is not
 	// the one this Mac's network leaves from.
 	a.act("name", "setValue", "Research")
-	// What the sandbox leaves by is chosen among this Mac's ways out, each
-	// under what the system calls it: nobody types an interface's name.
+	// What the sandbox leaves by is chosen among this Mac's Interfaces,
+	// each under what the system calls it: nobody types an interface's name.
 	a.act("interface-name-1", "press", "")
-	a.click(a.waitNode("this Mac's physical way out among the ones offered", 5*time.Second, func(n node) bool {
-		return n.Role != "" && strings.Contains(" "+n.Label+" ", " "+physical+" ") && strings.Contains(n.Label, " · ")
+	a.click(a.waitNode("the Interface "+way.name+" among the ones offered", 5*time.Second, func(n node) bool {
+		return n.Role != "" && n.Key != "interface-name-1" && (n.Label == way.name || strings.HasSuffix(n.Label, " · "+way.name))
 	}))
+	if way.standIns {
+		a.act("interface-stand-ins-1", "press", "")
+	}
 	a.act("interface-exits-1", "setValue", elsewhere)
-	a.act("probe", "setValue", publicProbeURL)
+	a.act("probe", "setValue", way.probeURL)
+	if way.resolver != sandbox.DefaultResolver {
+		a.act("resolver", "setValue", way.resolver)
+	}
 	a.capture("app-2-setup.png")
 
 	// Check saves it and starts the sandbox, its Setup still shown. The
@@ -266,8 +278,8 @@ func TestBuiltApp(t *testing.T) {
 	// it.
 	a.start("check")
 	a.waitNode("the gate to be locked on a mismatch", 3*time.Minute, labelled("GATE LOCKED [Exit Address Mismatch]"))
-	if inst, code := docker("inspect", "-f", `{{index .Config.Labels "zeolite.instance"}}`, orchestrator.GatekeeperContainer(sandboxID)); code == 0 {
-		appInstance = trimmed(inst)
+	if inst, code := docker("inspect", "-f", `{{index .Config.Labels "zeolite.instance"}}`, orchestrator.GatekeeperContainer(sandboxID)); code != 0 || trimmed(inst) != appInstance {
+		t.Errorf("built app gatekeeper zeolite.instance = %q (exit %d), want %q", trimmed(inst), code, appInstance)
 	}
 	if _, code := docker("inspect", backstopHelper()); code != 0 {
 		t.Errorf("the built app with its own ZEOLITE_DATA_DIR removed the test harness's Backstop helper %s", backstopHelper())
@@ -276,17 +288,16 @@ func TestBuiltApp(t *testing.T) {
 		return n.Key == "gate-status" && n.Label == "GATE LOCKED [Exit Address Mismatch]"
 	})
 	a.capture("app-3-locked.png")
-	if out, code := inSandbox(sandboxID, fetch(publicProbeURL)); code == 0 {
+	if out, code := inSandbox(sandboxID, fetch(way.probeURL)); code == 0 {
 		t.Errorf("a request succeeded through the locked gate: %q", out)
 	}
 
 	// The expected exit address is put right: Check starts the sandbox
 	// again as its Setup now has it, and its gate opens.
 	a.act("interface-exits-1", "setValue", exit)
-	key, _ := experimentKey()
 	a.act("check", "press", "")
 	a.waitNode("the gate to open", 2*time.Minute, labelled("GATE OPEN ["+exit+"]"))
-	if out, code := inSandbox(sandboxID, fetch(publicProbeURL)); code != 0 || trimmed(out) != exit {
+	if out, code := inSandbox(sandboxID, fetchOpen(way.probeURL)); code != 0 || trimmed(out) != exit {
 		t.Errorf("a request through the open gate: %q (exit %d)", out, code)
 	}
 
@@ -463,7 +474,9 @@ func sharedFolderInTheBuiltApp(t *testing.T, a *automation, dataDir, sandboxID s
 		return func(n node) bool { return n.Role == "treeItem" && n.Key == key }
 	}
 	a.act("setup", "press", "")
-	a.act("shared-folder", "setValue", folder)
+	a.act("shared-folder", "press", "")
+	a.click(a.waitNode("New folder…", 5*time.Second, labelled("New folder…")))
+	a.act("shared-folder-new", "setValue", folder)
 	a.act("save", "press", "")
 	a.waitNode("the Setup to say it saved", 5*time.Second, labelled("Saved."))
 	a.act("setup", "press", "")

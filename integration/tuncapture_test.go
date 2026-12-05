@@ -37,6 +37,8 @@ var buildCaptureImage = sync.OnceValue(func() string {
 
 type tunCapture struct {
 	container string
+	standIns  bool
+	resolver  netip.Addr
 }
 
 // packet is one packet the sandbox put on its TUN device.
@@ -57,7 +59,11 @@ func captureTUN(t *testing.T, sandboxID string) *tunCapture {
 	if problem := buildCaptureImage(); problem != "" {
 		t.Fatalf("building the capture's image: %s", problem)
 	}
-	c := &tunCapture{container: "zeolite-capture-" + sandboxID}
+	c := &tunCapture{
+		container: "zeolite-capture-" + sandboxID,
+		standIns:  updates.standInsOf(sandboxID),
+		resolver:  sandboxResolver(sandboxID),
+	}
 	docker("rm", "-f", c.container)
 	out, code := docker("run", "-d", "--name", c.container, "--network", "container:"+orchestrator.GatekeeperContainer(sandboxID),
 		// tcpdump opens the device, then gives up root for its own user.
@@ -138,7 +144,7 @@ func (c *tunCapture) expect(t *testing.T, what string, allowed func(packet) bool
 	packets := c.packets(t)
 	seen := map[string]bool{}
 	for _, p := range packets {
-		ok := p.src == sandbox.SandboxAddress && sandbox.PublicAddress(p.dst) && p.dst.Is4() && allowed(p)
+		ok := p.src == sandbox.SandboxAddress && p.dst.Is4() && sandbox.CarriesTo(p.dst, c.standIns && p.tcp()) && allowed(p)
 		if key := p.src.String() + " > " + p.dst.String(); !ok && !seen[key] {
 			seen[key] = true
 			t.Errorf("the sandbox sent a packet that is not %s: %s", what, p.line)
@@ -169,7 +175,7 @@ func (c *tunCapture) expectOnly(t *testing.T, allowed ...netip.AddrPort) {
 func (c *tunCapture) expectGated(t *testing.T) {
 	t.Helper()
 	c.expect(t, "TCP to a public address or a name query to the resolver", func(p packet) bool {
-		return p.tcp() || p.toResolver(testResolver)
+		return p.tcp() || p.toResolver(c.resolver)
 	})
 }
 
@@ -187,7 +193,7 @@ func (p packet) probes(resolver netip.Addr) bool {
 func (c *tunCapture) expectProbesOnly(t *testing.T) {
 	t.Helper()
 	c.expect(t, "a probe's connection to port 443 or its name query, from a Probe Source Port", func(p packet) bool {
-		return p.probes(testResolver)
+		return p.probes(c.resolver)
 	})
 }
 

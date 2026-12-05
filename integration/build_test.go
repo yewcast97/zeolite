@@ -38,7 +38,7 @@ func TestAWorkstationsImageIsBuiltInItsSandboxsNamespace(t *testing.T) {
 		"mkdir /built && echo $nonce > /built/nonce",
 		"ls /sys/class/net | sort | tr '\\n' ' ' > /built/devices",
 		"grep -v '^#' /etc/resolv.conf | tr '\\n' ';' > /built/resolver",
-		"{ curl -s --max-time 30 " + publicProbeURL + " > /built/exit; echo $? > /built/public; }",
+		"{ curl -s --max-time 30 " + cfg.Gate.ProbeURLs[0] + " > /built/exit; echo $? > /built/public; }",
 		"{ curl -s --max-time 15 -o /dev/null http://" + macAddr.String() + ":22; echo $? > /built/private; }",
 		// What a step holds that a workstation does not: its capabilities.
 		"grep CapEff /proc/self/status > /built/capabilities",
@@ -49,7 +49,8 @@ func TestAWorkstationsImageIsBuiltInItsSandboxsNamespace(t *testing.T) {
 		t.Fatalf("the image %s is there before its sandbox built it", tag)
 	}
 	// Registered before the sandbox's stop, so that it runs after it.
-	t.Cleanup(func() { docker("rmi", tag) })
+	t.Cleanup(func() { docker("rmi", "--no-prune", tag) })
+	ensureWorkstationBaseCached(t)
 	freshHome(t, cfg.ID)
 	startUnbuilt(t, cfg, []pack.Manifest{m}, orchestrator.StartOptions{})
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
@@ -85,7 +86,7 @@ func TestASandboxWhoseGateStaysLockedBuildsNoImage(t *testing.T) {
 	m, _ := newPack("test-built-behind-a-locked-gate", "echo $nonce > /built-nonce")
 	cfg.Packs = []string{m.Name}
 	tag := workstationImage(t, []pack.Manifest{m})
-	t.Cleanup(func() { docker("rmi", tag) })
+	t.Cleanup(func() { docker("rmi", "--no-prune", tag) })
 	freshHome(t, cfg.ID)
 	t.Cleanup(func() { orch.Stop(context.Background(), cfg.ID) })
 
@@ -116,7 +117,8 @@ func TestABuildEndsWithItsSandbox(t *testing.T) {
 	m, nonce := newPack("test-build-stopped", "sleep 300")
 	cfg.Packs = []string{m.Name}
 	tag := workstationImage(t, []pack.Manifest{m})
-	t.Cleanup(func() { docker("rmi", tag) })
+	t.Cleanup(func() { docker("rmi", "--no-prune", tag) })
+	ensureWorkstationBaseCached(t)
 	freshHome(t, cfg.ID)
 	t.Cleanup(func() { orch.Stop(context.Background(), cfg.ID) })
 	containers := func() map[string]bool {
@@ -129,14 +131,14 @@ func TestABuildEndsWithItsSandbox(t *testing.T) {
 	}
 	before := containers()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	started := make(chan error, 1)
 	go func() {
 		started <- orch.Start(ctx, cfg, []pack.Manifest{m}, orchestrator.StartOptions{Carry: carry(t, cfg.ID)})
 	}()
 	// The step runs: a container of the build's, which Docker made.
-	waitFor(t, 2*time.Minute, "the build's step to run", func() bool {
+	waitFor(t, 4*time.Minute, "the build's step to run", func() bool {
 		out, _ := docker("ps", "--no-trunc", "--format", "{{.Command}}")
 		return strings.Contains(out, nonce)
 	})

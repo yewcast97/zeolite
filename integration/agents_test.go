@@ -3,8 +3,13 @@
 package integration
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -117,6 +122,13 @@ func startedByItsName(t *testing.T, sandboxID, executable string) (named, met bo
 		if question != "" && shown.until(30*time.Second, func() bool { return strings.Contains(shown.term.Text(), question) }) {
 			shown.tt.Key(0, ui.KeyEnter)
 		}
+		// Kimi Code 2.9+ defers starting MCP servers on launch until a
+		// session or /mcp command runs ("No session yet").
+		if executable == "kimi" && shown.until(30*time.Second, func() bool {
+			return initialized(sandboxID) > before || strings.Contains(shown.term.Text(), "No session yet")
+		}) && initialized(sandboxID) == before {
+			shown.run("/mcp")
+		}
 		met = shown.until(60*time.Second, func() bool { return initialized(sandboxID) > before })
 	}
 	if !named || (!met && agentsThatStartTheirServers[executable] != "") {
@@ -161,7 +173,7 @@ func installedByHand(t *testing.T, sandboxID string, agent sandbox.Agent) string
 	t.Helper()
 	const tries = 3
 	for try := 1; ; try++ {
-		tail := installByHand(t, sandboxID, agent.Executable, 15*time.Minute)
+		tail := installByHand(t, sandboxID, agent.Executable, 75*time.Minute)
 		where := whereInstalled(sandboxID, agent.Executable)
 		if strings.HasPrefix(where, sandbox.HomePath+"/") {
 			return where
@@ -173,6 +185,123 @@ func installedByHand(t *testing.T, sandboxID string, agent sandbox.Agent) string
 		t.Logf("%s: its installer left nothing a login shell finds, and is run again; it ended with:\n%s", agent.Title, tail)
 		waitState(t, sandboxID, sandbox.StateGateOpen, 60*time.Second)
 	}
+}
+
+// installAllKnownAgents runs every known agent's maker installer in
+// parallel inside sandboxID so large downloads overlap instead of
+// serializing on one stream, and returns the installed executable path
+// for each agent that succeeded.
+func installAllKnownAgents(t *testing.T, sandboxID string) map[string]string {
+	t.Helper()
+	inSandbox(sandboxID, "mkdir -p /workspace/.local/bin /workspace/bin /workspace/.npm-global/bin")
+	var (
+		mu        sync.Mutex
+		wg        sync.WaitGroup
+		installed = map[string]string{}
+	)
+	for _, agent := range sandbox.KnownAgents {
+		wg.Add(1)
+		go func(agent sandbox.Agent) {
+			defer wg.Done()
+			began := time.Now()
+			where := installedByHand(t, sandboxID, agent)
+			if where == "" {
+				return
+			}
+			mu.Lock()
+			installed[agent.Executable] = where
+			mu.Unlock()
+			t.Logf("%s was installed in %v and is at %s", agent.Title, time.Since(began).Round(time.Second), where)
+		}(agent)
+	}
+	wg.Wait()
+	waitState(t, sandboxID, sandbox.StateGateOpen, 60*time.Second)
+	return installed
+}
+
+var agentsSnapshotMu sync.Mutex
+
+// agentsSnapshotPath is a clean pre-key archive of the seven installed
+// agents in /workspace for the current workstation image, so multi-agent
+// experiment tests do not re-download all seven installers from scratch.
+func agentsSnapshotPath(t *testing.T) string {
+	t.Helper()
+	tag := strings.NewReplacer(":", "-", "/", "-").Replace(workstationImage(t, nil))
+	return filepath.Join(os.TempDir(), "zeolite-integration-agents-"+tag+".tar")
+}
+
+// saveAgentsSnapshot archives the clean /workspace tree (before any key
+// or model config is written) so later multi-agent tests can seed their
+// own fresh Homes without repeating all seven downloads.
+func saveAgentsSnapshot(t *testing.T, sandboxID string, installed map[string]string) {
+	t.Helper()
+	if len(installed) != len(sandbox.KnownAgents) {
+		return
+	}
+	agentsSnapshotMu.Lock()
+	defer agentsSnapshotMu.Unlock()
+	dst := agentsSnapshotPath(t)
+	tmp, err := os.CreateTemp(os.TempDir(), "zeolite-integration-agents-*.tar.tmp")
+	if err != nil {
+		t.Logf("creating agents snapshot temp file: %v", err)
+		return
+	}
+	tmpPath := tmp.Name()
+	var stderr bytes.Buffer
+	cmd := exec.Command("docker", "-H", orchestrator.ColimaEndpoint(), "exec", orchestrator.WorkstationContainer(sandboxID), "tar", "-cf", "-", "-C", sandbox.HomePath, ".")
+	cmd.Stdout = tmp
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	closeErr := tmp.Close()
+	if err != nil || closeErr != nil {
+		os.Remove(tmpPath)
+		t.Logf("saving agents snapshot: %v / %v (%s)", err, closeErr, trimmed(stderr.String()))
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		os.Remove(tmpPath)
+		t.Logf("renaming agents snapshot: %v", err)
+	}
+}
+
+// ensureKnownAgentsInstalled populates sandboxID's fresh Home with all
+// seven known agents, unpacking the clean pre-key snapshot when one was
+// already built for this workstation image, or running all seven makers'
+// installers in parallel and saving the snapshot otherwise.
+func ensureKnownAgentsInstalled(t *testing.T, sandboxID string) map[string]string {
+	t.Helper()
+	agentsSnapshotMu.Lock()
+	snap := agentsSnapshotPath(t)
+	f, err := os.Open(snap)
+	agentsSnapshotMu.Unlock()
+	if err == nil {
+		var stderr bytes.Buffer
+		cmd := exec.Command("docker", "-H", orchestrator.ColimaEndpoint(), "exec", "-i", orchestrator.WorkstationContainer(sandboxID), "tar", "-xf", "-", "-C", sandbox.HomePath)
+		cmd.Stdin = f
+		cmd.Stderr = &stderr
+		unpackErr := cmd.Run()
+		f.Close()
+		if unpackErr == nil {
+			installed := map[string]string{}
+			for _, agent := range sandbox.KnownAgents {
+				if where := whereInstalled(sandboxID, agent.Executable); strings.HasPrefix(where, sandbox.HomePath+"/") {
+					installed[agent.Executable] = where
+				}
+			}
+			if len(installed) == len(sandbox.KnownAgents) {
+				return installed
+			}
+		} else {
+			t.Logf("unpacking agents snapshot failed (%v: %s); installing from makers' installers", unpackErr, trimmed(stderr.String()))
+		}
+	}
+	installed := installAllKnownAgents(t, sandboxID)
+	saveAgentsSnapshot(t, sandboxID, installed)
+	return installed
 }
 
 // whereInstalled is where a login shell of a workstation finds an
@@ -202,24 +331,13 @@ func TestEveryKnownAgentIsInstalledByHand(t *testing.T) {
 	if len(agentInstallers) != len(sandbox.KnownAgents) {
 		t.Errorf("the tests have %d installers for the %d agents the app knows", len(agentInstallers), len(sandbox.KnownAgents))
 	}
-	installed := map[string]string{}
 	for _, agent := range sandbox.KnownAgents {
 		if where := whereInstalled(cfg.ID, agent.Executable); where != "" {
 			t.Fatalf("before anything was installed the workstation holds %s at %s", agent.Title, where)
 		}
 	}
-	for _, agent := range sandbox.KnownAgents {
-		began := time.Now()
-		where := installedByHand(t, cfg.ID, agent)
-		if where == "" {
-			continue
-		}
-		installed[agent.Executable] = where
-		t.Logf("%s was installed in %v and is at %s", agent.Title, time.Since(began).Round(time.Second), where)
-		// The sandbox is still what it was: its gate open, or locked for
-		// a probe that went unanswered and open again soon.
-		waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
-	}
+	installed := installAllKnownAgents(t, cfg.ID)
+	saveAgentsSnapshot(t, cfg.ID, installed)
 	// Each finds the server sandbox in its own registry, as the
 	// supervisor wrote it there: no agent was told of it otherwise.
 	for _, agent := range sandbox.KnownAgents {

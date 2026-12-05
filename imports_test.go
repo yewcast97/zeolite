@@ -49,7 +49,7 @@ var deletesAgentFiles = map[string]bool{"internal/sharedfolder": true, "internal
 var usesMyGo = map[string]bool{".": true, "internal/dashboard": true}
 
 // allowedZeoliteImports is the inward-dependency import matrix from
-// CLAUDE.md. Every non-test package outside integration/ must appear
+// AGENTS.md. Every non-test package outside integration/ must appear
 // here and may import only the zeolite/ packages listed beside it.
 var allowedZeoliteImports = map[string][]string{
 	"internal/sandbox":      nil,
@@ -100,7 +100,7 @@ var allowedZeoliteImports = map[string][]string{
 }
 
 // checkImportRules validates every import of a non-test Go source file
-// in dir against CLAUDE.md's import matrix and library restrictions.
+// in dir against AGENTS.md's import matrix and library restrictions.
 func checkImportRules(t *testing.T, dir, path string, source any) []string {
 	t.Helper()
 	file, err := parser.ParseFile(token.NewFileSet(), path, source, parser.ImportsOnly)
@@ -110,7 +110,7 @@ func checkImportRules(t *testing.T, dir, path string, source any) []string {
 	var violations []string
 	allowed, knownPkg := allowedZeoliteImports[dir]
 	if !knownPkg {
-		violations = append(violations, path+": package "+dir+" is not in CLAUDE.md's import matrix")
+		violations = append(violations, path+": package "+dir+" is not in AGENTS.md's import matrix")
 	}
 	for _, imp := range file.Imports {
 		p, _ := strconv.Unquote(imp.Path.Value)
@@ -145,7 +145,7 @@ func checkImportRules(t *testing.T, dir, path string, source any) []string {
 	return violations
 }
 
-// Imports point inward per CLAUDE.md: core packages (including chargrid)
+// Imports point inward per AGENTS.md: core packages (including chargrid)
 // import no zeolite package, only main and internal/dashboard import
 // MyGo, only cmd/supervisor imports TOML, only listed packages import
 // os/exec, only cmd/carrier imports gVisor, only gatekeeper and

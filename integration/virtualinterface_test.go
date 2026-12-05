@@ -99,7 +99,7 @@ func TestVirtualInterfaceExitAddress(t *testing.T) {
 	// The workstation leaves from the virtual Interface's exit address,
 	// to servers whose certificates it checks against the usual
 	// authorities.
-	out, code := inSandbox(cfg.ID, "curl -sS --max-time 15 "+publicProbeURL)
+	out, code := inSandbox(cfg.ID, "curl -sS --max-time 15 "+reachableProbeURL())
 	if code != 0 || trimmed(out) != iface.ExitAddress() {
 		t.Errorf("the workstation is not seen at the virtual Interface's exit address (exit %d)", code)
 	}
@@ -157,7 +157,7 @@ func watchExit(t *testing.T, sandboxID string) *exitWatch {
 	w := &exitWatch{sandboxID: sandboxID, ended: make(chan struct{})}
 	go func() {
 		defer close(w.ended)
-		inSandbox(sandboxID, `rm -f /tmp/stop-watching; : > `+sightingsFile+`; while [ ! -e /tmp/stop-watching ]; do a=$(curl -s --max-time 5 `+publicProbeURL+`); echo "$(date +%s%3N) $a" >> `+sightingsFile+`; sleep 0.3; done`)
+		inSandbox(sandboxID, `rm -f /tmp/stop-watching; : > `+sightingsFile+`; while [ ! -e /tmp/stop-watching ]; do a=$(curl -s --max-time 5 `+reachableProbeURL()+`); echo "$(date +%s%3N) $a" >> `+sightingsFile+`; sleep 0.3; done`)
 	}()
 	return w
 }
@@ -245,7 +245,7 @@ func (w *exitWatch) stop(t *testing.T) []sighting {
 // that failed is no answer.
 func sandboxSeenAt(sandboxID string) string {
 	for range 3 {
-		if out, _ := inSandbox(sandboxID, "curl -s --max-time 15 "+publicProbeURL); trimmed(out) != "" {
+		if out, _ := inSandbox(sandboxID, "curl -s --max-time 15 "+reachableProbeURL()); trimmed(out) != "" {
 			return trimmed(out)
 		}
 	}
@@ -270,7 +270,7 @@ func seenWhere(address string, iface virtualInterface, physicalExit string) stri
 // address.
 func virtualThenPhysical(t *testing.T, iface virtualInterface, id string) (cfg sandbox.Config, physical, physicalExit string) {
 	t.Helper()
-	physicalExit = macExitAddress(t)
+	physicalExit = physicalExitAddress(t)
 	physical, err := physicalInterface()
 	if err != nil {
 		t.Skipf("this Mac's physical Interface could not be found: %v", err)
@@ -284,8 +284,8 @@ func virtualThenPhysical(t *testing.T, iface virtualInterface, id string) (cfg s
 // its own leads. The loss of one's Interface is nothing to the other.
 func TestVirtualInterfaceTwoSandboxesOnTwoInterfaces(t *testing.T) {
 	iface := theVirtualInterface(t)
-	physicalExit := macExitAddress(t)
-	a, b := virtualInterfaceConfig(iface, "virtual-two-a"), openConfig(t, "virtual-two-b")
+	physicalExit := physicalExitAddress(t)
+	a, b := virtualInterfaceConfig(iface, "virtual-two-a"), physicalOpenConfig(t, "virtual-two-b")
 	for _, cfg := range []sandbox.Config{a, b} {
 		start(t, cfg, nil, nil)
 		noteLocks(t, cfg.ID)
@@ -341,7 +341,7 @@ func TestVirtualInterfaceTwoSandboxesOnTwoInterfaces(t *testing.T) {
 // is there again, the gate opens.
 func TestVirtualInterfaceLostUnderADownload(t *testing.T) {
 	iface := theVirtualInterface(t)
-	physical := macExitAddress(t)
+	physical := physicalExitAddress(t)
 	cfg := virtualInterfaceConfig(iface, "virtual-lost")
 	start(t, cfg, nil, nil)
 	noteLocks(t, cfg.ID)
@@ -358,7 +358,7 @@ func TestVirtualInterfaceLostUnderADownload(t *testing.T) {
 		t.Errorf("with its one Interface gone the sandbox's Interface in use is %q", got)
 	}
 	expectStopped(t, capture, server, "the loss of its Interface")
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code == 0 {
+	if out, code := inSandbox(cfg.ID, fetch(reachableProbeURL())); code == 0 {
 		t.Errorf("a request succeeded with no Interface in use: %d bytes", len(out))
 	}
 	if got := attempt(t, cfg.ID, "1.1.1.1", 80); got == answered {
@@ -475,7 +475,7 @@ func TestVirtualInterfaceFallbackAndReturn(t *testing.T) {
 // and the test measures how long it was.
 func TestVirtualInterfaceDivertedUnderADownload(t *testing.T) {
 	iface := theVirtualInterface(t)
-	physical := macExitAddress(t)
+	physical := physicalExitAddress(t)
 	cfg := virtualInterfaceConfig(iface, "virtual-diverted")
 	start(t, cfg, nil, nil)
 	noteLocks(t, cfg.ID)
@@ -494,7 +494,7 @@ func TestVirtualInterfaceDivertedUnderADownload(t *testing.T) {
 		t.Errorf("the Interface in use is %q, want the virtual Interface, which is still up", got)
 	}
 	expectStopped(t, capture, server, "the diversion of its Interface")
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code == 0 {
+	if out, code := inSandbox(cfg.ID, fetch(reachableProbeURL())); code == 0 {
 		t.Errorf("a request succeeded through a gate locked on a mismatch: %d bytes", len(out))
 	}
 	if got := attempt(t, cfg.ID, "1.1.1.1", 80); got == answered {
@@ -547,7 +547,7 @@ func TestVirtualInterfaceDivertedUnderADownload(t *testing.T) {
 // names this Mac's address, which nobody listed either.
 func TestVirtualInterfaceAnyExitAddressButPhysical(t *testing.T) {
 	iface := theVirtualInterface(t)
-	physical := macExitAddress(t)
+	physical := physicalExitAddress(t)
 	cfg := newConfig("virtual-but-physical", "Virtual Interface any but physical")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: iface.Name(), AnyExitAddressButPhysical: true}}
 	watchdog := hostwatch.New()
@@ -608,7 +608,7 @@ func TestVirtualInterfaceAnyExitAddressButPhysical(t *testing.T) {
 		t.Errorf("the Interface in use is %q, want the virtual Interface, which is still up", got)
 	}
 	expectStopped(t, capture, server, "the diversion of its Interface")
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code == 0 {
+	if out, code := inSandbox(cfg.ID, fetch(reachableProbeURL())); code == 0 {
 		t.Errorf("a request succeeded through a gate locked on a mismatch: %d bytes", len(out))
 	}
 	expectNoLeak(t, cfg.ID, "locked on a mismatch")
@@ -659,7 +659,7 @@ func TestVirtualInterfaceAnyExitAddressButPhysical(t *testing.T) {
 // address again.
 func TestVirtualInterfaceThisMacsPhysicalExitAddress(t *testing.T) {
 	iface := theVirtualInterface(t)
-	physical := macExitAddress(t)
+	physical := physicalExitAddress(t)
 	cfg := newConfig("virtual-physical", "Virtual Interface physical")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: iface.Name(), PhysicalExitAddress: true}}
 	watchdog := hostwatch.New()
@@ -687,7 +687,7 @@ func TestVirtualInterfaceThisMacsPhysicalExitAddress(t *testing.T) {
 			t.Error("the gate was open by the virtual Interface, which does not lead to this Mac's physical exit address")
 		}
 	}
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code == 0 {
+	if out, code := inSandbox(cfg.ID, fetch(reachableProbeURL())); code == 0 {
 		t.Errorf("a request succeeded through a gate locked on a mismatch: %d bytes", len(out))
 	}
 	expectNoLeak(t, cfg.ID, "locked on a mismatch")

@@ -45,7 +45,7 @@ func waysWithStandIns(t *testing.T) (tunnel, port string) {
 		t.Skipf("this Mac is given %s at %v: no way out here answers names with stand-in addresses", standInName, addrs)
 	}
 	// The interface a socket bound to none leaves by: here, the tunnel.
-	tunnel, err = physicalInterface()
+	tunnel, err = defaultInterface()
 	if err != nil {
 		t.Skipf("the tunnel could not be found: %v", err)
 	}
@@ -131,15 +131,17 @@ func TestAStandInAddressAnswersByTheTunnelThatHandsItOut(t *testing.T) {
 func TestAnImageIsBuiltByAPortBesideATunnelThatAnswersWithStandInAddresses(t *testing.T) {
 	_, port := waysWithStandIns(t)
 	cfg := newConfig("build-beside-tunnel", "Built by a port, beside a tunnel")
+	cfg.Gate.Resolver = physicalResolver()
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: port, AnyExitAddress: true}}
 	m, nonce := newPack("test-built-beside-a-tunnel", strings.Join([]string{
 		"mkdir /built && echo $nonce > /built/nonce",
-		"getent ahostsv4 " + standInName + " | head -1 | cut -d' ' -f1 > /built/address",
-		"{ curl -s -o /dev/null -w '%{http_code}' --max-time 30 http://" + standInName + "/debian/dists/bookworm/InRelease > /built/http; true; }",
+		"for i in 1 2 3 4 5; do addr=$(getent ahostsv4 " + standInName + " | head -1 | cut -d' ' -f1); [ -n \"$addr\" ] && break; sleep 2; done; echo \"$addr\" > /built/address",
+		"{ curl -4 -s --retry 4 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' --max-time 30 http://" + standInName + "/debian/dists/bookworm/InRelease > /built/http; true; }",
 	}, " && "))
 	cfg.Packs = []string{m.Name}
 	tag := workstationImage(t, []pack.Manifest{m})
-	t.Cleanup(func() { docker("rmi", tag) })
+	t.Cleanup(func() { docker("rmi", "--no-prune", tag) })
+	ensureWorkstationBaseCached(t)
 	freshHome(t, cfg.ID)
 	startUnbuilt(t, cfg, []pack.Manifest{m}, orchestrator.StartOptions{})
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 40*time.Second)

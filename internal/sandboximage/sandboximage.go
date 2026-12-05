@@ -137,7 +137,8 @@ for dir in \
   "$HOME/.bun/bin" \
   "$HOME/.opencode/bin" \
   "$HOME/.grok/bin" \
-  "$HOME/.kimi-code/bin"
+  "$HOME/.kimi-code/bin" \
+  "$HOME/.omp/bin"
 do
   case ":$PATH:" in
     *":$dir:"*) ;;

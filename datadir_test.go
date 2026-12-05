@@ -10,6 +10,7 @@ import (
 
 	"zeolite/internal/configstore"
 	"zeolite/internal/hosttool"
+	"zeolite/internal/orchestrator"
 	"zeolite/internal/sharedfolder"
 )
 
@@ -110,13 +111,13 @@ func TestInstanceKeyIsDeterministicAndCanonical(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	kReal := instanceKey(realDir)
-	kSlash := instanceKey(realDir + string(filepath.Separator))
-	kLink := instanceKey(linkDir)
-	kOther := instanceKey(otherDir)
+	kReal := orchestrator.InstanceForDir(realDir)
+	kSlash := orchestrator.InstanceForDir(realDir + string(filepath.Separator))
+	kLink := orchestrator.InstanceForDir(linkDir)
+	kOther := orchestrator.InstanceForDir(otherDir)
 
 	if !regexp.MustCompile(`^[0-9a-f]{12}$`).MatchString(kReal) {
-		t.Fatalf("instanceKey(%q) = %q, want 12 lowercase hex chars", realDir, kReal)
+		t.Fatalf("InstanceForDir(%q) = %q, want 12 lowercase hex chars", realDir, kReal)
 	}
 	if kReal != kSlash || kReal != kLink {
 		t.Errorf("canonical paths gave different instance keys: real=%q slash=%q link=%q", kReal, kSlash, kLink)

@@ -166,7 +166,8 @@ func TestTheProfileFindsWhatTheUserInstalled(t *testing.T) {
 	}
 	put(".local/bin", "agy")
 	put("bin", "mine")
-	put(".bun/bin", "omp")
+	put(".bun/bin", "buntool")
+	put(".omp/bin", "omp")
 	put(".opencode/bin", "opencode")
 	put(".grok/bin", "grok")
 	put(".kimi-code/bin", "kimi")
@@ -176,14 +177,14 @@ func TestTheProfileFindsWhatTheUserInstalled(t *testing.T) {
 	}
 	// Read twice, as a shell started from a shell reads it: the PATH does
 	// not grow.
-	script := `. "$1"; once=$PATH; . "$1"; for e in agy mine omp opencode grok kimi aider nothing; do type -P "$e" >/dev/null && printf '%s ' "$e"; done; [ "$once" = "${PATH#"$HOME/elsewhere/bin:"}" ] && echo same`
+	script := `. "$1"; once=$PATH; . "$1"; for e in agy mine buntool omp opencode grok kimi aider nothing; do type -P "$e" >/dev/null && printf '%s ' "$e"; done; [ "$once" = "${PATH#"$HOME/elsewhere/bin:"}" ] && echo same`
 	cmd := exec.Command(bash, "-c", script, "bash", file)
 	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	if got := strings.TrimSpace(string(out)); got != "agy mine omp opencode grok kimi aider same" {
+	if got := strings.TrimSpace(string(out)); got != "agy mine buntool omp opencode grok kimi aider same" {
 		t.Errorf("a login shell finds %q", got)
 	}
 	if !strings.Contains(profile, `"`+npmPrefix+`/bin"`) {

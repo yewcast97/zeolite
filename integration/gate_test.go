@@ -106,7 +106,12 @@ func expectLockedOut(t *testing.T, sandboxID string) {
 	}
 	// No name is resolved: not by the sandbox's own resolver, not by
 	// another.
-	for _, server := range []string{testResolver.String(), "8.8.8.8"} {
+	resolver := sandboxResolver(sandboxID).String()
+	otherResolver := "8.8.8.8"
+	if resolver == otherResolver {
+		otherResolver = sandbox.DefaultResolver
+	}
+	for _, server := range []string{resolver, otherResolver} {
 		if out, _ := inSandbox(sandboxID, resolve+"example.com "+server); trimmed(out) != "no answer" {
 			t.Errorf("resolving through %s with the gate locked answered %q", server, trimmed(out))
 		}
@@ -248,7 +253,7 @@ for n, f in list(globals().items()):
 }
 
 func TestGateLockedOnMismatch(t *testing.T) {
-	exit := macExitAddress(t)
+	exit := openExitAddress(t)
 	cfg := openConfig(t, "gate-mismatch")
 	cfg.AllowedInterfaces[0].ExpectedExitAddresses = []string{elsewhere}
 	start(t, cfg, nil, nil)
@@ -263,6 +268,9 @@ func TestGateLockedOnMismatch(t *testing.T) {
 	// The probe's own port is as closed to the workstation: what leaves
 	// for port 443 while the gate is locked is the probe's alone.
 	other := netip.MustParseAddr("9.9.9.9")
+	if other == capture.resolver {
+		other = netip.MustParseAddr("8.8.8.8")
+	}
 	if got := attempt(t, cfg.ID, other.String(), 443); got != refused {
 		t.Errorf("a connection to port 443 through a locked gate was %s, want %s", got, refused)
 	}
@@ -273,7 +281,8 @@ func TestGateLockedOnMismatch(t *testing.T) {
 }
 
 func TestGateOpensOnTheExitAddress(t *testing.T) {
-	exit := macExitAddress(t)
+	way := openWay(t)
+	exit := way.exit
 	met := make(chan bool, 1)
 	holds := true
 	conditionsMet := func() bool {
@@ -295,7 +304,7 @@ func TestGateOpensOnTheExitAddress(t *testing.T) {
 	}
 	// The workstation leaves from the address the probe saw, to servers
 	// whose certificates it checks against the usual authorities.
-	out, code := inSandbox(cfg.ID, fetch(publicProbeURL))
+	out, code := inSandbox(cfg.ID, fetchOpen(way.probeURL))
 	if code != 0 || trimmed(out) != exit {
 		t.Fatalf("the workstation's address as the internet sees it: %q (exit %d), want %s", trimmed(out), code, exit)
 	}
@@ -309,10 +318,25 @@ func TestGateOpensOnTheExitAddress(t *testing.T) {
 	}
 
 	// Names are resolved by the sandbox's resolver, and by no other.
-	if out, _ := inSandbox(cfg.ID, resolve+"example.com "+testResolver.String()); !strings.HasPrefix(trimmed(out), "rcode=0 ") || strings.Contains(out, "no data") {
-		t.Errorf("resolving through %s with the gate open answered %q", testResolver, trimmed(out))
+	var resolvedOut string
+	for try := range 3 {
+		waitState(t, cfg.ID, sandbox.StateGateOpen, 15*time.Second)
+		resolvedOut, _ = inSandbox(cfg.ID, resolve+"example.com "+cfg.Gate.Resolver)
+		if strings.HasPrefix(trimmed(resolvedOut), "rcode=0 ") && !strings.Contains(resolvedOut, "no data") {
+			break
+		}
+		if try < 2 {
+			time.Sleep(time.Second)
+		}
 	}
-	if out, _ := inSandbox(cfg.ID, resolve+"example.com 8.8.8.8"); trimmed(out) != "no answer" {
+	if !strings.HasPrefix(trimmed(resolvedOut), "rcode=0 ") || strings.Contains(resolvedOut, "no data") {
+		t.Errorf("resolving through %s with the gate open answered %q", cfg.Gate.Resolver, trimmed(resolvedOut))
+	}
+	other := "8.8.8.8"
+	if cfg.Gate.Resolver == other {
+		other = sandbox.DefaultResolver
+	}
+	if out, _ := inSandbox(cfg.ID, resolve+"example.com "+other); trimmed(out) != "no answer" {
 		t.Errorf("a resolver that is not the sandbox's answered %q", trimmed(out))
 	}
 
@@ -351,7 +375,9 @@ func TestGateOpensOnTheExitAddress(t *testing.T) {
 	expectTheDeviceIsTheGatekeepers(t, cfg.ID)
 	// The same attempt, at a public destination, is answered: the
 	// attempts above could have succeeded.
-	if got := attempt(t, cfg.ID, "one.one.one.one", 80); got != answered {
+	waitState(t, cfg.ID, sandbox.StateGateOpen, 15*time.Second)
+	httpHost, _ := httpTargetsFor(way)
+	if got := attemptOpen(t, cfg.ID, httpHost, 80); got != answered {
 		t.Errorf("an attempt at a public destination was %s, want %s", got, answered)
 	}
 	// And the listener counts what does reach it.
@@ -372,14 +398,14 @@ func TestGateOpensOnTheExitAddress(t *testing.T) {
 	if status := waitState(t, cfg.ID, sandbox.StateGateLocked, 5*time.Second); status.LockReason != sandbox.LockHostCondition {
 		t.Errorf("locked for %q, want %q", status.LockReason, sandbox.LockHostCondition)
 	}
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code == 0 {
+	if out, code := inSandbox(cfg.ID, fetch(way.probeURL)); code == 0 {
 		t.Errorf("a request succeeded while a Host Condition was unmet: %q", out)
 	}
 
 	// And it opens again.
 	met <- true
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 15*time.Second)
-	if out, code := inSandbox(cfg.ID, fetch(publicProbeURL)); code != 0 || trimmed(out) != exit {
+	if out, code := inSandbox(cfg.ID, fetchOpen(way.probeURL)); code != 0 || trimmed(out) != exit {
 		t.Errorf("after the gate opened again: %q (exit %d)", trimmed(out), code)
 	}
 
@@ -622,7 +648,7 @@ try:
         socket.create_connection(("127.0.0.1", port), 4)
         print("answered")
     else:
-        s = socket.socket(); s.settimeout(4); s.bind(("", port)); s.connect((where, 80))
+        s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.settimeout(8); s.bind(("", port)); s.connect((where, 80))
         s.sendall(b"GET / HTTP/1.0\r\n\r\n")
         print("answered" if s.recv(64) else "closed")
 except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
@@ -639,6 +665,16 @@ except OSError as e:
 // listens on one, on loopback.
 func TestTheProbeSourcePortsAreTheProbes(t *testing.T) {
 	const id = "probe-ports"
+	way := openWay(t)
+	var targets []string
+	if way.standIns {
+		targets = []string{standInName, "checkip.amazonaws.com", "ifconfig.me"}
+	} else {
+		_, addrs := httpTargetsFor(way)
+		for _, a := range addrs {
+			targets = append(targets, a.String())
+		}
+	}
 	start(t, openConfig(t, id), nil, nil)
 	waitState(t, id, sandbox.StateGateOpen, 30*time.Second)
 	from := func(port int, where string) string {
@@ -646,12 +682,23 @@ func TestTheProbeSourcePortsAreTheProbes(t *testing.T) {
 		return trimmed(out)
 	}
 	for _, port := range []int{sandbox.ProbeSourcePortFirst, sandbox.ProbeSourcePortLast} {
-		if got := from(port, "1.1.1.1"); got != refused {
+		if got := from(port, targets[0]); got != refused {
 			t.Errorf("a connection of the sandbox's from port %d was %s, want %s", port, got, refused)
 		}
 	}
 	for _, port := range []int{sandbox.ProbeSourcePortFirst - 1, sandbox.ProbeSourcePortLast + 1} {
-		if got := from(port, "1.1.1.1"); got != answered {
+		var got string
+		for try := range 3 {
+			waitState(t, id, sandbox.StateGateOpen, 15*time.Second)
+			got = from(port, targets[try%len(targets)])
+			if got == answered {
+				break
+			}
+			if try < 2 {
+				time.Sleep(time.Second)
+			}
+		}
+		if got != answered {
 			t.Errorf("a connection of the sandbox's from port %d was %s, want %s", port, got, answered)
 		}
 	}

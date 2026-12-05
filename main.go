@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"log"
 	"os"
@@ -22,6 +20,7 @@ import (
 	"zeolite/internal/configstore"
 	"zeolite/internal/dashboard"
 	"zeolite/internal/hosttool"
+	"zeolite/internal/orchestrator"
 	"zeolite/internal/pack"
 	"zeolite/internal/palette"
 	"zeolite/internal/sandbox"
@@ -101,21 +100,6 @@ func acquireInstanceLock(dir string) (release func(), alreadyRunning bool, err e
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, false, nil
-}
-
-// instanceKey derives a short deterministic hex identifier for an
-// instance from its canonical data directory, ready to scope its
-// containers and Backstop helper in the VM.
-func instanceKey(dir string) string {
-	canonical := dir
-	if abs, err := filepath.Abs(dir); err == nil {
-		canonical = abs
-	}
-	if resolved, err := filepath.EvalSymlinks(canonical); err == nil {
-		canonical = resolved
-	}
-	sum := sha256.Sum256([]byte(filepath.Clean(canonical)))
-	return hex.EncodeToString(sum[:6])
 }
 
 // updateQueue batches sandbox updates onto the UI thread behind a
@@ -320,7 +304,7 @@ func main() {
 	// sleep.
 	stay := newAwake(func() func() { return mygo.Power.KeepAwake("A sandbox is running", false) })
 	go stay.run()
-	b := newBackend(dirs.data, dirs.sharedFolder, dirs.hostTool, instanceKey(dirs.data), catalog, func(u sandbox.Update) {
+	b := newBackend(dirs.data, dirs.sharedFolder, dirs.hostTool, orchestrator.InstanceForDir(dirs.data), catalog, func(u sandbox.Update) {
 		stay.note(u)
 		updates.push(u)
 	})

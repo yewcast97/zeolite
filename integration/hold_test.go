@@ -123,7 +123,7 @@ func TestAHoldKeepsADownloadWhileNoProbeAnswers(t *testing.T) {
 	if took := time.Since(began); took > 2*time.Second {
 		t.Errorf("the refusal of a new connection under the Hold took %v", took)
 	}
-	if out, _ := inSandbox(id, resolve+"example.com "+testResolver.String()); trimmed(out) != "no answer" {
+	if out, _ := inSandbox(id, resolve+"example.com "+capture.resolver.String()); trimmed(out) != "no answer" {
 		t.Errorf("under the Hold a name query was answered: %q", trimmed(out))
 	}
 	// A connection to the download's own server too, which the test
@@ -155,7 +155,8 @@ func TestAHoldKeepsADownloadWhileNoProbeAnswers(t *testing.T) {
 	// Answered again: open.
 	stream.quiet.Store(false)
 	waitState(t, id, sandbox.StateGateOpen, 15*time.Second)
-	if got := attempt(t, id, "1.1.1.1", 80); got != answered {
+	httpHost, _ := httpTargetsFor(openWay(t))
+	if got := attemptOpen(t, id, httpHost, 80); got != answered {
 		t.Errorf("with the gate open again a public address was %s, want %s", got, answered)
 	}
 	capture.expectGated(t)
@@ -192,8 +193,8 @@ func TestAHoldEndsAtOnceForWhatTheGateKnows(t *testing.T) {
 // if none did, whether one came later.
 const keptScript = `
 import os, socket, sys, time
-addr = sys.argv[1]
-ask = ("HEAD / HTTP/1.1\r\nHost: %s\r\n\r\n" % addr).encode()
+addr, host = sys.argv[1], sys.argv[2]
+ask = ("HEAD / HTTP/1.1\r\nHost: %s\r\n\r\n" % host).encode()
 s = socket.create_connection((addr, 80), 8)
 s.settimeout(8)
 s.sendall(ask)
@@ -226,21 +227,55 @@ func TestUnderAHoldWhatTheSandboxSendsWaits(t *testing.T) {
 	stream, _, _ := startHeld(t, id, nil)
 	// The one address whose packets cross while the probes are silenced
 	// is the kept connection's.
-	kept := netip.MustParseAddr("1.1.1.1")
+	way := openWay(t)
+	var kept netip.Addr
+	var keptHost string
+	if way.standIns {
+		keptHost = standInName
+		var fields []string
+		for try := 1; len(fields) == 0; try++ {
+			out, _ := inSandbox(id, "getent ahostsv4 "+keptHost+" | head -1")
+			if fields = strings.Fields(out); len(fields) == 0 && try == 3 {
+				t.Fatalf("the sandbox did not resolve %s: %q", keptHost, out)
+			}
+		}
+		var err error
+		kept, err = netip.ParseAddr(fields[0])
+		if err != nil {
+			t.Fatalf("the sandbox resolved %s to %q", keptHost, fields[0])
+		}
+	} else {
+		var addrs []netip.Addr
+		keptHost, addrs = httpTargetsFor(way)
+		kept = addrs[0]
+	}
 	stream.mu.Lock()
 	stream.but = kept
 	stream.mu.Unlock()
 	inSandbox(id, "rm -f /tmp/ask")
 	said := make(chan string, 1)
 	go func() {
-		out, _ := inSandbox(id, "python3 -c "+sandbox.ShellQuote(keptScript)+" "+kept.String())
+		out, _ := inSandbox(id, "python3 -c "+sandbox.ShellQuote(keptScript)+" "+kept.String()+" "+sandbox.ShellQuote(keptHost))
 		said <- out
 	}()
 	time.Sleep(2 * time.Second)
 
 	stream.quiet.Store(true)
-	waitFor(t, sandbox.LeaseDuration+3*time.Second, "the gate to lock with its Hold lasting", func() bool {
+	// Wait until the gate is in Hold and stays in Hold across any
+	// probe response that was already returning when quiet began.
+	waitFor(t, sandbox.LeaseDuration+10*time.Second, "the gate to lock and stay in Hold", func() bool {
 		gate := updates.gateOf(id)
+		if gate.Open || !gate.Held {
+			return false
+		}
+		heldAt := time.Now()
+		time.Sleep(2 * time.Second)
+		for _, s := range updates.since(id, heldAt) {
+			if s.State == sandbox.StateGateOpen {
+				return false
+			}
+		}
+		gate = updates.gateOf(id)
 		return !gate.Open && gate.Held
 	})
 	inSandbox(id, "touch /tmp/ask")

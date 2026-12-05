@@ -567,23 +567,21 @@ func TestACPBridgeExperiment(t *testing.T) {
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
 	redact := newRedactor(map[string]string{key: "the API key"})
 
+	installed := ensureKnownAgentsInstalled(t, cfg.ID)
+	acpReady := ensureACPProgramsInstalled(t, cfg.ID, installed)
 	var agents []sandbox.Agent
 	for _, agent := range sandbox.KnownAgents {
 		if len(agent.ACP) == 0 {
 			continue
 		}
-		waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
-		where := installedByHand(t, cfg.ID, agent)
+		where := installed[agent.Executable]
 		if where == "" {
 			continue
 		}
 		out, _ := inLoginShell(cfg.ID, "timeout 20 "+agent.Executable+" --version 2>&1 | head -1")
 		t.Logf("%s is at %s and says of its version: %s", agent.Title, where, trimmed(out))
-		if install, besides := acpPrograms[agent.Executable]; besides {
-			if out, code := inLoginShell(cfg.ID, install+" 2>&1 | tail -5"); code != 0 {
-				t.Errorf("%s: installing the program by which it speaks the protocol: %s", agent.Title, out)
-				continue
-			}
+		if _, besides := acpPrograms[agent.Executable]; besides && !acpReady[agent.Executable] {
+			continue
 		}
 		agents = append(agents, agent)
 	}
@@ -654,7 +652,7 @@ func givenWorkByACP(t *testing.T, cfg sandbox.Config, folder string, agent sandb
 	prompt, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{
 		"sessionId": session.SessionID,
 		"prompt": []any{map[string]any{"type": "text", "text": "Create the file " + file + " in the current working directory containing exactly the word READY. " +
-			"Then call the tool raise_hand of the MCP server sandbox once, and then stop."}},
+			"Then call the tool raise_hand of the MCP server sandbox once, and stop right after whatever it answers without running any other tool or command."}},
 	}})
 	began := time.Now()
 	c.send(string(prompt))
@@ -757,6 +755,120 @@ var acpPrograms = map[string]string{
 	"codex":  "npm install --global @agentclientprotocol/codex-acp",
 }
 
+func installACPProgram(t *testing.T, sandboxID, title, install string) bool {
+	t.Helper()
+	const tries = 3
+	for try := 1; ; try++ {
+		waitState(t, sandboxID, sandbox.StateGateOpen, 60*time.Second)
+		out, code := inLoginShell(sandboxID, "timeout 1500 bash -c "+sandbox.ShellQuote(install)+" 2>&1")
+		if len(out) > 1200 {
+			out = out[len(out)-1200:]
+		}
+		if code == 0 {
+			return true
+		}
+		if try == tries {
+			t.Errorf("%s: installing the program by which it speaks the protocol (%d times): %s", title, tries, out)
+			return false
+		}
+		t.Logf("%s: installing the program by which it speaks the protocol failed (exit %d), trying again: %s", title, code, out)
+		time.Sleep(5 * time.Second)
+	}
+}
+
+var acpProgramsSnapshotMu sync.Mutex
+
+// acpProgramsSnapshotPath is a clean pre-key archive of /workspace/.npm-global
+// after installing acpPrograms for the current workstation image, so the two
+// ACP Bridge experiments do not repeat those npm downloads.
+func acpProgramsSnapshotPath(t *testing.T) string {
+	t.Helper()
+	tag := strings.NewReplacer(":", "-", "/", "-").Replace(workstationImage(t, nil))
+	return filepath.Join(os.TempDir(), "zeolite-integration-acp-npm-"+tag+".tar")
+}
+
+// ensureACPProgramsInstalled installs any separate ACP adapter programs in
+// acpPrograms into sandboxID's fresh Home (before any API key or model config
+// is written), unpacking a clean snapshot when already built for this image.
+func ensureACPProgramsInstalled(t *testing.T, sandboxID string, installed map[string]string) map[string]bool {
+	t.Helper()
+	npmGlobal := sandbox.HomePath + "/.npm-global"
+	allPresent := func() map[string]bool {
+		ready := map[string]bool{}
+		for _, agent := range sandbox.KnownAgents {
+			if _, besides := acpPrograms[agent.Executable]; !besides || installed[agent.Executable] == "" || len(agent.ACP) == 0 {
+				continue
+			}
+			if where := whereInstalled(sandboxID, agent.ACP[0]); strings.HasPrefix(where, sandbox.HomePath+"/") {
+				ready[agent.Executable] = true
+			}
+		}
+		return ready
+	}
+	want := 0
+	for _, agent := range sandbox.KnownAgents {
+		if _, besides := acpPrograms[agent.Executable]; besides && installed[agent.Executable] != "" && len(agent.ACP) > 0 {
+			want++
+		}
+	}
+	acpProgramsSnapshotMu.Lock()
+	snap := acpProgramsSnapshotPath(t)
+	f, err := os.Open(snap)
+	acpProgramsSnapshotMu.Unlock()
+	if err == nil {
+		inSandbox(sandboxID, "mkdir -p "+npmGlobal)
+		var stderr bytes.Buffer
+		cmd := exec.Command("docker", "-H", orchestrator.ColimaEndpoint(), "exec", "-i", orchestrator.WorkstationContainer(sandboxID), "tar", "-xf", "-", "-C", npmGlobal)
+		cmd.Stdin = f
+		cmd.Stderr = &stderr
+		unpackErr := cmd.Run()
+		f.Close()
+		if unpackErr == nil {
+			if ready := allPresent(); len(ready) == want {
+				return ready
+			}
+		} else {
+			t.Logf("unpacking ACP programs snapshot failed (%v: %s); installing with npm", unpackErr, trimmed(stderr.String()))
+		}
+	}
+	ready := map[string]bool{}
+	for _, agent := range sandbox.KnownAgents {
+		install, besides := acpPrograms[agent.Executable]
+		if !besides || installed[agent.Executable] == "" || len(agent.ACP) == 0 {
+			continue
+		}
+		if installACPProgram(t, sandboxID, agent.Title, install) {
+			if where := whereInstalled(sandboxID, agent.ACP[0]); strings.HasPrefix(where, sandbox.HomePath+"/") {
+				ready[agent.Executable] = true
+			}
+		}
+	}
+	if len(ready) == len(acpPrograms) {
+		acpProgramsSnapshotMu.Lock()
+		defer acpProgramsSnapshotMu.Unlock()
+		tmp, err := os.CreateTemp(os.TempDir(), "zeolite-integration-acp-npm-*.tar.tmp")
+		if err == nil {
+			tmpPath := tmp.Name()
+			var stderr bytes.Buffer
+			cmd := exec.Command("docker", "-H", orchestrator.ColimaEndpoint(), "exec", orchestrator.WorkstationContainer(sandboxID), "tar", "-cf", "-", "-C", npmGlobal, ".")
+			cmd.Stdout = tmp
+			cmd.Stderr = &stderr
+			runErr := cmd.Run()
+			closeErr := tmp.Close()
+			if runErr == nil && closeErr == nil && os.Chmod(tmpPath, 0o600) == nil {
+				if err := os.Rename(tmpPath, snap); err != nil {
+					os.Remove(tmpPath)
+					t.Logf("renaming ACP programs snapshot: %v", err)
+				}
+			} else {
+				os.Remove(tmpPath)
+				t.Logf("saving ACP programs snapshot: %v / %v (%s)", runErr, closeErr, trimmed(stderr.String()))
+			}
+		}
+	}
+	return ready
+}
+
 // The experiment of the agents' commands: each agent the app knows is
 // installed by its maker's installer, and with it the program by which
 // it speaks the protocol where that is another; then the sandbox's ACP
@@ -772,21 +884,19 @@ func TestACPBridgeExperimentOfEveryKnownAgent(t *testing.T) {
 	startWith(t, cfg, nil, orchestrator.StartOptions{SharedFolder: folder, Link: serveLink(cfg.ID, nil, nil, nil)})
 	noteLocks(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
+	installed := ensureKnownAgentsInstalled(t, cfg.ID)
+	acpReady := ensureACPProgramsInstalled(t, cfg.ID, installed)
 
 	for _, agent := range sandbox.KnownAgents {
 		if len(agent.ACP) == 0 {
 			t.Logf("%s: the app names no command by which it speaks the protocol", agent.Title)
 			continue
 		}
-		waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
-		if where := installedByHand(t, cfg.ID, agent); where == "" {
+		if installed[agent.Executable] == "" {
 			continue
 		}
-		if install, besides := acpPrograms[agent.Executable]; besides {
-			if out, code := inLoginShell(cfg.ID, install+" 2>&1 | tail -5"); code != 0 {
-				t.Errorf("%s: installing the program by which it speaks the protocol: %s", agent.Title, out)
-				continue
-			}
+		if _, besides := acpPrograms[agent.Executable]; besides && !acpReady[agent.Executable] {
+			continue
 		}
 		if where := whereInstalled(cfg.ID, agent.ACP[0]); !strings.HasPrefix(where, sandbox.HomePath+"/") {
 			t.Errorf("%s: a login shell finds %s at %q", agent.Title, agent.ACP[0], where)

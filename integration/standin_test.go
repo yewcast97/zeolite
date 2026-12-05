@@ -24,12 +24,13 @@ import (
 // answers, by a tunnel that hands them out, is not tested here.
 func TestStandInAddressesAreReachedOnlyWhereNamesAreAnsweredWithThem(t *testing.T) {
 	standIn := netip.MustParseAddr("198.18.0.13")
-	said := openConfig(t, "standin-said")
+	way := physicalWay(t)
+	said := physicalOpenConfig(t, "standin-said")
 	said.AllowedInterfaces[0].StandInAddresses = true
-	held := openConfig(t, "standin-held")
+	held := physicalOpenConfig(t, "standin-held")
 	held.AllowedInterfaces[0].StandInAddresses = true
 	held.Gate.Hold = true
-	unsaid := openConfig(t, "standin-unsaid")
+	unsaid := physicalOpenConfig(t, "standin-unsaid")
 	for _, cfg := range []sandbox.Config{said, held, unsaid} {
 		start(t, cfg, nil, nil)
 	}
@@ -110,7 +111,9 @@ func TestStandInAddressesAreReachedOnlyWhereNamesAreAnsweredWithThem(t *testing.
 				t.Errorf("%s: on the device for an address that is neither public nor a stand-in address: %s", cfg.ID, p.line)
 			}
 		}
-		if got := attempt(t, cfg.ID, "one.one.one.one", 80); got != answered {
+		waitState(t, cfg.ID, sandbox.StateGateOpen, 15*time.Second)
+		httpHost, _ := httpTargetsFor(way)
+		if got := attemptOpen(t, cfg.ID, httpHost, 80); got != answered {
 			t.Errorf("%s: a public name was %s, want %s", cfg.ID, got, answered)
 		}
 	}

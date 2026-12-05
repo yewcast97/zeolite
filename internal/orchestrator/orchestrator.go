@@ -84,10 +84,25 @@ type Orchestrator struct {
 	suspended atomic.Bool
 }
 
+// InstanceForDir derives a short deterministic hex identifier for an
+// instance from its canonical data directory, ready to scope its
+// containers and Backstop helper in the VM.
+func InstanceForDir(dir string) string {
+	canonical := dir
+	if abs, err := filepath.Abs(dir); err == nil {
+		canonical = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(canonical); err == nil {
+		canonical = resolved
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(canonical)))
+	return hex.EncodeToString(sum[:6])
+}
+
 // instanceKey normalizes an instance identifier into a safe container-name
 // and label token. Empty and "default" map to defaultInstance; valid short
 // IDs are kept verbatim; anything else (such as a data directory path) is
-// hashed to 16 hex digits.
+// hashed via InstanceForDir.
 func instanceKey(instance string) string {
 	if instance == "" || instance == defaultInstance {
 		return defaultInstance
@@ -95,8 +110,7 @@ func instanceKey(instance string) string {
 	if sandbox.ValidID(instance) {
 		return instance
 	}
-	sum := sha256.Sum256([]byte(instance))
-	return hex.EncodeToString(sum[:8])
+	return InstanceForDir(instance)
 }
 
 func (o *Orchestrator) instanceName() string {

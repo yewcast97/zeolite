@@ -302,13 +302,18 @@ func TestEveryKnownAgentDoesAJob(t *testing.T) {
 	if len(agentJobs) != len(sandbox.KnownAgents) {
 		t.Errorf("the tests have %d ways to give a job for the %d agents the app knows", len(agentJobs), len(sandbox.KnownAgents))
 	}
-	installed := map[string]bool{}
 	for _, agent := range sandbox.KnownAgents {
 		if _, known := agentJobs[agent.Executable]; !known {
 			t.Errorf("%s: the tests have no way to give it a job", agent.Title)
+		}
+	}
+	paths := ensureKnownAgentsInstalled(t, cfg.ID)
+	installed := map[string]bool{}
+	for _, agent := range sandbox.KnownAgents {
+		if _, known := agentJobs[agent.Executable]; !known {
 			continue
 		}
-		if where := installedByHand(t, cfg.ID, agent); where != "" {
+		if where := paths[agent.Executable]; where != "" {
 			installed[agent.Executable] = true
 			out, _ := inLoginShell(cfg.ID, "timeout 20 "+agent.Executable+" --version 2>&1 | head -1")
 			t.Logf("%s is at %s and says of its version: %s", agent.Title, where, trimmed(out))

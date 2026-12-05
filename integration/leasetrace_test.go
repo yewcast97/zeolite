@@ -42,7 +42,7 @@ func TestLeaseTrace(t *testing.T) {
 	if err != nil || length <= 0 {
 		t.Skipf("set %s to how long the trace runs, as in %s=10m", leaseTraceEnv, leaseTraceEnv)
 	}
-	ways := map[string]sandbox.Config{"this Mac's physical Interface": openConfig(t, "lease-trace-physical")}
+	ways := map[string]sandbox.Config{"this Mac's physical Interface": physicalOpenConfig(t, "lease-trace-physical")}
 	if newVirtualInterface != nil {
 		ways["the virtual Interface"] = virtualInterfaceConfig(newVirtualInterface(t), "lease-trace-virtual")
 	}

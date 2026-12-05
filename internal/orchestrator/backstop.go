@@ -34,16 +34,21 @@ const (
 	roleBackstop      = "backstop"
 )
 
-// BackstopHelperContainer names the helper container through which this
-// instance loads and verifies the Backstop ruleset. Non-default instances
-// get a container of their own so one instance's Close does not remove
-// another's helper.
-func (o *Orchestrator) BackstopHelperContainer() string {
-	instance := o.instanceName()
-	if instance == defaultInstance {
+// BackstopContainer names the Backstop helper container for instance.
+// Non-default instances get a container of their own so one instance's
+// Close does not remove another's helper.
+func BackstopContainer(instance string) string {
+	key := instanceKey(instance)
+	if key == defaultInstance {
 		return backstopContainer
 	}
-	return backstopContainer + "-" + instance
+	return backstopContainer + "-" + key
+}
+
+// BackstopHelperContainer names the helper container through which this
+// instance loads and verifies the Backstop ruleset.
+func (o *Orchestrator) BackstopHelperContainer() string {
+	return BackstopContainer(o.instanceName())
 }
 
 // BackstopHostConfig returns the Docker host config for the Backstop's
