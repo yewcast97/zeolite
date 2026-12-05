@@ -571,9 +571,37 @@ func (o *Orchestrator) removeContainerWithTimeout(baseCtx context.Context, targe
 // and the volumes Docker made for it alone: a workstation's /tmp. It is
 // the one way a sandbox's container is removed. A volume that has a
 // name is not removed with a container, whatever is asked: a Home stays.
+// If another caller (such as a concurrent teardown or orphan cleanup)
+// is already removing the container (HTTP 409 Conflict), removeContainer
+// waits until Docker reports it gone, or retries if removal aborts.
 func (o *Orchestrator) removeContainer(ctx context.Context, name string) error {
-	_, err := o.docker.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
-	return err
+	for {
+		_, err := o.docker.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+		if err == nil || cerrdefs.IsNotFound(err) {
+			return err
+		}
+		if !isRemovalInProgress(err) {
+			return err
+		}
+		for {
+			inspected, inspectErr := o.docker.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+			if cerrdefs.IsNotFound(inspectErr) {
+				return nil
+			}
+			if inspectErr == nil && (inspected.Container.State == nil || inspected.Container.State.Status != "removing") {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+}
+
+func isRemovalInProgress(err error) bool {
+	return cerrdefs.IsConflict(err) || strings.Contains(strings.ToLower(err.Error()), "already in progress")
 }
 
 func (o *Orchestrator) notify(u sandbox.Update) {

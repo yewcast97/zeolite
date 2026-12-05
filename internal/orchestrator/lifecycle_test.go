@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1411,12 +1413,14 @@ func TestTenStartsAndStopsLeakNoGoroutines(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Warm up one cycle so HTTP client connection pool settles before measuring.
+	// Warm up one cycle, then close idle keep-alive HTTP connections so
+	// pooled transport goroutines do not skew the goroutine delta.
 	opts, _ := testStartOptions()
 	if err := o.Start(context.Background(), testSandboxConfig("warm"), nil, opts); err != nil {
 		t.Fatal(err)
 	}
 	o.Stop(context.Background(), "warm")
+	d.server.CloseClientConnections()
 	time.Sleep(50 * time.Millisecond)
 	base := runtime.NumGoroutine()
 
@@ -1429,11 +1433,13 @@ func TestTenStartsAndStopsLeakNoGoroutines(t *testing.T) {
 		o.Stop(context.Background(), id)
 	}
 
+	d.server.CloseClientConnections()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if runtime.NumGoroutine() <= base+2 {
 			break
 		}
+		d.server.CloseClientConnections()
 		time.Sleep(25 * time.Millisecond)
 	}
 	if after := runtime.NumGoroutine(); after > base+2 {
@@ -1747,5 +1753,67 @@ func TestTimezoneTimeoutMessageDiffersFromGatekeeperReadiness(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "timezone probe") || strings.Contains(err.Error(), "gatekeeper did not become ready") {
 		t.Errorf("timezone timeout error = %q, want timezone probe wording", err.Error())
+	}
+}
+
+// When Docker returns 409 Conflict ("removal of container ... is already in
+// progress"), removeContainer waits until Docker confirms the container is
+// gone (NotFound) and returns nil, retries if the container remains outside
+// the removing state, and respects context deadlines.
+func TestRemoveContainerWaitsOutConcurrentRemovalInProgress(t *testing.T) {
+	// Case 1: 409 removal already in progress -> inspect sees "removing" then NotFound -> nil.
+	d := newPodDaemon(t)
+	o, err := New(context.Background(), d.endpoint(), func(sandbox.Update) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { o.docker.Close() })
+
+	var inspects atomic.Int32
+	d.onRemove = func(string, context.Context) (int, string) {
+		return http.StatusConflict, `{"message":"removal of container ws-1 is already in progress"}`
+	}
+	d.onInspect = func(string) (int, string) {
+		if inspects.Add(1) == 1 {
+			return http.StatusOK, `{"Id":"ws-1","State":{"Running":false,"Status":"removing"}}`
+		}
+		return http.StatusNotFound, `{"message":"No such container: ws-1"}`
+	}
+	if err := o.removeContainer(context.Background(), "ws-1"); err != nil {
+		t.Fatalf("removeContainer on 409 -> NotFound = %v, want nil", err)
+	}
+	if inspects.Load() < 2 {
+		t.Errorf("expected at least 2 inspects, got %d", inspects.Load())
+	}
+
+	// Case 2: 409 conflict clears while container remains exited -> retries remove and succeeds.
+	var removes atomic.Int32
+	d.onRemove = func(string, context.Context) (int, string) {
+		if removes.Add(1) == 1 {
+			return http.StatusConflict, `{"message":"removal of container ws-2 is already in progress"}`
+		}
+		return http.StatusNoContent, ""
+	}
+	d.onInspect = func(string) (int, string) {
+		return http.StatusOK, `{"Id":"ws-2","State":{"Running":false,"Status":"exited"}}`
+	}
+	if err := o.removeContainer(context.Background(), "ws-2"); err != nil {
+		t.Fatalf("removeContainer on 409 -> exited -> retry = %v, want nil", err)
+	}
+	if removes.Load() != 2 {
+		t.Errorf("remove calls = %d, want 2", removes.Load())
+	}
+
+	// Case 3: stuck in "removing" -> respects ctx deadline.
+	d.onRemove = func(string, context.Context) (int, string) {
+		return http.StatusConflict, `{"message":"removal of container ws-3 is already in progress"}`
+	}
+	d.onInspect = func(string) (int, string) {
+		return http.StatusOK, `{"Id":"ws-3","State":{"Running":false,"Status":"removing"}}`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	if err := o.removeContainer(ctx, "ws-3"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("removeContainer stuck in removing = %v, want DeadlineExceeded", err)
 	}
 }
