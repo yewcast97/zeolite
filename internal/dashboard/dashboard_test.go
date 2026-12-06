@@ -4100,11 +4100,7 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	fset := token.NewFileSet()
-	files, shows, notified, links, termOptions, noClipboardWrites := 0, 0, 0, 0, 0, 0
-	isTrue := func(expr ast.Expr) bool {
-		id, ok := expr.(*ast.Ident)
-		return ok && id.Name == "true"
-	}
+	files, shows, notified, links, termOptions := 0, 0, 0, 0, 0
 	for _, name := range names {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
@@ -4144,12 +4140,6 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 						t.Errorf("%s sets terminal option %s", name, sel.Sel.Name)
 					}
 					switch sel.Sel.Name {
-					case "NoClipboardWrite":
-						if !isTrue(n.Rhs[i]) {
-							t.Errorf("%s sets NoClipboardWrite to something other than true", name)
-						} else {
-							noClipboardWrites++
-						}
 					case "OnTitle":
 						t.Errorf("%s takes a terminal's title, which its program wrote", name)
 					case "OpenLink":
@@ -4180,13 +4170,6 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 				if !ok {
 					return true
 				}
-				if key.Name == "NoClipboardWrite" {
-					if !isTrue(n.Value) {
-						t.Errorf("%s sets NoClipboardWrite to something other than true", name)
-					} else {
-						noClipboardWrites++
-					}
-				}
 				if forbidden[key.Name] || key.Name == "OnTitle" || key.Name == "OnNotify" || key.Name == "OpenLink" {
 					t.Errorf("%s sets %s where the test does not look at it", name, key.Name)
 				}
@@ -4194,8 +4177,8 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 			return true
 		})
 	}
-	if files < 10 || shows != 1 || notified != 1 || links != 1 || termOptions < 1 || noClipboardWrites < termOptions {
-		t.Errorf("read %d files, with %d views of a terminal, %d takers of a notification, %d of a link, %d terminal.Options and %d NoClipboardWrite=true: the test is not holding the dashboard's terminal policy", files, shows, notified, links, termOptions, noClipboardWrites)
+	if files < 10 || shows != 1 || notified != 1 || links != 1 || termOptions < 1 {
+		t.Errorf("read %d files, with %d views of a terminal, %d takers of a notification, %d of a link and %d terminal.Options: the test is not holding the dashboard's terminal policy", files, shows, notified, links, termOptions)
 	}
 }
 
