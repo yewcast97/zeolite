@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/egoist/mygo/plugins/terminal"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/pack"
@@ -66,16 +67,34 @@ type pane struct {
 	failed  bool
 	// focus is the terminal's view, by which a session that just came
 	// into the Pane is given the keyboard, and box the Pane as the window
-	// lays it out, which says whether the keyboard is in it.
-	focus ui.Handle
-	box   ui.Handle
-	// size is where the Pane stood in the window when it was last built,
+	// lays it out, which says whether the keyboard is in it. wantFocus
+	// holds a pending focus request until the terminal or viewport mounts.
+	focus     ui.Element
+	box       ui.Element
+	wantFocus bool
+	// size is where the Pane stood in the window when it was last laid out,
 	// strip and all: empty before its first frame.
 	size ui.Rect
 	// copied counts the links clicked in the Pane that went to this Mac's
 	// clipboard and that its strip still says so of, zero once it says
 	// nothing.
 	copied int
+}
+
+func (p *pane) bounds() ui.Rect {
+	if r := p.box.Bounds(); r.W > 0 && r.H > 0 {
+		p.size = r
+	}
+	return p.size
+}
+
+func (v *sandboxView) recordKeyboard() {
+	v.keyboard = nil
+	for _, p := range v.panes {
+		if p.box.FocusWithin() {
+			v.keyboard = p
+		}
+	}
 }
 
 // What a Pane says while it shows no session.
@@ -129,6 +148,7 @@ func (v *sandboxView) openShell(p *pane) {
 	d, id := v.d, v.id
 	lived := v.lived
 	p.opening, p.note, p.failed = true, "", false
+	v.d.touch()
 	go func() {
 		conn, err := d.backend.OpenTerminalSession(id)
 		d.update(func() {
@@ -190,8 +210,8 @@ func (v *sandboxView) openShell(p *pane) {
 			v.sessions = append(v.sessions, s)
 			p.session = s
 			// A session that just opened is where typing goes. The
-			// request waits until the terminal's view is built.
-			p.focus.Focus()
+			// request waits until the terminal's view is mounted.
+			p.wantFocus = true
 			// When its shell exits, the session is over: one that was
 			// closed is gone by then.
 			go func() {
@@ -311,21 +331,27 @@ func (v *sandboxView) show(s *session, target *pane) {
 		v.lose(was)
 	}
 	target.note, target.failed = "", false
+	v.d.touch()
 	// The session that came is where typing goes.
 	v.giveKeyboard(target)
 }
 
 // giveKeyboard has a Pane's terminal take the keyboard, or the frames of
 // its Viewport, once the Panes are built as they now stand: a session
-// that just came into a Pane has its terminal's view there only from the
-// next frame on.
+// that just came into a Pane has its terminal's view there only once
+// mounted.
 func (v *sandboxView) giveKeyboard(p *pane) {
+	p.wantFocus = true
 	v.d.update(func() {
+		if !p.wantFocus || !slices.Contains(v.panes, p) {
+			return
+		}
 		switch {
-		case !slices.Contains(v.panes, p):
-		case p.viewport != nil:
+		case p.viewport != nil && p.viewport.frames.Valid():
+			p.wantFocus = false
 			p.viewport.frames.Focus()
-		default:
+		case p.viewport == nil && p.focus.Valid():
+			p.wantFocus = false
 			p.focus.Focus()
 		}
 	})
@@ -386,6 +412,7 @@ func (v *sandboxView) closePane(p *pane) {
 	if v.remove(p) {
 		v.lose(p.session)
 		p.leaveViewport()
+		v.d.touch()
 	}
 }
 
@@ -397,6 +424,7 @@ func (v *sandboxView) closeSessions() {
 	}
 	v.sessions, v.panes, v.root, v.keyboard = nil, nil, nil, nil
 	v.lived++
+	v.bumpTree()
 }
 
 // asks is whether a session of the sandbox rang or sent a notification
@@ -425,152 +453,223 @@ func (v *sandboxView) agentSessions() []*session {
 // panesView is the Panes of a running sandbox: one fills the page, and
 // each one that was divided shares its room with the Pane it was divided
 // for, either side of a divider of their own.
-func (v *sandboxView) panesView(c *ui.Context) {
-	if v.root == nil {
-		v.note(c, paneOpening)
-		return
-	}
-	// The Pane the keyboard is in, as the last frame left it: it keeps the
-	// keyboard when the Panes are arranged anew.
-	v.keyboard = nil
-	for _, p := range v.panes {
-		if p.box.FocusWithin(c) {
-			v.keyboard = p
+func (v *sandboxView) panesView() {
+	ui.DynamicOn(v.treeRev.Get, func(_ uint64) {
+		if v.root == nil {
+			v.note(paneOpening)
+			return
 		}
-	}
-	// Where the Panes stood in the last frame: the room they have.
-	if p := v.root.pane; p != nil {
-		v.room = p.box.Bounds(c)
-	} else {
-		v.room = v.root.box.Bounds(c)
-	}
-	// What a strip's controls ask is done once every Pane is built: a
-	// Pane that closed would move the ones still to be built.
-	var action func()
-	v.partView(c, v.root, &action)
-	if action != nil {
-		action()
-	}
+		v.partView(v.root)
+	})
 }
 
 // paneName is what a Pane is called, by where it stands.
 func paneName(i int) string { return fmt.Sprintf("Pane %d", i+1) }
+
+type paneBodyKey struct {
+	vpKey   int
+	sessID  string
+	opening bool
+	failed  bool
+}
 
 // paneView is one Pane: a strip that names it, says which agent runs in
 // its session, or which browser it shows, and holds its controls, over
 // the terminal of its session or its Viewport. A Pane whose shell ended
 // says so, and its strip offers another. A glyph dragged from the Header
 // is dropped on a Pane, which shows a wash of the accent color while one
-// is over it. It returns what was asked of it, to be done once the Panes
-// are built, or nil.
-func (v *sandboxView) paneView(c *ui.Context, p *pane) func() {
+// is over it.
+func (v *sandboxView) paneView(p *pane) {
+	c := ui.Current()
 	t := c.Theme()
+	d := v.d
 	i := slices.Index(v.panes, p)
 	name := paneName(i)
 	n := fmt.Sprint(i + 1)
-	// Where it stood in the last frame: its size says what it has room
-	// for.
-	p.size = p.box.Bounds(c)
-	// Its label says which sandbox it is of, for whoever does not see
-	// where it stands.
-	of := name
-	if cfg := v.d.config(v.id); cfg != nil {
-		of = name + " of " + cfg.Name
-	}
-	var closing, opening, hiding, beside, below bool
-	var showing *pack.Manifest
-	container := ui.Column(c.Key(fmt.Sprintf("pane-%d", p.key))).Fill().Label(of).Bind(&p.box)
-	_, over := ui.DragOver[*session](container)
-	dropped, took := ui.Drop[*session](container)
+	over := ui.NewSignal(false)
+
+	container := ui.Column().Key(fmt.Sprintf("pane-%d", p.key)).
+		Style(s.Width(s.Fill), s.Height(s.Fill)).
+		Label(func() string {
+			d.rev.Get()
+			if cfg := d.config(v.id); cfg != nil {
+				return name + " of " + cfg.Name
+			}
+			return name
+		}).
+		Ref(&p.box)
+
+	container.OnDragOver(func(_ *session, isOver bool) {
+		over.Set(isOver)
+	}).OnDrop(func(dropped *session, _ ui.Point) {
+		over.Set(false)
+		v.show(dropped, p)
+	})
+
+	wash := t.Accent.Alpha(0.22)
+	container.DrawOver(func(painter *ui.Painter, r ui.Rect) {
+		if r.W > 0 && r.H > 0 {
+			p.size = r
+		}
+		if over.Peek() {
+			painter.Fill(r, wash, 0)
+		}
+	})
+	ui.Watch(over.Get, func(_, _ bool) {
+		container.Repaint()
+	})
+
 	container.Children(func() {
-		ui.Row(c).Shrink(0).FillWidth().Height(stripHeight).Gap(t.Space(0.5)).Padding(0, t.Space(1.5), 0, t.Space(3)).AlignItems(ui.Center).
-			Font(chromeFont).Background(panelTheme.Background).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+		ui.Row().Style(
+			s.NoShrink(true), s.Width(s.Fill), s.Height(stripHeight),
+			s.Gap(t.Space(0.5)), s.Padding(0, t.Space(1.5), 0, t.Space(3)),
+			s.Align(s.Center), s.Font(chromeFont), s.Background(panelTheme.Background),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border),
+		).Children(func() {
 			// The strip's words give way where its Pane is narrow: they are
 			// cut on their one line, and its controls keep their size.
-			ui.Text(c, name).MaxLines(1).TextColor(t.TextMuted).Shrink(1).MinWidth(0)
+			ui.Text(name).Style(s.MaxLines(1), s.TextColor(t.TextMuted), s.Shrink(1), s.MinWidth(0))
 			// The agent that runs in the Pane's session, or the browser
 			// the Pane shows, in the app's own words: its name as the app
 			// knows it.
-			switch s := p.session; {
-			case p.viewport != nil:
-				ui.Text(c, p.viewport.pack.Title).MaxLines(1).Shrink(1).MinWidth(0).Margin(0, 0, 0, t.Space(2))
-			case s != nil && agentTitle(s.agent) != "":
-				ui.Text(c, agentTitle(s.agent)).MaxLines(1).Shrink(1).MinWidth(0).Margin(0, 0, 0, t.Space(2))
+			subtitle := func() string {
+				d.rev.Get()
+				switch sess := p.session; {
+				case p.viewport != nil:
+					return p.viewport.pack.Title
+				case sess != nil && agentTitle(sess.agent) != "":
+					return agentTitle(sess.agent)
+				}
+				return ""
 			}
+			ui.Show(func() bool { return subtitle() != "" }, func() {
+				ui.Text(subtitle).Style(s.MaxLines(1), s.Shrink(1), s.MinWidth(0), s.Margin(0, 0, 0, t.Space(2)))
+			})
 			// A link that was clicked here went to this Mac's clipboard:
 			// the strip says so for a moment, in the app's own word.
-			if p.copied > 0 {
-				ui.Text(c, copiedSays).MaxLines(1).TextColor(t.Accent).Shrink(1).MinWidth(0).Margin(0, 0, 0, t.Space(2))
-			}
-			ui.Spacer(c)
+			ui.Show(func() bool { d.rev.Get(); return p.copied > 0 }, func() {
+				ui.Text(copiedSays).Style(s.MaxLines(1), s.TextColor(t.Accent), s.Shrink(1), s.MinWidth(0), s.Margin(0, 0, 0, t.Space(2)))
+			})
+			ui.Spacer()
 			// Another Pane, in half of this one's room: beside it, or below
 			// it. One that there is no room for is dimmed, and says why.
-			beside = dimmable(c, "add-beside-"+n, glyphAddPaneBeside, addPaneBesideLabel+" "+name, addPaneBesideLabel, v.cannotDivide(p, false)).Clicked()
-			below = dimmable(c, "add-below-"+n, glyphAddPaneBelow, addPaneBelowLabel+" "+name, addPaneBelowLabel, v.cannotDivide(p, true)).Clicked()
+			dimmable("add-beside-"+n, glyphAddPaneBeside, addPaneBesideLabel+" "+name,
+				func() string { return addPaneBesideLabel },
+				func() string {
+					d.rev.Get()
+					c.Size().Get()
+					d.sidebarWidth.Get()
+					return v.cannotDivide(p, false)
+				},
+			).OnClick(func() { v.addPane(p, false) })
+			dimmable("add-below-"+n, glyphAddPaneBelow, addPaneBelowLabel+" "+name,
+				func() string { return addPaneBelowLabel },
+				func() string {
+					d.rev.Get()
+					c.Size().Get()
+					d.sidebarWidth.Get()
+					return v.cannotDivide(p, true)
+				},
+			).OnClick(func() { v.addPane(p, true) })
 			// A browser of the sandbox's, in this Pane, in the place of what
 			// it shows.
-			for _, m := range v.streamPacks() {
-				if p.viewport != nil && p.viewport.pack.Name == m.Name {
-					continue
-				}
-				if dimmable(c, "show-"+m.Name+"-"+n, glyphViewport, showLabel(m)+" in "+name, showSays(p, m), v.cannotShow(p, m)).Clicked() {
-					showing = &m
-				}
-			}
+			ui.For(
+				func() []string {
+					d.rev.Get()
+					var names []string
+					for _, m := range v.streamPacks() {
+						if p.viewport != nil && p.viewport.pack.Name == m.Name {
+							continue
+						}
+						names = append(names, m.Name)
+					}
+					return names
+				},
+				func(packName string) string { return packName },
+				func(packName string) {
+					var manifest pack.Manifest
+					for _, m := range v.streamPacks() {
+						if m.Name == packName {
+							manifest = m
+							break
+						}
+					}
+					dimmable("show-"+manifest.Name+"-"+n, glyphViewport, showLabel(manifest)+" in "+name,
+						func() string { d.rev.Get(); return showSays(p, manifest) },
+						func() string {
+							d.rev.Get()
+							c.Size().Get()
+							d.sidebarWidth.Get()
+							return v.cannotShow(p, manifest)
+						},
+					).OnClick(func() { v.showViewport(p, manifest) })
+				},
+			)
 			// A terminal, in a Pane that shows none: in the browser's place,
 			// or where the shell ended.
-			switch {
-			case p.viewport != nil:
-				opening = glyphButtonIn(c, "new-session-"+n, glyphTerminal, newSessionLabel+" in "+name, newSessionLabel+" — replace Viewport with a login shell (keeps Browser Tabs open)", t.Text).Clicked()
-			case (p.session == nil && !p.opening) || (p.session != nil && p.session.over):
-				opening = glyphButtonIn(c, "new-session-"+n, glyphTerminal, newSessionLabel+" in "+name, newSessionLabel, t.Text).Clicked()
-			}
-			if s := p.session; s != nil && s.agent != "" && !s.over {
-				hiding = glyphButtonIn(c, "hide-"+n, glyphHide, hideLabel+" the session of "+name, hideLabel+" — keep Agent Session running in the Header", t.Text).Clicked()
-			}
+			ui.Show(func() bool {
+				d.rev.Get()
+				return p.viewport != nil || (p.session == nil && !p.opening) || (p.session != nil && p.session.over)
+			}, func() {
+				glyphButtonIn("new-session-"+n, glyphTerminal, newSessionLabel+" in "+name, func() string {
+					d.rev.Get()
+					if p.viewport != nil {
+						return newSessionLabel + " — replace Viewport with a login shell (keeps Browser Tabs open)"
+					}
+					return newSessionLabel
+				}, t.Text).OnClick(func() { v.newSession(p) })
+			})
+			ui.Show(func() bool {
+				d.rev.Get()
+				return p.session != nil && p.session.agent != "" && !p.session.over
+			}, func() {
+				glyphButtonIn("hide-"+n, glyphHide, hideLabel+" the session of "+name, hideLabel+" — keep Agent Session running in the Header", t.Text).
+					OnClick(func() { v.hide(p) })
+			})
 			if len(v.panes) > 1 {
-				closing = glyphButtonIn(c, "close-pane-"+n, glyphClose, "Close "+name, closePaneLabel, t.Text).Clicked()
+				glyphButtonIn("close-pane-"+n, glyphClose, "Close "+name, closePaneLabel, t.Text).
+					OnClick(func() { v.closePane(p) })
 			}
 		})
-		switch {
-		case p.viewport != nil:
-			ui.Column(c.Key(fmt.Sprintf("viewport-%d", p.viewport.key))).Grow(1).FillWidth().Children(func() { p.viewport.view(c, name) })
-		case p.session != nil:
-			c.Key("session-" + p.session.id)
-			terminal.View(c, p.session.term).Grow(1).FillWidth().Bind(&p.focus)
-		case p.opening:
-			v.note(c, paneOpening)
-		default:
-			color := t.TextMuted
-			if p.failed {
-				color = t.Danger
+
+		ui.DynamicOn(func() paneBodyKey {
+			d.rev.Get()
+			k := paneBodyKey{opening: p.opening, failed: p.failed}
+			if p.viewport != nil {
+				k.vpKey = p.viewport.key
+			} else if p.session != nil {
+				k.sessID = p.session.id
 			}
-			ui.Column(c).Grow(1).FillWidth().Center().Padding(t.Space(3)).Font(chromeFont).Children(func() {
-				ui.Text(c, p.note).FontSize(textSmall).TextColor(color)
-			})
-		}
+			return k
+		}, func(_ paneBodyKey) {
+			switch {
+			case p.viewport != nil:
+				vp := p.viewport
+				ui.Column().Key(fmt.Sprintf("viewport-%d", vp.key)).Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
+					vp.view(name)
+				})
+			case p.session != nil:
+				termEl := terminal.View(p.session.term).Key("session-" + p.session.id).
+					Style(s.Grow(1), s.Width(s.Fill)).Ref(&p.focus)
+				if p.wantFocus {
+					p.wantFocus = false
+					termEl.AutoFocus()
+				}
+			case p.opening:
+				v.note(paneOpening)
+			default:
+				color := t.TextMuted
+				if p.failed {
+					color = t.Danger
+				}
+				ui.Column().Style(
+					s.Grow(1), s.Width(s.Fill),
+					s.Align(s.Center), s.Justify(s.Center),
+					s.Padding(t.Space(3)), s.Font(chromeFont),
+				).Children(func() {
+					ui.Text(func() string { d.rev.Get(); return p.note }).Style(s.FontSize(textSmall), s.TextColor(color))
+				})
+			}
+		})
 	})
-	if over {
-		// A glyph is over the Pane, which would take it: a wash of the
-		// accent color, over its terminal.
-		wash := t.Accent.Alpha(0.22)
-		container.DrawOver(func(painter *ui.Painter, r ui.Rect) { painter.Fill(r, wash, 0) })
-	}
-	switch {
-	case took:
-		return func() { v.show(dropped, p) }
-	case closing:
-		return func() { v.closePane(p) }
-	case hiding:
-		return func() { v.hide(p) }
-	case showing != nil:
-		return func() { v.showViewport(p, *showing) }
-	case opening:
-		return func() { v.newSession(p) }
-	case beside:
-		return func() { v.addPane(p, false) }
-	case below:
-		return func() { v.addPane(p, true) }
-	}
-	return nil
 }

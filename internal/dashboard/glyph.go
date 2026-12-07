@@ -3,6 +3,7 @@ package dashboard
 import (
 	"math"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -28,7 +29,7 @@ func (g glyph) columns() int {
 // as cell. A cell is a whole number of the screen's pixels, so that the
 // marks join with no seam between them and every one is as large as the
 // next.
-func (g glyph) paint(color ui.Color, cell float32) func(p *ui.Painter, r ui.Rect) {
+func (g glyph) paint(color s.Color, cell float32) func(p *ui.Painter, r ui.Rect) {
 	return func(p *ui.Painter, r ui.Rect) {
 		scale := p.Scale()
 		if scale <= 0 {
@@ -58,45 +59,46 @@ func (g glyph) paint(color ui.Color, cell float32) func(p *ui.Painter, r ui.Rect
 }
 
 // view shows the glyph in a color, each cell as wide as cell.
-func (g glyph) view(c *ui.Context, color ui.Color, cell float32) ui.Element {
-	return ui.Box(c).Size(cell*float32(g.columns()), cell*float32(len(g))).Shrink(0).Draw(g.paint(color, cell))
+func (g glyph) view(color s.Color, cell float32) ui.Element {
+	return ui.Box().Style(s.Width(cell*float32(g.columns())), s.Height(cell*float32(len(g))), s.NoShrink(true)).Draw(g.paint(color, cell))
 }
 
 // glyphButton is a control that shows a glyph and no words. key is its
 // identity among the controls beside it, and label says what it does,
 // to whoever rests the pointer on it and to whoever does not see it.
-func glyphButton(c *ui.Context, key string, g glyph, label string) ui.Element {
-	return glyphButtonIn(c, key, g, label, label, c.Theme().Text)
+func glyphButton[L ui.StringValue](key string, g glyph, label L) ui.Element {
+	return glyphButtonIn(key, g, label, label, ui.Current().Theme().Text)
 }
 
 // glyphButtonIn is a glyphButton whose glyph is in a color of its own,
 // and whose tooltip may say more than its label.
-func glyphButtonIn(c *ui.Context, key string, g glyph, label, tip string, color ui.Color) ui.Element {
-	t := c.Theme()
-	c.Key(key)
-	b := ui.ButtonBase(c).Size(glyphButtonSize, glyphButtonSize).Shrink(0).Radius(t.Radius).Label(label).Tooltip(tip)
-	switch {
-	case b.Pressed():
-		b.Background(t.SurfacePressed)
-	case b.Hovered():
-		b.Background(t.SurfaceHover)
-	}
-	return b.Draw(g.paint(color, glyphCell))
+func glyphButtonIn[L, T ui.StringValue](key string, g glyph, label L, tip T, color s.Color) ui.Element {
+	t := ui.Current().Theme()
+	return ui.ButtonBase().Key(key).Style(
+		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
+		s.Radius(t.Radius),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+		s.Disabled(s.Background(s.Transparent)),
+	).Label(label).Tooltip(tip).Draw(g.paint(color, glyphCell))
 }
 
 // dimmable shows the reason a control is disabled in its tooltip.
-func dimmable(c *ui.Context, key string, g glyph, label, tip, why string) ui.Element {
-	if why != "" {
-		tip = why
-	}
-	return glyphButtonIn(c, key, g, label, tip, c.Theme().Text).Disabled(why != "")
+func dimmable[L ui.StringValue](key string, g glyph, label L, tip, why func() string) ui.Element {
+	return glyphButtonIn(key, g, label, func() string {
+		if w := why(); w != "" {
+			return w
+		}
+		return tip()
+	}, ui.Current().Theme().Text).Disabled(func() bool { return why() != "" })
 }
 
 // info is the glyph that holds what would crowd the page: it shows the
 // explanation to whoever rests the pointer on it, or comes to it with
 // the keyboard.
-func info(c *ui.Context, about, explanation string) ui.Element {
-	t := c.Theme()
-	return ui.Box(c).Size(glyphButtonSize, glyphButtonSize).Shrink(0).Focusable().Label("About " + about).Tooltip(explanation).
+func info[T ui.StringValue](about string, explanation T) ui.Element {
+	t := ui.Current().Theme()
+	return ui.Box().Style(s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true)).
+		Focusable().Label("About " + about).Tooltip(explanation).
 		Draw(glyphInfo.paint(t.TextMuted, glyphCell))
 }

@@ -30,7 +30,7 @@ cmd/masthead/           draws docs/masthead.gif, the README's Masthead: the cage
 integration/            tests against the Colima profile
 ```
 
-Imports point inward to `internal/sandbox`. The UI is [MyGo](https://github.com/egoist/mygo) native UI, pinned at v0.11.1; only the main package and `internal/dashboard` use it, so an upgrade that changes its API, or another UI, touches one package. MyGo is young and changes fast: upgrade it deliberately and rerun every [test](tests.md).
+Imports point inward to `internal/sandbox`. The UI is [MyGo](https://github.com/egoist/mygo) native UI, pinned at v1.0.0-beta.4; only the main package and `internal/dashboard` use it, so an upgrade that changes its API, or another UI, touches one package. MyGo is young and changes fast: upgrade it deliberately and rerun every [test](tests.md).
 
 The terminal is MyGo's terminal plugin, which loads Ghostty's `libghostty-vt`. `go tool mygo build` puts the library in the app and signs it; `go test` and `go run` download it once into `~/Library/Caches/mygo/natives/` and check its hash against the one the plugin pins.
 

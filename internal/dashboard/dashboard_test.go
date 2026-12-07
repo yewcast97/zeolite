@@ -566,6 +566,25 @@ func (h *harness) click(label string) {
 	h.tt.Frame()
 }
 
+func (h *harness) clickAtWith(mods ui.Modifiers, x, y float32) {
+	h.tt.HoldModifiers(mods)
+	h.tt.ClickAt(ui.Point{X: x, Y: y})
+	h.tt.HoldModifiers(0)
+}
+
+func (h *harness) doubleClickAt(x, y float32) {
+	p := ui.Point{X: x, Y: y}
+	h.tt.ClickAt(p)
+	h.tt.PressButton(p, 0, 2)
+	h.tt.ReleaseButton(p, 0)
+}
+
+func (h *harness) typeKey(mods ui.Modifiers, key ui.Key, text string) {
+	h.tt.KeyPress(mods, key)
+	h.tt.Type(text)
+	h.tt.KeyRelease(mods, key)
+}
+
 // rules checks what holds of every sandbox's Panes and sessions at any
 // moment: a sandbox that runs has one Pane to sixteen, four at most side
 // by side and four one over another, listed in the order they stand, and
@@ -573,6 +592,15 @@ func (h *harness) click(label string) {
 // one Pane at most, and one that is in none is an Agent Session.
 func (h *harness) rules() {
 	h.t.Helper()
+	if got := h.tt.Untracked(); len(got) > 0 {
+		h.t.Fatalf("untracked signal reads: %v", got)
+	}
+	if got := h.tt.OwnedWrites(); len(got) > 0 {
+		h.t.Fatalf("signal writes in owned scopes: %v", got)
+	}
+	if got := h.tt.StaticEffects(); len(got) > 0 {
+		h.t.Fatalf("static effects/watches reading no signals: %v", got)
+	}
 	for id, v := range h.d.views {
 		if !running(v.status.State) {
 			if len(v.panes) != 0 || len(v.sessions) != 0 || v.root != nil {
@@ -633,7 +661,7 @@ func below(pane int) string  { return addPaneBelowLabel + " " + paneName(pane) }
 // sandbox shown: the Pane it adds is the last in its turn.
 func (h *harness) besideLast() string {
 	h.t.Helper()
-	v := h.d.views[h.d.selected]
+	v := h.d.views[h.d.selected.Peek()]
 	if v == nil || len(v.panes) == 0 {
 		h.t.Fatalf("the page shows no Pane to add one beside")
 	}
@@ -647,7 +675,7 @@ func rooms(t *part, width, height float32, into map[*pane][2]float32) {
 		into[t.pane] = [2]float32{width, height}
 		return
 	}
-	share := t.share / 100
+	share := t.share.Peek() / 100
 	if t.stacked {
 		rooms(t.first, width, height*share, into)
 		rooms(t.second, width, height*(1-share), into)
@@ -663,7 +691,7 @@ func rooms(t *part, width, height float32, into map[*pane][2]float32) {
 // page of one Pane is filled with sixteen of one size.
 func (h *harness) fill() {
 	h.t.Helper()
-	v := h.d.views[h.d.selected]
+	v := h.d.views[h.d.selected.Peek()]
 	for _, stacked := range []bool{false, true} {
 		for {
 			room := map[*pane][2]float32{}
@@ -731,7 +759,7 @@ func (h *harness) ready(id string, m pack.Manifest) {
 // show the test's browser, and returns the Viewport the Pane shows then.
 func (h *harness) showBrowser(pane int) *viewportView {
 	h.t.Helper()
-	v := h.d.views[h.d.selected]
+	v := h.d.views[h.d.selected.Peek()]
 	h.click("Show Web Test Browser in " + paneName(pane))
 	h.settle("the Pane's Viewport", func() bool { return pane < len(v.panes) && v.panes[pane].viewport != nil })
 	return v.panes[pane].viewport
@@ -769,13 +797,13 @@ func (h *harness) connOf(id string, pane int) *fakeConn {
 // an element hides its tooltip until the pointer has left it.
 func (h *harness) rest(label string) {
 	h.t.Helper()
-	h.tt.Move(1, 1)
+	h.tt.MoveTo(ui.Point{X: 1, Y: 1})
 	h.tt.Frame()
 	at, ok := h.tt.Find(label)
 	if !ok {
 		h.t.Fatalf("nothing shows %q to rest the pointer on; the window shows %q", label, h.tt.Texts())
 	}
-	h.tt.Move(at.X+at.W/2, at.Y+at.H/2)
+	h.tt.MoveTo(ui.Point{X: at.X+at.W/2, Y: at.Y+at.H/2})
 	h.tt.Frame()
 	h.tt.Advance(700 * time.Millisecond)
 	h.tt.Frame()
@@ -785,7 +813,7 @@ func (h *harness) rest(label string) {
 // park takes the pointer off everything that has something to say:
 // what it rested on says nothing more.
 func (h *harness) park() {
-	h.tt.Move(1, 1)
+	h.tt.MoveTo(ui.Point{X: 1, Y: 1})
 	h.tt.Frame()
 }
 
@@ -914,6 +942,7 @@ func TestEmptyDashboardOffersANewSandbox(t *testing.T) {
 func TestRuntimeProblemIsShown(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
 	h.backend.runtime.Problem = "The Docker daemon mounts /Users: sandboxes could reach your files."
+	h.d.NotifyRuntimeChange()
 	h.tt.Frame()
 	if !h.tt.HasText("The Docker daemon mounts /Users: sandboxes could reach your files.") {
 		t.Errorf("the VM's problem is not shown: %q", h.tt.Texts())
@@ -925,6 +954,7 @@ func TestConfigProblemIsShown(t *testing.T) {
 	for _, configs := range [][]sandbox.Config{nil, {gated("s1", "Research")}} {
 		h := newHarness(t, configs)
 		h.backend.runtime.ConfigProblem = problem
+		h.d.NotifyRuntimeChange()
 		h.tt.Frame()
 		if !h.tt.HasText(problem) {
 			t.Errorf("ConfigProblem not rendered in banner (configs=%d): %q", len(configs), h.tt.Texts())
@@ -937,7 +967,7 @@ func TestConfigProblemIsShown(t *testing.T) {
 // error banners clear independently on their next success.
 func TestDeletedSharedFolderDisappearsWhenFollowUpListingFailsAndBannersClear(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.onDisk("ephemeral")
 
 	// Trigger a save failure first so both banners are tested independently.
@@ -1080,7 +1110,7 @@ func TestTheGatesAddressesAreOfferedAmongThoseExpected(t *testing.T) {
 	h.tt.Key(0, ui.KeyDown)
 	h.tt.Key(0, ui.KeyEnter)
 	h.tt.Frame()
-	if got := v.draft.interfaces[0].exits; got != "203.0.113.7, 198.51.100.9" {
+	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.113.7, 198.51.100.9" {
 		t.Fatalf("after the address seen was taken the row expects %q", got)
 	}
 	open()
@@ -1098,13 +1128,13 @@ func TestTheGatesAddressesAreOfferedAmongThoseExpected(t *testing.T) {
 	}
 	h.tt.Key(0, ui.KeyEnter)
 	h.tt.Frame()
-	if got := v.draft.interfaces[0].exits; got != "203.0.113.7, 198.51.100.77" {
+	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.113.7, 198.51.100.77" {
 		t.Fatalf("after Enter the row expects %q", got)
 	}
 	// What is typed next stands after it.
 	h.tt.Type(" 192.0.2.5")
 	h.tt.Frame()
-	if got := v.draft.interfaces[0].exits; got != "203.0.113.7, 198.51.100.77 192.0.2.5" {
+	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.113.7, 198.51.100.77 192.0.2.5" {
 		t.Errorf("typed after an address was taken, the row expects %q", got)
 	}
 
@@ -1118,7 +1148,7 @@ func TestTheGatesAddressesAreOfferedAmongThoseExpected(t *testing.T) {
 	}
 	h.click("198.51.100.9")
 	h.tt.Frame()
-	if got := v.draft.interfaces[0].exits; got != "203.0.113.7, 198.51.100.77, 192.0.2.5, 198.51.100.9" || h.tt.HasText(seenByGate) {
+	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.113.7, 198.51.100.77, 192.0.2.5, 198.51.100.9" || h.tt.HasText(seenByGate) {
 		t.Fatalf("after a click on the address offered the row expects %q: %q", got, h.tt.Texts())
 	}
 	saves := h.backend.saveCount()
@@ -1204,15 +1234,15 @@ func TestTheTimezoneIsChosenAmongThoseOffered(t *testing.T) {
 	h.tt.Frame()
 
 	h.find("Timezone", "tokyo")
-	if v.draft.timezone != "Asia/Tokyo" {
-		t.Fatalf("typing tokyo and taking the first chose %q", v.draft.timezone)
+	if v.draft.timezone.Peek() != "Asia/Tokyo" {
+		t.Fatalf("typing tokyo and taking the first chose %q", v.draft.timezone.Peek())
 	}
 	// What was typed and is no timezone is not kept.
 	h.replace("Timezone", "Mars/Olympus")
 	h.click("Name")
 	h.tt.Frame()
-	if v.draft.timezone != "Asia/Tokyo" {
-		t.Errorf("typing a name that is no timezone's left %q", v.draft.timezone)
+	if v.draft.timezone.Peek() != "Asia/Tokyo" {
+		t.Errorf("typing a name that is no timezone's left %q", v.draft.timezone.Peek())
 	}
 
 	h.find("Timezone", "exit address")
@@ -1228,8 +1258,8 @@ func TestTheTimezoneIsChosenAmongThoseOffered(t *testing.T) {
 		return len(s) == 1 && s[0].Clock == sandbox.ClockPolicy{Timezone: sandbox.TimezoneAuto, TimezoneProbeURL: "https://probe.example.com/timezone"}
 	})
 	// Shown again, it is still that of the exit address.
-	if again := newDraft(h.backend.lastSaved()[0], nil); again.timezone != timezoneOfExit {
-		t.Errorf("a sandbox saved with the exit address's timezone shows %q", again.timezone)
+	if again := newDraft(h.backend.lastSaved()[0], nil); again.timezone.Peek() != timezoneOfExit {
+		t.Errorf("a sandbox saved with the exit address's timezone shows %q", again.timezone.Peek())
 	}
 }
 
@@ -1238,19 +1268,19 @@ func TestNameTakesComposedText(t *testing.T) {
 	h.click("Name")
 	h.tt.Compose("yan'jiu", 7)
 	h.tt.Frame()
-	if got := h.d.view("s1").draft.name; got != "" {
+	if got := h.d.view("s1").draft.name.Peek(); got != "" {
 		t.Errorf("the name is %q while composing", got)
 	}
 	h.tt.Type("研究")
 	h.tt.Frame()
-	if got := h.d.view("s1").draft.name; got != "研究" {
+	if got := h.d.view("s1").draft.name.Peek(); got != "研究" {
 		t.Errorf("the name is %q after the composition was committed", got)
 	}
 	h.tt.Compose("shi", 3)
 	h.tt.Compose("", 0)
 	h.tt.Type("室")
 	h.tt.Frame()
-	if got := h.d.view("s1").draft.name; got != "研究室" {
+	if got := h.d.view("s1").draft.name.Peek(); got != "研究室" {
 		t.Errorf("the name is %q after a canceled and a committed composition", got)
 	}
 }
@@ -1350,7 +1380,7 @@ func TestStartStopCloneDestroy(t *testing.T) {
 	h.settle("the question", func() bool { return h.tt.HasText("Destroy “Research copy”?") })
 	h.tt.Key(0, ui.KeyEnter)
 	h.settle("Enter to dismiss the alert", func() bool { return h.d.destroyingID == "" })
-	if len(h.d.configs) != 2 || h.d.view(h.d.selected).busy {
+	if len(h.d.configs) != 2 || h.d.view(h.d.selected.Peek()).busy {
 		t.Fatal("Enter began destroying the sandbox")
 	}
 	h.click("Destroy")
@@ -1559,7 +1589,7 @@ func TestViewportIsPacedByTheView(t *testing.T) {
 	}
 
 	vp := h.showBrowser(0)
-	h.settle("the first frame", func() bool { return vp.bitmap != nil })
+	h.settle("the first frame", func() bool { return vp.bitmap.Peek() != nil })
 	stream := h.backend.opens()[0]
 	h.settle("more frames while the view is built", func() bool { return stream.timesAsked() >= 5 })
 
@@ -1569,7 +1599,7 @@ func TestViewportIsPacedByTheView(t *testing.T) {
 	if !ok {
 		t.Fatalf("no viewport in the window: %q", h.tt.Texts())
 	}
-	h.tt.ClickAt(box.X+box.W/2, box.Y+box.H/2)
+	h.tt.ClickAt(ui.Point{X: box.X+box.W/2, Y: box.Y+box.H/2})
 	h.settle("the click to reach the stream", func() bool {
 		return stream.sawInput("mousePressed 640 360") && stream.sawInput("mouseReleased 640 360")
 	})
@@ -1631,7 +1661,7 @@ func TestARunningSandboxShowsItsTerminal(t *testing.T) {
 	plain, with := gated("s1", "Research"), gated("s2", "Scraper")
 	with.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{plain, with}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.d.view("s2").running = with
 	h.runs("s1", "s2")
 	// Under the Header and nothing else, beside the sidebar, and as wide
@@ -1647,7 +1677,7 @@ func TestARunningSandboxShowsItsTerminal(t *testing.T) {
 		}
 		cards, ok1 := h.tt.Find(sidebarSandboxes)
 		pane, ok2 := h.tt.Find("Pane 1 of " + name)
-		if !ok1 || !ok2 || cards.X >= pane.X || pane.X > h.d.sidebarWidth+8 || pane.X+pane.W < 1279 || pane.Y > headerHeight+2 || pane.Y+pane.H < 899 {
+		if !ok1 || !ok2 || cards.X >= pane.X || pane.X > h.d.sidebarWidth.Peek()+8 || pane.X+pane.W < 1279 || pane.Y > headerHeight+2 || pane.Y+pane.H < 899 {
 			t.Errorf("the sidebar is at %+v and Pane 1 of %s at %+v: %q", cards, name, pane, h.tt.Texts())
 		}
 	}
@@ -1682,7 +1712,7 @@ func TestAStripOffersEveryViewport(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name, second.Name}
 	h := newHarness(t, []sandbox.Config{cfg}, browser, second)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	v := h.d.view("s1")
 	v.running = cfg
 	h.runs("s1")
@@ -1701,7 +1731,7 @@ func TestAStripOffersEveryViewport(t *testing.T) {
 	h.click("Show Second Browser in Pane 2")
 	h.settle("both Panes to show their browsers", func() bool {
 		a, b := v.panes[0].viewport, v.panes[1].viewport
-		return a != nil && b != nil && a.pack.Name == browser.Name && b.pack.Name == second.Name && a.bitmap != nil && b.bitmap != nil
+		return a != nil && b != nil && a.pack.Name == browser.Name && b.pack.Name == second.Name && a.bitmap.Peek() != nil && b.bitmap.Peek() != nil
 	})
 	// Each strip names the browser its Pane shows, and offers the other.
 	if _, ok := h.tt.Find("Show Web Test Browser in Pane 1"); ok {
@@ -1721,7 +1751,7 @@ func TestAStripOffersEveryViewport(t *testing.T) {
 // room for the window's controls, which sit over the sidebar.
 func TestHeaderMakesRoomForTheWindowsControls(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.runs("s1")
 	h.tt.SetTitleBar(ui.TitleBar{Left: 78, Height: 28, Bottom: 52})
 	section, ok := h.tt.Find(sidebarSandboxes)
@@ -1749,25 +1779,27 @@ func TestHeaderMakesRoomForTheWindowsControls(t *testing.T) {
 func TestHostToolsInTheSetup(t *testing.T) {
 	cfg := gated("s1", "Research")
 	d := newDraft(cfg, nil)
-	if d.hostTools || d.hostGPU || d.hostMacName {
+	if d.hostTools.Peek() || d.hostGPU.Peek() || d.hostMacName.Peek() {
 		t.Errorf("a new sandbox's form gives it Host Tools: %+v", d)
 	}
 	// Set while the sandbox is given no Shared Folder, they are not the
 	// sandbox's.
-	d.hostTools, d.hostGPU = true, true
+	d.hostTools.Set(true)
+	d.hostGPU.Set(true)
 	if back, errs := d.config(cfg); len(errs) != 0 || !reflect.DeepEqual(back.HostTools, sandbox.HostTools{}) {
 		t.Errorf("with no Shared Folder the sandbox is given %+v (%v)", back.HostTools, errs)
 	}
-	d.folderChoice = "research"
+	d.folderChoice.Set("research")
 	back, errs := d.config(cfg)
 	if len(errs) != 0 || !reflect.DeepEqual(back.HostTools, sandbox.HostTools{Enabled: true, GPU: true}) || len(back.Validate()) != 0 {
 		t.Errorf("in a Shared Folder the sandbox is given %+v (%v, %v)", back.HostTools, errs, back.Validate())
 	}
-	if again := newDraft(back, nil); !again.hostTools || !again.hostGPU || again.hostMacName {
+	if again := newDraft(back, nil); !again.hostTools.Peek() || !again.hostGPU.Peek() || again.hostMacName.Peek() {
 		t.Errorf("a sandbox given Host Tools shows %+v", again)
 	}
 	// Without Host Tools nothing is added to a Wall.
-	d.hostTools, d.hostMacName = false, true
+	d.hostTools.Set(false)
+	d.hostMacName.Set(true)
 	if back, _ := d.config(cfg); !reflect.DeepEqual(back.HostTools, sandbox.HostTools{}) {
 		t.Errorf("without Host Tools the sandbox is given %+v", back.HostTools)
 	}
@@ -1838,21 +1870,21 @@ func TestHostToolsInTheSetup(t *testing.T) {
 func TestACPBridgeInTheSetup(t *testing.T) {
 	cfg := gated("s1", "Research")
 	d := newDraft(cfg, nil)
-	if d.acpBridge {
+	if d.acpBridge.Peek() {
 		t.Errorf("a new sandbox's form gives it an ACP Bridge: %+v", d)
 	}
 	// Set while the sandbox is given no Shared Folder, it is not the
 	// sandbox's.
-	d.acpBridge = true
+	d.acpBridge.Set(true)
 	if back, errs := d.config(cfg); len(errs) != 0 || back.ACPBridge {
 		t.Errorf("with no Shared Folder the sandbox is given an ACP Bridge (%v)", errs)
 	}
-	d.folderChoice = "research"
+	d.folderChoice.Set("research")
 	back, errs := d.config(cfg)
 	if len(errs) != 0 || !back.ACPBridge || len(back.Validate()) != 0 {
 		t.Errorf("in a Shared Folder the sandbox's ACP Bridge is %v (%v, %v)", back.ACPBridge, errs, back.Validate())
 	}
-	if again := newDraft(back, nil); !again.acpBridge {
+	if again := newDraft(back, nil); !again.acpBridge.Peek() {
 		t.Errorf("a sandbox given an ACP Bridge shows %+v", again)
 	}
 	// It is the sandbox's with or without Host Tools.
@@ -1959,20 +1991,22 @@ func TestACPBridgeInTheSetup(t *testing.T) {
 func TestAllowedApplicationsInTheSetup(t *testing.T) {
 	cfg := gated("s1", "Research")
 	d := newDraft(cfg, nil)
-	if len(d.applications) != 0 {
-		t.Errorf("a new sandbox's form gives it applications: %+v", d.applications)
+	if len(d.applications.Peek()) != 0 {
+		t.Errorf("a new sandbox's form gives it applications: %+v", d.applications.Peek())
 	}
-	d.folderChoice, d.hostTools = "research", true
-	d.applications = []*applicationDraft{{name: "Blender.app"}, {name: "Xcode.app"}}
+	d.folderChoice.Set("research")
+	d.hostTools.Set(true)
+	d.addApplication("Blender.app")
+	d.addApplication("Xcode.app")
 	back, errs := d.config(cfg)
 	if want := (sandbox.HostTools{Enabled: true, Applications: []string{"Blender.app", "Xcode.app"}}); len(errs) != 0 || !reflect.DeepEqual(back.HostTools, want) || len(back.Validate()) != 0 {
 		t.Errorf("the form gives the sandbox %+v (%v, %v)", back.HostTools, errs, back.Validate())
 	}
-	if again := newDraft(back, nil); len(again.applications) != 2 || again.applications[0].name != "Blender.app" || again.applications[1].name != "Xcode.app" {
-		t.Errorf("a sandbox given two applications shows %+v", again.applications)
+	if again := newDraft(back, nil); len(again.applications.Peek()) != 2 || again.applications.Peek()[0].name.Peek() != "Blender.app" || again.applications.Peek()[1].name.Peek() != "Xcode.app" {
+		t.Errorf("a sandbox given two applications shows %+v", again.applications.Peek())
 	}
 	// Without Host Tools the sandbox has none of them.
-	d.hostTools = false
+	d.hostTools.Set(false)
 	if back, _ := d.config(cfg); !reflect.DeepEqual(back.HostTools, sandbox.HostTools{}) {
 		t.Errorf("without Host Tools the sandbox is given %+v", back.HostTools)
 	}
@@ -2012,17 +2046,17 @@ func TestAllowedApplicationsInTheSetup(t *testing.T) {
 	h.click("Add Allowed Application")
 	h.click("Add Allowed Application")
 	draft := h.d.view("s1").draft
-	if len(draft.applications) != 2 || draft.applications[0].name != "Blender.app" || draft.applications[1].name != "Preview Tools" {
-		t.Fatalf("two rows added hold %+v", draft.applications)
+	if apps := draft.applications.Peek(); len(apps) != 2 || apps[0].name.Peek() != "Blender.app" || apps[1].name.Peek() != "Preview Tools" {
+		t.Fatalf("two rows added hold %+v", apps)
 	}
 	h.choose("Allowed Application 2", []string{"Preview Tools", "Xcode.app"}, "Xcode.app")
-	if draft.applications[1].name != "Xcode.app" {
-		t.Fatalf("the second row holds %q, want Xcode.app", draft.applications[1].name)
+	if got := draft.applications.Peek()[1].name.Peek(); got != "Xcode.app" {
+		t.Fatalf("the second row holds %q, want Xcode.app", got)
 	}
 	// With every folder named, there is none to add.
 	h.click("Add Allowed Application")
-	if len(draft.applications) != 3 || draft.applications[2].name != "Preview Tools" {
-		t.Fatalf("a third row holds %+v", draft.applications)
+	if apps := draft.applications.Peek(); len(apps) != 3 || apps[2].name.Peek() != "Preview Tools" {
+		t.Fatalf("a third row holds %+v", apps)
 	}
 	if err := h.tt.Click("Add Allowed Application"); err == nil {
 		t.Error("with every folder named the Setup still adds a row")
@@ -2042,12 +2076,13 @@ func TestAllowedApplicationsInTheSetup(t *testing.T) {
 	h.backend.applications = []string{"Blender.app"}
 	h.backend.mu.Unlock()
 	h.d.applicationsAt = time.Time{}
+	h.d.maybeListApplications()
 	h.tt.Frame()
 	h.settle("the refreshed applications", func() bool {
-		return slices.Equal(h.d.applications, []string{"Blender.app"})
+		return slices.Equal(h.d.applications.Peek(), []string{"Blender.app"})
 	})
-	if draft.applications[0].name != "Xcode.app" || h.count("Allowed Application 1") == 0 {
-		t.Errorf("a row whose folder is gone holds %+v", draft.applications)
+	if draft.applications.Peek()[0].name.Peek() != "Xcode.app" || h.count("Allowed Application 1") == 0 {
+		t.Errorf("a row whose folder is gone holds %+v", draft.applications.Peek())
 	}
 }
 
@@ -2057,27 +2092,29 @@ func TestAllowedApplicationsInTheSetup(t *testing.T) {
 func TestASharedFolderInTheSetup(t *testing.T) {
 	cfg := gated("s1", "Research")
 	d := newDraft(cfg, nil)
-	if d.folderChoice != sharedFolderNone || d.sharedFolder() != "" {
-		t.Errorf("a new sandbox's form gives it the Shared Folder %q (%q)", d.sharedFolder(), d.folderChoice)
+	if d.folderChoice.Peek() != sharedFolderNone || d.sharedFolder() != "" {
+		t.Errorf("a new sandbox's form gives it the Shared Folder %q (%q)", d.sharedFolder(), d.folderChoice.Peek())
 	}
 	if back, errs := d.config(cfg); len(errs) != 0 || back.SharedFolder != "" {
 		t.Errorf("with none chosen the sandbox is given %q (%v)", back.SharedFolder, errs)
 	}
-	d.folderChoice, d.newFolder = sharedFolderNew, " research "
+	d.folderChoice.Set(sharedFolderNew)
+	d.newFolder.Set(" research ")
 	back, errs := d.config(cfg)
 	if len(errs) != 0 || back.SharedFolder != "research" {
 		t.Errorf("a new folder's name reads back as %q (%v)", back.SharedFolder, errs)
 	}
-	if again := newDraft(back, nil); again.folderChoice != "research" || again.newFolder != "" {
-		t.Errorf("a sandbox given a Shared Folder shows the choice %q", again.folderChoice)
+	if again := newDraft(back, nil); again.folderChoice.Peek() != "research" || again.newFolder.Peek() != "" {
+		t.Errorf("a sandbox given a Shared Folder shows the choice %q", again.folderChoice.Peek())
 	}
 	// A new folder with no name is not none: it is asked for.
-	d.newFolder = "  "
+	d.newFolder.Set("  ")
 	if _, errs := d.config(cfg); len(errs) != 1 || errs[0].Field != sandbox.FieldSharedFolder {
 		t.Errorf("a new folder with no name is read with the errors %v", errs)
 	}
 	// What a name typed earlier was is nothing once another is chosen.
-	d.folderChoice, d.newFolder = sharedFolderNone, "research"
+	d.folderChoice.Set(sharedFolderNone)
+	d.newFolder.Set("research")
 	if back, errs := d.config(cfg); len(errs) != 0 || back.SharedFolder != "" {
 		t.Errorf("with none chosen after a name was typed the sandbox is given %q (%v)", back.SharedFolder, errs)
 	}
@@ -2160,8 +2197,8 @@ func TestASharedFolderInTheSetup(t *testing.T) {
 	// Saved, the new folder is one of those there are: it is the choice,
 	// and no name is asked for.
 	h.tt.Frame()
-	if v.draft.folderChoice != "research" || v.draft.newFolder != "" || h.tt.HasText(newSharedFolderName) {
-		t.Errorf("after the new folder was saved the choice is %q, the name %q: %q", v.draft.folderChoice, v.draft.newFolder, h.tt.Texts())
+	if v.draft.folderChoice.Peek() != "research" || v.draft.newFolder.Peek() != "" || h.tt.HasText(newSharedFolderName) {
+		t.Errorf("after the new folder was saved the choice is %q, the name %q: %q", v.draft.folderChoice.Peek(), v.draft.newFolder.Peek(), h.tt.Texts())
 	}
 
 	// None: the sandbox is given no Shared Folder.
@@ -2228,7 +2265,7 @@ func TestSharedFolderPage(t *testing.T) {
 	first, second := gated("s1", "Research"), gated("s2", "Builds")
 	first.SharedFolder, second.SharedFolder = "research", "research"
 	h := newHarness(t, []sandbox.Config{first, second, gated("s3", "Alone")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.onDisk("old", "research")
 	// Each Shared Folder has a row in the sidebar, under the sandboxes'
 	// Cards, which stand as they were made whatever folder each is
@@ -2325,8 +2362,8 @@ func TestSharedFolderPage(t *testing.T) {
 	}
 	h.click("Delete")
 	h.settle("the folder to be gone", func() bool { return h.backend.wasRemoved() == "research old" && !slices.Contains(h.tt.Texts(), "old") })
-	if _, ok := sharedFolderOf(h.d.selected); ok || h.d.folderViews["old"] != nil {
-		t.Errorf("after its folder was deleted the page shows %q", h.d.selected)
+	if _, ok := sharedFolderOf(h.d.selected.Peek()); ok || h.d.folderViews["old"] != nil {
+		t.Errorf("after its folder was deleted the page shows %q", h.d.selected.Peek())
 	}
 }
 
@@ -2391,8 +2428,8 @@ func TestASandboxWhoseHomeIsNotDeletedIsKept(t *testing.T) {
 	h.settle("the refusal", func() bool {
 		return h.tt.HasText("Could not destroy sandbox: failed to delete Home: the VM is not available")
 	})
-	if len(h.d.configs) != 1 || h.d.configs[0].ID != "s1" || h.d.selected != "s1" {
-		t.Errorf("after a Home that could not be deleted the sandboxes are %+v, and %q is shown", h.d.configs, h.d.selected)
+	if len(h.d.configs) != 1 || h.d.configs[0].ID != "s1" || h.d.selected.Peek() != "s1" {
+		t.Errorf("after a Home that could not be deleted the sandboxes are %+v, and %q is shown", h.d.configs, h.d.selected.Peek())
 	}
 	if got := strings.Join(h.backend.done(0), ", "); got != "stop s1, remove-home s1" {
 		t.Errorf("the backend was asked to %s: nothing is saved of a sandbox that is kept", got)
@@ -2420,6 +2457,7 @@ func TestASandboxWhoseHomeIsNotDeletedIsKept(t *testing.T) {
 	// A sandbox that is starting is not destroyed under its start.
 	h = newHarness(t, []sandbox.Config{gated("s2", "Builds")})
 	h.d.view("s2").busy = true
+	h.d.touch()
 	h.d.destroy("s2")
 	h.tt.Frame()
 	if len(h.backend.done(0)) != 0 || len(h.d.configs) != 1 {
@@ -2452,8 +2490,8 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 		{Name: "en0", AnyExitAddress: true},
 	}
 	d := newDraft(cfg, nil)
-	if len(d.interfaces) != 2 || d.interfaces[0].exits != "203.0.113.7, 198.51.100.9" || d.interfaces[0].expect != expectListed || d.interfaces[1].expect != expectAny {
-		t.Fatalf("the rows are %+v, %+v", d.interfaces[0], d.interfaces[1])
+	if ifcs := d.interfaces.Peek(); len(ifcs) != 2 || ifcs[0].exits.Peek() != "203.0.113.7, 198.51.100.9" || ifcs[0].expect.Peek() != expectListed || ifcs[1].expect.Peek() != expectAny {
+		t.Fatalf("the rows are %+v, %+v", ifcs[0], ifcs[1])
 	}
 	back, errs := d.config(cfg)
 	if len(errs) != 0 || len(back.AllowedInterfaces) != 2 || back.AllowedInterfaces[0].Name != "utun4" || len(back.AllowedInterfaces[0].ExpectedExitAddresses) != 2 || !back.AllowedInterfaces[1].AnyExitAddress {
@@ -2467,7 +2505,7 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 		{Name: "en0", AnyExitAddress: true},
 	}
 	rows := newDraft(three, nil)
-	if got := rows.interfaces[0].expect + "|" + rows.interfaces[1].expect + "|" + rows.interfaces[2].expect; got != "Any non-physical|Listed addresses|Any exit address" {
+	if got := rows.interfaces.Peek()[0].expect.Peek() + "|" + rows.interfaces.Peek()[1].expect.Peek() + "|" + rows.interfaces.Peek()[2].expect.Peek(); got != "Any non-physical|Listed addresses|Any exit address" {
 		t.Fatalf("the rows expect %s", got)
 	}
 	if back, errs := rows.config(three); len(errs) != 0 || !reflect.DeepEqual(back.AllowedInterfaces, three.AllowedInterfaces) || len(back.Validate()) != 0 {
@@ -2476,19 +2514,19 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	// What was typed as addresses is kept in the row while it expects
 	// something else, and is no part of the config then: a row never
 	// says two things.
-	rows.interfaces[1].expect = expectAnyButPhysical
+	rows.interfaces.Peek()[1].expect.Set(expectAnyButPhysical)
 	if back, _ := rows.config(three); len(back.AllowedInterfaces[1].ExpectedExitAddresses) != 0 || !back.AllowedInterfaces[1].AnyExitAddressButPhysical || back.AllowedInterfaces[1].AnyExitAddress || len(back.Validate()) != 0 {
 		t.Errorf("a row with addresses typed that expects any but physical reads as %+v (%v)", back.AllowedInterfaces[1], back.Validate())
 	}
-	rows.interfaces[1].expect = expectListed
+	rows.interfaces.Peek()[1].expect.Set(expectListed)
 	if back, _ := rows.config(three); len(back.AllowedInterfaces[1].ExpectedExitAddresses) != 1 || back.AllowedInterfaces[1].AnyExitAddressButPhysical {
 		t.Errorf("chosen back, the row reads as %+v", back.AllowedInterfaces[1])
 	}
 	// A new sandbox has one row to type in, which is no Interface until
 	// something is typed.
 	fresh := newDraft(sandbox.NewConfig("s9", "Fresh"), nil)
-	if len(fresh.interfaces) != 1 {
-		t.Fatalf("a new sandbox's form has %d rows", len(fresh.interfaces))
+	if len(fresh.interfaces.Peek()) != 1 {
+		t.Fatalf("a new sandbox's form has %d rows", len(fresh.interfaces.Peek()))
 	}
 	if back, _ := fresh.config(sandbox.NewConfig("s9", "Fresh")); len(back.AllowedInterfaces) != 0 {
 		t.Errorf("an empty row was read as the Interface %+v", back.AllowedInterfaces)
@@ -2522,28 +2560,28 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	// A row is added, which holds nothing until a way out is chosen for
 	// it among this Mac's.
 	h.click("Add Interface")
-	if len(v.draft.interfaces) != 3 || v.draft.interfaces[2].name != "" || h.count(chooseInterface) != 1 {
-		t.Fatalf("after a row was added there are %d rows: %q", len(v.draft.interfaces), h.tt.Texts())
+	if ifcs := v.draft.interfaces.Peek(); len(ifcs) != 3 || ifcs[2].name.Peek() != "" || h.count(chooseInterface) != 1 {
+		t.Fatalf("after a row was added there are %d rows: %q", len(ifcs), h.tt.Texts())
 	}
 	h.choose("Interface 3", ifaceChoices, ifaceUSB)
-	if got := v.draft.interfaces[2].name; got != "en7" {
+	if got := v.draft.interfaces.Peek()[2].name.Peek(); got != "en7" {
 		t.Fatalf("after %q was chosen the row names %q", ifaceUSB, got)
 	}
 	h.replace("Expected exit addresses for Interface 3", "192.168.1.77")
 	saves := h.backend.saveCount()
 	// It is moved up twice: it keeps what was typed in it, and is the
 	// most preferred.
-	added := v.draft.interfaces[2]
+	added := v.draft.interfaces.Peek()[2]
 	h.click("Move Interface 3 up")
 	h.click("Move Interface 2 up")
 	order := func() string {
 		var names []string
-		for _, row := range v.draft.interfaces {
-			names = append(names, row.name)
+		for _, row := range v.draft.interfaces.Peek() {
+			names = append(names, row.name.Peek())
 		}
 		return strings.Join(names, " ")
 	}
-	if order() != "en7 utun4 en0" || v.draft.interfaces[0] != added || added.exits != "192.168.1.77" {
+	if order() != "en7 utun4 en0" || v.draft.interfaces.Peek()[0] != added || added.exits.Peek() != "192.168.1.77" {
 		t.Fatalf("after moving the new row up twice the rows are %q; the row holds %+v", order(), added)
 	}
 	// An address that is not public is an error on the field, and nothing
@@ -2575,13 +2613,13 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	choose := func(row int, expect string) {
 		t.Helper()
 		h.choose("Expected exit address for Interface "+strconv.Itoa(row), expectations, expect)
-		if got := v.draft.interfaces[row-1].expect; got != expect {
+		if got := v.draft.interfaces.Peek()[row-1].expect.Peek(); got != expect {
 			t.Fatalf("after choosing %q, way out %d expects %q", expect, row, got)
 		}
 	}
 	choose(1, expectAnyButPhysical)
-	if _, asked := h.tt.Find("Expected exit addresses for Interface 1"); asked || v.draft.interfaces[0].exits != "203.0.113.50" {
-		t.Errorf("a row that expects any but physical asks for addresses, or lost them: %q; %q", v.draft.interfaces[0].exits, h.tt.Texts())
+	if _, asked := h.tt.Find("Expected exit addresses for Interface 1"); asked || v.draft.interfaces.Peek()[0].exits.Peek() != "203.0.113.50" {
+		t.Errorf("a row that expects any but physical asks for addresses, or lost them: %q; %q", v.draft.interfaces.Peek()[0].exits.Peek(), h.tt.Texts())
 	}
 	h.click("Save")
 	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+2 })
@@ -2618,7 +2656,7 @@ func TestAnInterfaceIsChosenByWhatTheSystemCallsIt(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{sandbox.NewConfig("s1", "Fresh")})
 	v := h.d.view("s1")
 	saves := h.backend.saveCount()
-	if h.count(chooseInterface) != 1 || len(v.draft.interfaces) != 1 {
+	if h.count(chooseInterface) != 1 || len(v.draft.interfaces.Peek()) != 1 {
 		t.Fatalf("a new sandbox's form shows %q", h.tt.Texts())
 	}
 	h.click("Save")
@@ -2635,7 +2673,7 @@ func TestAnInterfaceIsChosenByWhatTheSystemCallsIt(t *testing.T) {
 	h.tt.Key(0, ui.KeyEscape)
 	h.tt.Frame()
 	h.choose("Interface 1", ifaceChoices, ifaceWiFi)
-	if got := v.draft.interfaces[0].name; got != "en0" || h.count(chooseInterface) != 0 {
+	if got := v.draft.interfaces.Peek()[0].name.Peek(); got != "en0" || h.count(chooseInterface) != 0 {
 		t.Fatalf("after %q was chosen the row names %q: %q", ifaceWiFi, got, h.tt.Texts())
 	}
 	h.choose("Expected exit address for Interface 1", expectations, expectAny)
@@ -2662,7 +2700,7 @@ func TestTheCardSaysTheGatesFacts(t *testing.T) {
 	gate := gated("s1", "Research")
 	gate.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{gate, gated("s2", "Idle"), gated("s3", "Broken")}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	if facts := h.facts("Research"); facts != "State|STOPPED" {
 		t.Errorf("a stopped sandbox's Card says %s", facts)
 	}
@@ -2684,7 +2722,7 @@ func TestTheCardSaysTheGatesFacts(t *testing.T) {
 	h.rest("Research")
 	card, _ := h.tt.Find("Research")
 	fact, shown := h.tt.Find("Probe latency")
-	if !shown || fact.X < h.d.sidebarWidth || fact.Y < card.Y-20 || fact.Y > card.Y+200 {
+	if !shown || fact.X < h.d.sidebarWidth.Peek() || fact.Y < card.Y-20 || fact.Y > card.Y+200 {
 		t.Errorf("the Card is at %+v and its facts at %+v", card, fact)
 	}
 	h.park()
@@ -2708,7 +2746,7 @@ func TestForgedWorkstationStatusWritesNoWordsToTheWindow(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	v := h.d.view("s1")
 	v.running = cfg
 	h.runs("s1")
@@ -2840,7 +2878,7 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: "utun9", AnyExitAddressButPhysical: true}}
 	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Scraper")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	shown := func(status sandbox.Status, gate sandbox.GateTelemetry) string {
 		t.Helper()
 		gate.Interface, gate.InterfaceChange = "utun9", 1
@@ -2875,7 +2913,7 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 	// header keeps its controls, and the Card says every fact inside the
 	// window.
 	const width, height = 900, 600
-	h.tt.SetSize(width, height)
+	h.tt.Resize(width, height)
 	h.d.view("s1").running = cfg
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "2026-11-18T01:33:01Z"}})
 	for _, what := range []string{"locked", "open"} {
@@ -2901,7 +2939,7 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 		}
 		h.park()
 	}
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 
 	// A mismatch names the address, which is this Mac's
 	// physical exit address.
@@ -2922,7 +2960,7 @@ func TestThisMacsPhysicalExitAddressIsExpected(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: "en0", PhysicalExitAddress: true}}
 	rows := newDraft(cfg, nil)
-	if got := rows.interfaces[0].expect; got != expectPhysical {
+	if got := rows.interfaces.Peek()[0].expect.Peek(); got != expectPhysical {
 		t.Fatalf("a way out that expects this Mac's physical exit address shows %q", got)
 	}
 	back, errs := rows.config(cfg)
@@ -2975,14 +3013,14 @@ func TestARowOfTheAllowedInterfacesFitsTheSmallestWindow(t *testing.T) {
 	}
 	for _, size := range [][2]int{{width, height}, {1280, 860}} {
 		h := newHarness(t, []sandbox.Config{cfg})
-		h.tt.SetSize(size[0], size[1])
+		h.tt.Resize(float32(size[0]), float32(size[1]))
 		inside := func(what string) ui.Rect {
 			t.Helper()
 			box, ok := h.tt.Find(what)
 			if !ok {
 				t.Fatalf("at %dx%d the form does not show %q: %q", size[0], size[1], what, h.tt.Texts())
 			}
-			if box.X < h.d.sidebarWidth || box.X+box.W > float32(size[0]) || box.W <= 0 || box.H <= 0 {
+			if box.X < h.d.sidebarWidth.Peek() || box.X+box.W > float32(size[0]) || box.W <= 0 || box.H <= 0 {
 				t.Errorf("at %dx%d %q is at %+v, not inside the form", size[0], size[1], what, box)
 			}
 			return box
@@ -3168,12 +3206,12 @@ func TestCheckStartsAgainWhatTheSetupChanged(t *testing.T) {
 // which gives it the keyboard.
 func (h *harness) terminalAt(pane int) {
 	h.t.Helper()
-	cfg := h.d.config(h.d.selected)
+	cfg := h.d.config(h.d.selected.Peek())
 	at, ok := h.tt.Find(paneName(pane) + " of " + cfg.Name)
 	if !ok {
 		h.t.Fatalf("no %s in the window: %q", paneName(pane), h.tt.Texts())
 	}
-	h.tt.ClickAt(at.X+at.W/2, at.Y+at.H/2+stripHeight/2)
+	h.tt.ClickAt(ui.Point{X: at.X+at.W/2, Y: at.Y+at.H/2+stripHeight/2})
 	h.tt.Frame()
 }
 
@@ -3187,7 +3225,7 @@ func (h *harness) terminalAt(pane int) {
 // another.
 func TestPanes(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.runs("s1")
 	v := h.d.view("s1")
 	box := func(pane int) ui.Rect {
@@ -3228,7 +3266,7 @@ func TestPanes(t *testing.T) {
 	// One Pane fills the page, and is not to be closed: a running
 	// sandbox has one.
 	first := h.connOf("s1", 0)
-	if one := box(0); one.X > h.d.sidebarWidth+8 || one.X+one.W < 1279 || one.Y+one.H < 899 || has("Close Pane 1") {
+	if one := box(0); one.X > h.d.sidebarWidth.Peek()+8 || one.X+one.W < 1279 || one.Y+one.H < 899 || has("Close Pane 1") {
 		t.Fatalf("the first Pane is at %+v: %q", one, h.tt.Texts())
 	}
 	typed(0, "one")
@@ -3279,8 +3317,7 @@ func TestPanes(t *testing.T) {
 	if lower := box(0); !near(lower.H, one.H+120) || !near(box(1).H, under.H-120) || box(2) != three || box(3) != four {
 		t.Fatalf("after the divider under Pane 1 was dragged down by 120 the Panes are at %+v, %+v, %+v and %+v", lower, box(1), box(2), box(3))
 	}
-	h.tt.ClickAt(lineX, lineY+120)
-	h.tt.ClickAt(lineX, lineY+120)
+	h.doubleClickAt(lineX, lineY+120)
 	h.tt.Frame()
 	h.tt.Frame()
 	if box(0) != one || box(1) != under {
@@ -3353,7 +3390,7 @@ func TestPanes(t *testing.T) {
 		if !ok {
 			t.Fatalf("with four Panes side by side there is no %s: %q", beside(i), h.tt.Texts())
 		}
-		h.tt.ClickAt(at.X+at.W/2, at.Y+at.H/2)
+		h.tt.ClickAt(ui.Point{X: at.X+at.W/2, Y: at.Y+at.H/2})
 		h.settle("a frame", func() bool { return true })
 	}
 	if len(v.panes) != 4 || len(h.backend.opened()) != opened+2 {
@@ -3380,7 +3417,7 @@ func TestPanes(t *testing.T) {
 			if !ok {
 				t.Fatalf("with sixteen Panes there is no %s", label)
 			}
-			h.tt.ClickAt(at.X+at.W/2, at.Y+at.H/2)
+			h.tt.ClickAt(ui.Point{X: at.X+at.W/2, Y: at.Y+at.H/2})
 			h.settle("a frame", func() bool { return true })
 		}
 	}
@@ -3401,7 +3438,7 @@ func TestPanes(t *testing.T) {
 	if has("Close Pane 1") || len(v.sessions) != 1 {
 		t.Errorf("with one Pane left the window shows %q, and the sandbox holds %d sessions", h.tt.Texts(), len(v.sessions))
 	}
-	if only := box(0); only.X > h.d.sidebarWidth+8 || only.X+only.W < 1279 || only.Y+only.H < 899 {
+	if only := box(0); only.X > h.d.sidebarWidth.Peek()+8 || only.X+only.W < 1279 || only.Y+only.H < 899 {
 		t.Errorf("the one Pane left is at %+v, not all of the page", only)
 	}
 
@@ -3498,12 +3535,12 @@ func (h *harness) drag(from, to string) {
 		h.t.Fatalf("dragging %q onto %q: the window shows %q", from, to, h.tt.Texts())
 	}
 	fromX, fromY, toX, toY := a.X+a.W/2, a.Y+a.H/2, b.X+b.W/2, b.Y+b.H/2
-	h.tt.Press(fromX, fromY)
+	h.tt.Press(ui.Point{X: fromX, Y: fromY}, 0)
 	for _, f := range []float32{0.2, 0.5, 0.8, 1} {
-		h.tt.Move(fromX+(toX-fromX)*f, fromY+(toY-fromY)*f)
+		h.tt.MoveTo(ui.Point{X: fromX+(toX-fromX)*f, Y: fromY+(toY-fromY)*f})
 		h.tt.Frame()
 	}
-	h.tt.Release(toX, toY)
+	h.tt.Release(ui.Point{X: toX, Y: toY})
 	h.settle("the drop", func() bool { return true })
 }
 
@@ -3515,7 +3552,7 @@ func (h *harness) drag(from, to string) {
 // session goes on behind its glyph, which shows it again.
 func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.runs("s1")
 	v := h.d.view("s1")
 	glyph := func(label string) ui.Rect {
@@ -3695,7 +3732,7 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 // on that screen.
 func TestAHiddenSessionAsksThroughItsGlyph(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.runs("s1")
 	v := h.d.view("s1")
 	hidden := func(agent string) *fakeConn {
@@ -3786,7 +3823,7 @@ func TestAHiddenSessionAsksThroughItsGlyph(t *testing.T) {
 // the sandbox does not hold marks nothing.
 func TestARaisedHandMarksItsSession(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research"), gated("s2", "Scraper")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.runs("s1", "s2")
 	v := h.d.view("s1")
 	agent := h.connOf("s1", 0)
@@ -3872,7 +3909,7 @@ func (h *harness) needs(id string) string {
 // notification said.
 func TestASessionThatRingsMarksItsSandbox(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research"), gated("s2", "Scraper")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.runs("s1", "s2")
 	v := h.d.view("s1")
 	shell, screen := h.connOf("s1", 0), v.panes[0].session.term
@@ -3993,6 +4030,7 @@ func TestNamesTellSandboxesApart(t *testing.T) {
 
 	// A new sandbox and a clone take names nobody has.
 	h.d.configs[0].Name = "Sandbox 3"
+	h.d.touch()
 	h.d.create()
 	h.d.clone("s2")
 	h.d.clone("s2")
@@ -4010,7 +4048,7 @@ func TestNamesTellSandboxesApart(t *testing.T) {
 // or that its sandbox's stop ended, marks nothing.
 func TestASessionThatEndsMarksItsSandbox(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research"), gated("s2", "Scraper")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.runs("s1", "s2")
 	v := h.d.view("s1")
 	// another opens a second Pane, whose shell the test then ends.
@@ -4094,7 +4132,18 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 		"Text": true, "Snapshot": true, "History": true, "Title": true, "Dir": true,
 		"NewMirror": true, "SearchStatus": true, "HoveredLink": true,
 	}
-	forbidden := map[string]bool{"ClipboardRead": true, "OnClipboardRequest": true, "OnCopy": true, "OnSearch": true}
+	forbidden := map[string]bool{"ClipboardRead": true, "OnClipboardRequest": true, "OnCopy": true, "OnSearch": true, "OnHoverLink": true}
+	isClipboardText := func(sel *ast.SelectorExpr, args []ast.Expr) bool {
+		if sel.Sel.Name != "Text" || len(args) != 0 {
+			return false
+		}
+		call, ok := sel.X.(*ast.CallExpr)
+		if !ok || len(call.Args) != 0 {
+			return false
+		}
+		csel, ok := call.Fun.(*ast.SelectorExpr)
+		return ok && csel.Sel.Name == "Clipboard"
+	}
 	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -4127,7 +4176,7 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 				if x, ok := sel.X.(*ast.Ident); ok && x.Name == "terminal" && sel.Sel.Name == "View" {
 					shows++
 				}
-				if sel.Sel.Name == "Search" || reads[sel.Sel.Name] && len(n.Args) == 0 {
+				if sel.Sel.Name == "Search" || reads[sel.Sel.Name] && len(n.Args) == 0 && !isClipboardText(sel, n.Args) {
 					t.Errorf("%s calls %s(): the dashboard reads what a Terminal Session printed", name, sel.Sel.Name)
 				}
 			case *ast.AssignStmt:
@@ -4197,7 +4246,7 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Plain")}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	v := h.d.view("s1")
@@ -4212,7 +4261,7 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	printed := 0
 	prints := func(pane int, address string) {
 		t.Helper()
-		id := h.d.selected
+		id := h.d.selected.Peek()
 		screen := h.d.view(id).panes[pane].session.term
 		// Each link's words are its own, so that the one before is seen
 		// to be gone.
@@ -4225,11 +4274,11 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	}
 	click := func(mods ui.Modifiers, pane int) {
 		t.Helper()
-		at, ok := h.tt.Find(paneName(pane) + " of " + h.d.config(h.d.selected).Name)
+		at, ok := h.tt.Find(paneName(pane) + " of " + h.d.config(h.d.selected.Peek()).Name)
 		if !ok {
 			t.Fatalf("no %s in the window: %q", paneName(pane), h.tt.Texts())
 		}
-		h.tt.ClickAtWith(mods, at.X+at.W/2, at.Y+stripHeight+40)
+		h.clickAtWith(mods, at.X+at.W/2, at.Y+stripHeight+40)
 		h.tt.Frame()
 	}
 	// nowhereElse is that no text of the window but the Address Bar's
@@ -4272,7 +4321,7 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	// keyboard stays where it was: in the terminal.
 	click(ui.Super, 0)
 	h.settle("the link to open in a Pane beside", func() bool {
-		return len(v.panes) == 2 && v.panes[1].viewport != nil && v.panes[1].viewport.address == link && v.panes[1].viewport.bitmap != nil
+		return len(v.panes) == 2 && v.panes[1].viewport != nil && v.panes[1].viewport.address.Peek() == link && v.panes[1].viewport.bitmap.Peek() != nil
 	})
 	vp := v.panes[1].viewport
 	if got := h.backend.linksOpened(); len(got) != 1 || got[0] != "s1 "+link {
@@ -4300,7 +4349,7 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	prints(0, next)
 	click(ui.Super, 0)
 	h.settle("the next link to open in the Pane that shows the browser", func() bool {
-		return len(h.backend.linksOpened()) == 2 && vp.tab == "link2" && vp.address == next
+		return len(h.backend.linksOpened()) == 2 && vp.tab == "link2" && vp.address.Peek() == next
 	})
 	if len(v.panes) != 2 || v.panes[1].viewport != vp {
 		t.Fatalf("a second link made %d Panes", len(v.panes))
@@ -4358,7 +4407,7 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	prints(0, link)
 	click(ui.Super, 0)
 	h.settle("the link to open in a Pane below", func() bool {
-		return len(v.panes) == 3 && v.panes[1].viewport != nil && v.panes[1].viewport.address == link
+		return len(v.panes) == 3 && v.panes[1].viewport != nil && v.panes[1].viewport.address.Peek() == link
 	})
 	one, _ = h.tt.Find("Pane 1 of Research")
 	under, _ := h.tt.Find("Pane 2 of Research")
@@ -4387,7 +4436,7 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	thisMac()
 
 	// A sandbox without a browser: its link goes to the clipboard too.
-	h.d.selected = "s2"
+	h.d.selected.Set("s2")
 	h.runs("s2")
 	h.settle("the other sandbox's shell", func() bool { return h.d.view("s2").panes[0].session != nil })
 	h.tt.SetClipboard("")
@@ -4451,7 +4500,7 @@ func (h *harness) order(texts ...string) string {
 // does not change as Cards move.
 func TestCardsThatNeedYouComeFirst(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Alpha"), gated("s2", "Bravo"), gated("s3", "Charlie")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.runs("s1", "s2", "s3")
 	if got := h.order("Alpha", "Bravo", "Charlie"); got != "Alpha Bravo Charlie" || h.marks() != 0 {
 		t.Fatalf("with nothing to say the Cards are %q, with %d marks", got, h.marks())
@@ -4469,7 +4518,7 @@ func TestCardsThatNeedYouComeFirst(t *testing.T) {
 	mark, marked := h.tt.Find(attentionLabel)
 	next, _ := h.tt.Find("Alpha")
 	level := func(box ui.Rect) bool { return box.Y < name.Y+name.H && box.Y+box.H > name.Y && box.Y+box.H <= next.Y }
-	if !stated || !marked || h.marks() != 1 || !level(mark) || !level(state) || name.X+name.W > mark.X || mark.X+mark.W > state.X || state.X+state.W > h.d.sidebarWidth {
+	if !stated || !marked || h.marks() != 1 || !level(mark) || !level(state) || name.X+name.W > mark.X || mark.X+mark.W > state.X || state.X+state.W > h.d.sidebarWidth.Peek() {
 		t.Fatalf("Charlie's Card: its name at %+v, the mark at %+v, its state at %+v, the next Card at %+v: %q", name, mark, state, next, h.tt.Texts())
 	}
 	if facts := h.facts("Charlie"); !strings.Contains(facts, "State|GATE LOCKED [Exit Address Mismatch]") || strings.Contains(facts, "Needs attention|Gate locked") {
@@ -4479,8 +4528,8 @@ func TestCardsThatNeedYouComeFirst(t *testing.T) {
 		t.Errorf("the Card of a sandbox that does not need its user says %s", facts)
 	}
 	// The page still shows the sandbox it showed.
-	if _, ok := h.tt.Find("Pane 1 of Alpha"); h.d.selected != "s1" || !ok {
-		t.Errorf("the page shows %q after a Card moved", h.d.selected)
+	if _, ok := h.tt.Find("Pane 1 of Alpha"); h.d.selected.Peek() != "s1" || !ok {
+		t.Errorf("the page shows %q after a Card moved", h.d.selected.Peek())
 	}
 
 	// A session of Bravo's rings while Alpha is shown: Bravo's Card joins
@@ -4501,7 +4550,7 @@ func TestCardsThatNeedYouComeFirst(t *testing.T) {
 	// Clicking Bravo's Card shows Bravo, where the session is in sight:
 	// its Card goes back to its place.
 	h.click("Bravo")
-	h.settle("Bravo's page", func() bool { _, ok := h.tt.Find("Pane 1 of Bravo"); return h.d.selected == "s2" && ok })
+	h.settle("Bravo's page", func() bool { _, ok := h.tt.Find("Pane 1 of Bravo"); return h.d.selected.Peek() == "s2" && ok })
 	h.park()
 	if got := h.order("Alpha", "Bravo", "Charlie"); got != "Charlie Alpha Bravo" || h.marks() != 1 {
 		t.Errorf("after Bravo was looked at the Cards are %q, with %d marks", got, h.marks())
@@ -4540,7 +4589,7 @@ func TestTheSidebarListsTheSandboxesAndThenTheSharedFolders(t *testing.T) {
 	alpha, bravo, charlie, delta := gated("s1", "Alpha"), gated("s2", "Bravo"), gated("s3", "Charlie"), gated("s4", "Delta")
 	bravo.SharedFolder, charlie.SharedFolder, delta.SharedFolder = "research", "research", "docs"
 	h := newHarness(t, []sandbox.Config{alpha, bravo, charlie, delta})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.onDisk("old")
 	rows := []string{sidebarSandboxes, "Alpha", "Bravo", "Charlie", "Delta", sidebarSharedFolders, "docs", "old", "research"}
 	if got := h.order(rows...); got != strings.Join(rows, " ") {
@@ -4578,8 +4627,8 @@ func TestTheSidebarListsTheSandboxesAndThenTheSharedFolders(t *testing.T) {
 	for i, want := range []string{"s2", "s4", sharedFolderKey("docs"), sharedFolderKey("old"), sharedFolderKey("research"), sharedFolderKey("research")} {
 		h.tt.Key(0, ui.KeyDown)
 		h.tt.Frame()
-		if h.d.selected != want {
-			t.Fatalf("Down, %d times: %q is chosen, want %q", i+1, h.d.selected, want)
+		if h.d.selected.Peek() != want {
+			t.Fatalf("Down, %d times: %q is chosen, want %q", i+1, h.d.selected.Peek(), want)
 		}
 	}
 
@@ -4587,6 +4636,7 @@ func TestTheSidebarListsTheSandboxesAndThenTheSharedFolders(t *testing.T) {
 	// the folders' rows follow what the sandboxes are given.
 	h.d.configs[1].SharedFolder = "docs"
 	h.d.configs[2].SharedFolder = ""
+	h.d.touch()
 	h.tt.Frame()
 	again := []string{sidebarSandboxes, "Charlie", "Alpha", "Bravo", "Delta", sidebarSharedFolders, "docs", "old"}
 	if got := h.order(again...); got != strings.Join(again, " ") || h.tt.HasText("research") {
@@ -4599,7 +4649,7 @@ func TestTheSidebarListsTheSandboxesAndThenTheSharedFolders(t *testing.T) {
 // with it, and both choose what the page shows.
 func TestCardsKeepTheSidebarsKeys(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Alpha"), gated("s2", "Bravo"), gated("s3", "Charlie")})
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.onDisk("research")
 	h.d.Apply(sandbox.Update{SandboxID: "s3", Status: &sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockNoInterface}})
 	h.settle("the Shared Folder", func() bool { return h.tt.HasText("research") })
@@ -4608,8 +4658,8 @@ func TestCardsKeepTheSidebarsKeys(t *testing.T) {
 	}
 
 	h.click("Alpha")
-	if h.d.selected != "s1" {
-		t.Fatalf("a click on a Card chose %q", h.d.selected)
+	if h.d.selected.Peek() != "s1" {
+		t.Fatalf("a click on a Card chose %q", h.d.selected.Peek())
 	}
 	for _, step := range []struct {
 		key  ui.Key
@@ -4619,26 +4669,26 @@ func TestCardsKeepTheSidebarsKeys(t *testing.T) {
 	} {
 		h.tt.Key(0, step.key)
 		h.tt.Frame()
-		if h.d.selected != step.want {
-			t.Fatalf("an arrow chose %q, want %q", h.d.selected, step.want)
+		if h.d.selected.Peek() != step.want {
+			t.Fatalf("an arrow chose %q, want %q", h.d.selected.Peek(), step.want)
 		}
 	}
 	// A Card is chosen by a click on its mark and on the glyph of its
 	// state too.
 	h.click("Alpha")
 	h.click("GATE LOCKED [No Interface]")
-	if h.d.selected != "s3" {
-		t.Errorf("a click on the glyph of a Card's state chose %q", h.d.selected)
+	if h.d.selected.Peek() != "s3" {
+		t.Errorf("a click on the glyph of a Card's state chose %q", h.d.selected.Peek())
 	}
 	h.click("Alpha")
 	h.click(attentionLabel)
-	if h.d.selected != "s3" {
-		t.Errorf("a click on a Card's Attention mark chose %q", h.d.selected)
+	if h.d.selected.Peek() != "s3" {
+		t.Errorf("a click on a Card's Attention mark chose %q", h.d.selected.Peek())
 	}
-	h.tt.TypeKey(0, ui.KeyB, "b")
+	h.typeKey(0, ui.KeyB, "b")
 	h.tt.Frame()
-	if h.d.selected != "s2" {
-		t.Errorf("typing b chose %q, want Bravo", h.d.selected)
+	if h.d.selected.Peek() != "s2" {
+		t.Errorf("typing b chose %q, want Bravo", h.d.selected.Peek())
 	}
 }
 
@@ -4652,7 +4702,7 @@ func TestTheWindowAtItsSmallest(t *testing.T) {
 	cfg := gated("s1", "A sandbox with quite a long name")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Scraper")}, browser)
-	h.tt.SetSize(width, height)
+	h.tt.Resize(width, height)
 	v := h.d.view("s1")
 	v.running = cfg
 	h.runs("s1")
@@ -4716,22 +4766,22 @@ func TestTheWindowAtItsSmallest(t *testing.T) {
 // gate is locked while its Hold lasts says so, in the app's own words.
 func TestAHoldInTheSetup(t *testing.T) {
 	fresh := gated("s1", "Research")
-	if !fresh.Gate.Hold || !newDraft(fresh, nil).hold {
+	if !fresh.Gate.Hold || !newDraft(fresh, nil).hold.Peek() {
 		t.Error("a new sandbox's gate keeps no Hold, or its form shows none")
 	}
 	// A sandbox that was saved without a Hold keeps none until asked.
 	cfg := fresh
 	cfg.Gate.Hold = false
 	d := newDraft(cfg, nil)
-	if d.hold {
+	if d.hold.Peek() {
 		t.Error("the form of a sandbox that was saved without a Hold shows one")
 	}
-	d.hold = true
+	d.hold.Set(true)
 	back, errs := d.config(cfg)
 	if len(errs) != 0 || !back.Gate.Hold || len(back.Validate()) != 0 {
 		t.Fatalf("a form with a Hold makes %+v (%v, %v)", back.Gate, errs, back.Validate())
 	}
-	if again := newDraft(back, nil); !again.hold {
+	if again := newDraft(back, nil); !again.hold.Peek() {
 		t.Error("a sandbox whose gate keeps a Hold shows none")
 	}
 
@@ -4790,14 +4840,14 @@ func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	h.d.view("s1").running = cfg
 	h.runs("s1")
 	h.ready("s1", browser)
 	vp := h.showBrowser(0)
-	h.settle("the first frame", func() bool { return vp.bitmap != nil && vp.stream != nil })
+	h.settle("the first frame", func() bool { return vp.bitmap.Peek() != nil && vp.stream != nil })
 	stream := h.backend.opens()[0]
 	// since waits until the stream got n inputs after its first from,
 	// and gives them.
@@ -4813,7 +4863,7 @@ func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
 		t.Fatalf("no viewport in the window: %q", h.tt.Texts())
 	}
 	x, y := box.X+box.W/3, box.Y+box.H/4
-	h.tt.ClickAt(x, y)
+	h.tt.ClickAt(ui.Point{X: x, Y: y})
 	h.settle("the click to reach the stream", func() bool { return count() >= 2 })
 	if active, _ := h.tt.TextInputActive(); !active {
 		t.Fatal("with the keyboard, the frames take no text: the window types none into them")
@@ -4828,7 +4878,7 @@ func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
 	typed := "the quick brown fox jumps over the lazy dog, " + strings.Repeat("again and ", 20)
 	var want []string
 	for _, r := range typed {
-		h.tt.TypeKey(0, ui.KeyA, string(r))
+		h.typeKey(0, ui.KeyA, string(r))
 		want = append(want, "text "+string(r))
 	}
 	if got := since("what was typed to reach the stream", from, len(want)); !slices.Equal(got, want) {
@@ -4864,14 +4914,14 @@ func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
 	// The keys: a mouse's side buttons and a swipe come as Back and
 	// Forward, and Command with a bracket is the keyboard's. Each goes
 	// once, on its press. A bracket alone types.
-	h.tt.ClickAt(x, y)
+	h.tt.ClickAt(ui.Point{X: x, Y: y})
 	h.settle("the click to reach the stream", func() bool { return count() >= from+4 })
 	from = count()
 	h.tt.Key(0, ui.KeyBack)
 	h.tt.Key(0, ui.KeyForward)
 	h.tt.Key(ui.Super, ui.KeyBracketLeft)
 	h.tt.Key(ui.Super, ui.KeyBracketRight)
-	h.tt.TypeKey(0, ui.KeyBracketLeft, "[")
+	h.typeKey(0, ui.KeyBracketLeft, "[")
 	want = []string{"back", "forward", "back", "forward", "text ["}
 	if got := since("the keys of a history to reach the stream", from, len(want)); !slices.Equal(got, want) {
 		t.Fatalf("the keys of a history reached the stream as %q, want %q", got, want)
@@ -4882,11 +4932,11 @@ func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
 	h.replace(address1, "example.org/docs")
 	h.tt.Key(0, ui.KeyEnter)
 	h.settle("the address to reach the stream", func() bool { return stream.sawInput("navigate https://example.org/docs") })
-	if vp.address != "https://example.org/docs" {
-		t.Fatalf("once sent, the Address Bar holds %q", vp.address)
+	if vp.address.Peek() != "https://example.org/docs" {
+		t.Fatalf("once sent, the Address Bar holds %q", vp.address.Peek())
 	}
 	h.click(back1)
-	h.settle("the Address Bar to hold what the browser lists", func() bool { return vp.address == home.Address })
+	h.settle("the Address Bar to hold what the browser lists", func() bool { return vp.address.Peek() == home.Address })
 
 	// With the keyboard in the Address Bar, what is typed is the bar's.
 	from = count()
@@ -4907,14 +4957,14 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	h.d.view("s1").running = cfg
 	h.runs("s1")
 	h.ready("s1", browser)
 	vp := h.showBrowser(0)
-	h.settle("the first frame", func() bool { return vp.bitmap != nil && vp.stream != nil && vp.address == home.Address })
+	h.settle("the first frame", func() bool { return vp.bitmap.Peek() != nil && vp.stream != nil && vp.address.Peek() == home.Address })
 	stream := h.backend.opens()[0]
 	count := func() int { return len(stream.inputsSince(0)) }
 	// does performs a command of the Edit menu and gives what reached
@@ -4936,7 +4986,7 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	if !ok {
 		t.Fatalf("no viewport in the window: %q", h.tt.Texts())
 	}
-	h.tt.ClickAt(box.X+box.W/2, box.Y+box.H/2)
+	h.tt.ClickAt(ui.Point{X: box.X+box.W/2, Y: box.Y+box.H/2})
 	h.settle("the click to reach the stream", func() bool { return count() >= 2 })
 
 	for command, want := range map[string]string{"selectAll": "edit selectAll", "undo": "edit undo", "redo": "edit redo"} {
@@ -4987,11 +5037,11 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	h.replace(address1, "")
 	from = count()
 	h.tt.Command("paste")
-	h.settle("the Address Bar to take what was pasted", func() bool { return vp.address == "example.net" })
+	h.settle("the Address Bar to take what was pasted", func() bool { return vp.address.Peek() == "example.net" })
 	if got := stream.inputsSince(from); len(got) != 0 {
 		t.Errorf("what was pasted into the Address Bar reached the page: %q", got)
 	}
-	h.tt.ClickAt(box.X+box.W/2, box.Y+box.H/2)
+	h.tt.ClickAt(ui.Point{X: box.X+box.W/2, Y: box.Y+box.H/2})
 
 	// Close Browser Tab stands after the Address Bar, in its row, with
 	// one Browser Tab too.
@@ -5027,7 +5077,7 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	h.click(closeTab1)
 	h.settle("the Browser Tab that is left to be shown", func() bool {
 		opens := h.backend.opens()
-		return len(opens) == 2 && opens[1].tab == "t2" && vp.address == docs.Address
+		return len(opens) == 2 && opens[1].tab == "t2" && vp.address.Peek() == docs.Address
 	})
 	if !stream.sawInput("close tab") {
 		t.Errorf("the stream of the Browser Tab shown was not asked to close it: %q", stream.inputsSince(0))
@@ -5066,8 +5116,8 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	}
 	h.settle("the Address Bar to have the keyboard", func() bool { return !vp.toBar && vp.closing == nil })
 	h.settle("a frame", func() bool { return true })
-	if active, _ := h.tt.TextInputActive(); !active || vp.address != "" {
-		t.Errorf("in the last Browser Tab's place the Address Bar holds %q, and the window takes text: %v", vp.address, active)
+	if active, _ := h.tt.TextInputActive(); !active || vp.address.Peek() != "" {
+		t.Errorf("in the last Browser Tab's place the Address Bar holds %q, and the window takes text: %v", vp.address.Peek(), active)
 	}
 	closes := 0
 	for _, input := range last.inputsSince(0) {
@@ -5095,14 +5145,14 @@ func TestANewBrowserTabIsBlankAndAsksWhereToGo(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	h.d.view("s1").running = cfg
 	h.runs("s1")
 	h.ready("s1", browser)
 	vp := h.showBrowser(0)
-	h.settle("the first frame", func() bool { return vp.bitmap != nil && vp.stream != nil && vp.address == home.Address })
+	h.settle("the first frame", func() bool { return vp.bitmap.Peek() != nil && vp.stream != nil && vp.address.Peek() == home.Address })
 
 	// It stands after the Address Bar, in its row, with one Browser Tab
 	// too.
@@ -5123,8 +5173,8 @@ func TestANewBrowserTabIsBlankAndAsksWhereToGo(t *testing.T) {
 	// held, and the new Browser Tab's stream is sent there.
 	h.settle("the Address Bar to have the keyboard", func() bool { return !vp.toBar })
 	h.settle("a frame", func() bool { return true })
-	if active, _ := h.tt.TextInputActive(); !active || vp.address != "" {
-		t.Fatalf("with a new Browser Tab the Address Bar holds %q, and the window takes text: %v", vp.address, active)
+	if active, _ := h.tt.TextInputActive(); !active || vp.address.Peek() != "" {
+		t.Fatalf("with a new Browser Tab the Address Bar holds %q, and the window takes text: %v", vp.address.Peek(), active)
 	}
 	h.tt.Type("example.org/docs")
 	h.tt.Key(0, ui.KeyEnter)
@@ -5153,7 +5203,7 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	h.d.view("s1").running = cfg
@@ -5161,7 +5211,7 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	h.ready("s1", browser)
 	vp := h.showBrowser(0)
 	const bar = address1
-	h.settle("the Address Bar to hold the address of the Browser Tab shown", func() bool { return vp.address == home.Address })
+	h.settle("the Address Bar to hold the address of the Browser Tab shown", func() bool { return vp.address.Peek() == home.Address })
 	field, ok1 := h.tt.Find(bar)
 	frames, ok2 := h.tt.Find(viewport1)
 	if !ok1 || !ok2 || field.Y >= frames.Y || field.Y+field.H > frames.Y+1 {
@@ -5182,15 +5232,15 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	h.replace(bar, "example.org/docs")
 	listed := h.backend.timesListed()
 	h.settle("the Browser Tabs to be listed while an address is typed", func() bool { return h.backend.timesListed() >= listed+2 })
-	if vp.address != "example.org/docs" {
-		t.Fatalf("while it was typed the Address Bar came to hold %q", vp.address)
+	if vp.address.Peek() != "example.org/docs" {
+		t.Fatalf("while it was typed the Address Bar came to hold %q", vp.address.Peek())
 	}
 	h.tt.Key(0, ui.KeyEnter)
 	h.settle("the address to reach the stream", func() bool { return first.sawInput("navigate https://example.org/docs") })
 	h.tt.Type("typed in the page")
 	h.settle("what is typed after an address was sent to reach the page", func() bool { return first.sawInput("text typed in the page") })
-	if vp.address != "https://example.org/docs" {
-		t.Errorf("once sent, the Address Bar holds %q", vp.address)
+	if vp.address.Peek() != "https://example.org/docs" {
+		t.Errorf("once sent, the Address Bar holds %q", vp.address.Peek())
 	}
 
 	// The browser has two: the strip shows both, each by its own title,
@@ -5211,8 +5261,8 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	if one.X >= two.X || one.Y >= field.Y {
 		t.Errorf("the Browser Tab that was there first is at %+v, the new one at %+v and the Address Bar at %+v", one, two, field)
 	}
-	if len(h.backend.opens()) != 1 || vp.address != "https://example.org/docs" {
-		t.Fatalf("a second Browser Tab in the browser opened %d streams, and the Address Bar holds %q", len(h.backend.opens()), vp.address)
+	if len(h.backend.opens()) != 1 || vp.address.Peek() != "https://example.org/docs" {
+		t.Fatalf("a second Browser Tab in the browser opened %d streams, and the Address Bar holds %q", len(h.backend.opens()), vp.address.Peek())
 	}
 
 	// The other is chosen: its stream is opened, the first one's closed,
@@ -5220,7 +5270,7 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	h.click(cut)
 	h.settle("the stream of the Browser Tab that was chosen", func() bool {
 		opens := h.backend.opens()
-		return len(opens) == 2 && opens[1].tab == "t2" && vp.address == docs.Address
+		return len(opens) == 2 && opens[1].tab == "t2" && vp.address.Peek() == docs.Address
 	})
 	select {
 	case <-first.closed:
@@ -5261,7 +5311,7 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	second.Close()
 	h.settle("the stream of the Browser Tab that is left", func() bool {
 		opens := h.backend.opens()
-		return len(opens) == 3 && opens[2].tab == "t1" && vp.address == home.Address
+		return len(opens) == 3 && opens[2].tab == "t1" && vp.address.Peek() == home.Address
 	})
 	if h.tt.HasText("Try Again") || h.tt.HasText(cut) || h.tt.HasText("Docs") {
 		t.Errorf("with one Browser Tab left the viewport shows %q", h.tt.Texts())
@@ -5289,15 +5339,15 @@ func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 		{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}},
 	}
 	rows := newDraft(cfg, nil)
-	if !rows.interfaces[0].standIns || rows.interfaces[1].standIns {
-		t.Fatalf("the rows say %v and %v of stand-in addresses", rows.interfaces[0].standIns, rows.interfaces[1].standIns)
+	if !rows.interfaces.Peek()[0].standIns.Peek() || rows.interfaces.Peek()[1].standIns.Peek() {
+		t.Fatalf("the rows say %v and %v of stand-in addresses", rows.interfaces.Peek()[0].standIns.Peek(), rows.interfaces.Peek()[1].standIns.Peek())
 	}
 	if back, errs := rows.config(cfg); len(errs) != 0 || !reflect.DeepEqual(back.AllowedInterfaces, cfg.AllowedInterfaces) || len(back.Validate()) != 0 {
 		t.Fatalf("the form gives back %+v (%v, %v)", back.AllowedInterfaces, errs, back.Validate())
 	}
 	// A row nothing was chosen in is no Interface, switch or no switch.
 	fresh := newDraft(sandbox.NewConfig("s9", "Fresh"), nil)
-	fresh.interfaces[0].standIns = true
+	fresh.interfaces.Peek()[0].standIns.Set(true)
 	if back, _ := fresh.config(sandbox.NewConfig("s9", "Fresh")); len(back.AllowedInterfaces) != 0 {
 		t.Errorf("an empty row with the switch on was read as the Interface %+v", back.AllowedInterfaces)
 	}
@@ -5310,12 +5360,12 @@ func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 	}
 	// Each row's switch is its own.
 	h.click(second)
-	if !v.draft.interfaces[0].standIns || !v.draft.interfaces[1].standIns {
-		t.Fatalf("after the second row's switch was clicked the rows say %v and %v", v.draft.interfaces[0].standIns, v.draft.interfaces[1].standIns)
+	if !v.draft.interfaces.Peek()[0].standIns.Peek() || !v.draft.interfaces.Peek()[1].standIns.Peek() {
+		t.Fatalf("after the second row's switch was clicked the rows say %v and %v", v.draft.interfaces.Peek()[0].standIns.Peek(), v.draft.interfaces.Peek()[1].standIns.Peek())
 	}
 	h.click(first)
-	if v.draft.interfaces[0].standIns || !v.draft.interfaces[1].standIns {
-		t.Fatalf("after the first row's switch was clicked the rows say %v and %v", v.draft.interfaces[0].standIns, v.draft.interfaces[1].standIns)
+	if v.draft.interfaces.Peek()[0].standIns.Peek() || !v.draft.interfaces.Peek()[1].standIns.Peek() {
+		t.Fatalf("after the first row's switch was clicked the rows say %v and %v", v.draft.interfaces.Peek()[0].standIns.Peek(), v.draft.interfaces.Peek()[1].standIns.Peek())
 	}
 	// A row keeps it when it is moved, and when what it expects changes.
 	h.click("Move Interface 2 up")
@@ -5346,14 +5396,14 @@ func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 // does, and calls each after every frame of the drag.
 func (h *harness) dragDivider(fromX, fromY, toX, toY float32, each func()) {
 	h.t.Helper()
-	h.tt.Press(fromX, fromY)
+	h.tt.Press(ui.Point{X: fromX, Y: fromY}, 0)
 	h.tt.Frame()
 	for _, f := range []float32{0.1, 0.3, 0.5, 0.7, 0.9, 1} {
-		h.tt.Move(fromX+(toX-fromX)*f, fromY+(toY-fromY)*f)
+		h.tt.MoveTo(ui.Point{X: fromX+(toX-fromX)*f, Y: fromY+(toY-fromY)*f})
 		h.tt.Frame()
 		each()
 	}
-	h.tt.Release(toX, toY)
+	h.tt.Release(ui.Point{X: toX, Y: toY})
 	h.tt.Frame()
 	each()
 }
@@ -5369,7 +5419,7 @@ func TestTheSidebarKeepsItsBounds(t *testing.T) {
 	// window's edge, the last ending at 61. The sidebar's edge is 7 right
 	// of that.
 	const controls, least = 61, 68
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.tt.SetTitleBar(ui.TitleBar{Left: controls, Height: 28, Bottom: 52})
 	h.tt.Frame()
 
@@ -5390,8 +5440,8 @@ func TestTheSidebarKeepsItsBounds(t *testing.T) {
 	window := float32(1280)
 	within := func() {
 		t.Helper()
-		if at := edge(); at < least || at > window*sidebarShare || at != h.d.sidebarWidth {
-			t.Fatalf("the sidebar ends at %v and is kept as %v wide, in a window %v wide whose controls end at %v", at, h.d.sidebarWidth, window, float32(controls))
+		if at := edge(); at < least || at > window*sidebarShare || at != h.d.sidebarWidth.Peek() {
+			t.Fatalf("the sidebar ends at %v and is kept as %v wide, in a window %v wide whose controls end at %v", at, h.d.sidebarWidth.Peek(), window, float32(controls))
 		}
 	}
 	if edge() != sidebarWidth {
@@ -5417,14 +5467,14 @@ func TestTheSidebarKeepsItsBounds(t *testing.T) {
 	// A narrower window presses it to its fifth, and a wider one after
 	// that leaves it there.
 	window = 900
-	h.tt.SetSize(900, 600)
+	h.tt.Resize(900, 600)
 	h.tt.Frame()
 	within()
 	if edge() != 180 {
 		t.Errorf("in a window 900 wide the sidebar ends at %v, want 180", edge())
 	}
 	window = 1280
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.tt.Frame()
 	within()
 	if edge() != 180 {
@@ -5485,7 +5535,7 @@ func TestUndoDoesNotCrossSandboxes(t *testing.T) {
 	h.tt.Key(ui.Cmd, ui.KeyA)
 	h.tt.Type("Alpha")
 	h.tt.Frame()
-	if got := h.d.view("s1").draft.name; got != "Alpha" {
+	if got := h.d.view("s1").draft.name.Peek(); got != "Alpha" {
 		t.Fatalf("first sandbox draft name = %q, want Alpha", got)
 	}
 	h.click("Writer")
@@ -5494,7 +5544,7 @@ func TestUndoDoesNotCrossSandboxes(t *testing.T) {
 	h.tt.Key(ui.Cmd, ui.KeyZ)
 	h.tt.Frame()
 	h.tt.Frame()
-	if got := h.d.view("s2").draft.name; got != "Writer" {
+	if got := h.d.view("s2").draft.name.Peek(); got != "Writer" {
 		t.Errorf("undo in second sandbox's Name field changed its draft name to %q", got)
 	}
 
@@ -5516,8 +5566,8 @@ func TestUndoDoesNotCrossSandboxes(t *testing.T) {
 	h.tt.Key(ui.Cmd, ui.KeyZ)
 	h.tt.Frame()
 	h.tt.Frame()
-	conds := h.d.view("s2").draft.conditions
-	if len(conds) != 1 || conds[0].value == "first-condition" {
+	conds := h.d.view("s2").draft.conditions.Peek()
+	if len(conds) != 1 || conds[0].value.Peek() == "first-condition" {
 		t.Errorf("after removing row 1 and undoing in the remaining row, conditions = %+v", conds)
 	}
 }
@@ -5554,7 +5604,7 @@ func TestNewSharedFolderRefusesExistingName(t *testing.T) {
 	h.onDisk("notes")
 	saves := h.backend.saveCount()
 
-	h.choose(sharedFolderField, []string{sharedFolderNone, "notes", sharedFolderNew}, sharedFolderNew)
+	h.choose(sharedFolderChoice, []string{sharedFolderNone, "notes", sharedFolderNew}, sharedFolderNew)
 	h.replace(newSharedFolderName, " notes ")
 	h.click("Save")
 	h.tt.Frame()
@@ -5574,7 +5624,7 @@ func TestDestroyAlertTargetsOriginalSandboxAfterSelectionChanges(t *testing.T) {
 	h.settle("the question", func() bool { return h.tt.HasText("Destroy “Research”?") })
 
 	// Change selection before confirming the dialog.
-	h.d.selected = "s2"
+	h.d.selected.Set("s2")
 	h.tt.Frame()
 	if !h.tt.HasText("Destroy “Research”?") {
 		t.Fatalf("after changing selection, alert says %q", h.tt.Texts())
@@ -5606,7 +5656,7 @@ func TestApplicationsLoadsOffTheUIThread(t *testing.T) {
 		})
 	}
 	h.backend.mu.Unlock()
-	h.d.view("s1").draft.hostTools = true
+	h.d.view("s1").draft.hostTools.Set(true)
 
 	// Building a frame must return immediately even while Applications() blocks.
 	frameDone := make(chan struct{})

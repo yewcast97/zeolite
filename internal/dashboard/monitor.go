@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/pack"
@@ -16,48 +17,74 @@ import (
 // under its Header: its Panes, or its MCP calls in their place. While
 // the sandbox starts it shows the glyph of its state, and says in a line
 // what it waits for.
-func (v *sandboxView) terminalView(c *ui.Context) {
-	t := c.Theme()
-	if !running(v.status.State) {
-		// The page is a live sandbox's: one that does not run yet starts.
-		ui.Column(c).Grow(1).Center().Gap(t.Space(4)).Font(chromeFont).Children(func() {
-			stateGlyphs[sandbox.StateStarting].view(c, stateColor(t, sandbox.StateStarting), stateCell)
-			ui.Row(c).Gap(t.Space(1)).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "Starting…").TextColor(t.TextMuted)
-				info(c, "starting", "Building the image for a new set of Capability Packs can take several minutes.")
+func (v *sandboxView) terminalView() {
+	t := ui.Current().Theme()
+	d := v.d
+	ui.Show(func() bool { d.rev.Get(); return !running(v.status.State) },
+		func() {
+			// The page is a live sandbox's: one that does not run yet starts.
+			ui.Column().Style(
+				s.Grow(1), s.Align(s.Center), s.Justify(s.Center),
+				s.Gap(t.Space(4)), s.Font(chromeFont),
+			).Children(func() {
+				stateGlyphs[sandbox.StateStarting].view(stateColor(t, sandbox.StateStarting), stateCell)
+				ui.Row().Style(s.Gap(t.Space(1)), s.Align(s.Center)).Children(func() {
+					ui.Text("Starting…").Style(s.TextColor(t.TextMuted))
+					info("starting", "Building the image for a new set of Capability Packs can take several minutes.")
+				})
 			})
-		})
-		return
-	}
-	ui.Column(c).Grow(1).FillWidth().BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
-		if v.showCalls {
-			v.mcpCallsView(c)
-		} else {
-			v.panesView(c)
-		}
-	})
+		},
+		func() {
+			ui.Column().Style(
+				s.Grow(1), s.Width(s.Fill),
+				s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border),
+			).Children(func() {
+				ui.Show(func() bool { d.rev.Get(); return v.showCalls },
+					func() { v.mcpCallsView() },
+					func() { v.panesView() },
+				)
+			})
+		},
+	)
+}
+
+type mcpRow struct {
+	index int
+	call  sandbox.MCPCall
 }
 
 // mcpCallsView lists the MCP calls that crossed the sandbox's bridges.
-func (v *sandboxView) mcpCallsView(c *ui.Context) {
-	t := c.Theme()
-	ui.List(c, nil, len(v.mcpCalls), func(i int) {
-		call := v.mcpCalls[i]
-		direction := "→ agent"
-		if call.FromAgent {
-			direction = "agent →"
-		}
-		what := call.Method
-		if what == "" {
-			what = "reply"
-		}
-		ui.Row(c).Gap(t.Space(2.5)).Padding(t.Space(1), t.Space(2)).Font(chromeFont).Children(func() {
-			ui.Text(c, call.Time.Local().Format("15:04:05")).FontSize(textSmall).TextColor(t.TextMuted)
-			ui.Text(c, cleanLine(call.Server)).FontSize(textSmall).Bold().MaxLines(1)
-			ui.Text(c, direction).FontSize(textSmall).TextColor(t.TextMuted)
-			ui.Text(c, cleanLine(what+" "+call.Summary)).FontSize(textSmall).MaxLines(1)
-		})
-	}).Grow(1).FillWidth().Label(mcpCallsLabel)
+func (v *sandboxView) mcpCallsView() {
+	t := ui.Current().Theme()
+	d := v.d
+	ui.List(
+		func() []mcpRow {
+			d.rev.Get()
+			rows := make([]mcpRow, len(v.mcpCalls))
+			for i, call := range v.mcpCalls {
+				rows[i] = mcpRow{index: i, call: call}
+			}
+			return rows
+		},
+		func(r mcpRow) int { return r.index },
+		func(r mcpRow, _ ui.ListRow) {
+			call := r.call
+			direction := "→ agent"
+			if call.FromAgent {
+				direction = "agent →"
+			}
+			what := call.Method
+			if what == "" {
+				what = "reply"
+			}
+			ui.Row().Style(s.Gap(t.Space(2.5)), s.Padding(t.Space(1), t.Space(2)), s.Font(chromeFont)).Children(func() {
+				ui.Text(call.Time.Local().Format("15:04:05")).Style(s.FontSize(textSmall), s.TextColor(t.TextMuted))
+				ui.Text(cleanLine(call.Server)).Style(s.FontSize(textSmall), s.FontWeight(s.Bold), s.MaxLines(1))
+				ui.Text(direction).Style(s.FontSize(textSmall), s.TextColor(t.TextMuted))
+				ui.Text(cleanLine(what + " " + call.Summary)).Style(s.FontSize(textSmall), s.MaxLines(1))
+			})
+		},
+	).Style(s.Grow(1), s.Width(s.Fill)).Label(mcpCallsLabel)
 }
 
 // fact is one line of what a Card says of its sandbox: what it is, and
@@ -189,8 +216,8 @@ func (v *sandboxView) streamPacks() []pack.Manifest {
 	return out
 }
 
-func (v *sandboxView) note(c *ui.Context, text string) {
-	ui.Column(c).Grow(1).Center().Children(func() {
-		ui.Text(c, text).TextColor(c.Theme().TextMuted)
+func (v *sandboxView) note(text string) {
+	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+		ui.Text(text).Style(s.TextColor(ui.Current().Theme().TextMuted))
 	})
 }

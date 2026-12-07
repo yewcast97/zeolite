@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/cage"
@@ -50,34 +51,38 @@ const openingName = "z e o l i t e"
 
 // ShowOpening has the window show the Opening before its page, from its
 // next frame.
-func (d *Dashboard) ShowOpening() { d.opening = &opening{} }
+func (d *Dashboard) ShowOpening() { d.opening.Set(&opening{}) }
 
-// openingView builds the Opening, and says whether it still shows.
-func (d *Dashboard) openingView(c *ui.Context) bool {
-	o := d.opening
+// openingView builds the Opening while it shows.
+func (d *Dashboard) openingView() {
+	o := d.opening.Peek()
 	if o == nil {
-		return false
+		return
 	}
-	now := c.Now()
-	if o.began.IsZero() {
-		o.began = now
-	}
-	left := openingLasts - now.Sub(o.began)
-	if left <= 0 || c.Preferences().ReduceMotion {
-		d.opening = nil
-		return false
+	c := ui.Current()
+	end := func() { d.opening.Set(nil) }
+	ui.Watch(func() bool { return c.Preferences().ReduceMotion }, func(less, _ bool) {
+		if less {
+			end()
+		}
+	})
+	if d.opening.Peek() == nil {
+		return
 	}
 	// The page is built when the Opening has lasted.
-	c.After(left)
-	end := func() { d.opening = nil }
-	c.OnWindowShortcut(0, ui.KeyEscape, end)
-	c.Key("opening")
-	ui.ButtonBase(c).Fill().AutoFocus().Label("Skip Opening").OnClick(end).Draw(o.paint)
-	return true
+	stop := c.After(openingLasts+16*time.Millisecond, end)
+	ui.OnCleanup(stop)
+	ui.Shortcut(0, ui.KeyEscape, end)
+	ui.ButtonBase().Key("opening").
+		Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Transparent), s.Padding(0), s.Radius(0)).
+		AutoFocus().Label("Skip Opening").OnClick(end).Draw(o.paint)
 }
 
 // paint draws the Opening as it is at the frame's time.
 func (o *opening) paint(p *ui.Painter, r ui.Rect) {
+	if o.began.IsZero() {
+		o.began = p.Now()
+	}
 	p.AnimationFrameRate(openingFrameRate)
 	o.grid.draw(p.Now().Sub(o.began))
 
@@ -105,7 +110,7 @@ func (o *opening) paint(p *ui.Painter, r ui.Rect) {
 	baseline := (2*cell-metrics.Ascent-metrics.Descent)/2 + metrics.Ascent
 
 	theme := p.Theme()
-	colors := [...]ui.Color{toneCage: theme.Accent, toneNear: theme.Text, toneFar: theme.TextMuted}
+	colors := [...]s.Color{toneCage: theme.Accent, toneNear: theme.Text, toneFar: theme.TextMuted}
 	var line []ui.Glyph
 	for row := 0; row < openingRows; row++ {
 		for tone, color := range colors {

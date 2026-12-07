@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -28,12 +29,12 @@ type part struct {
 	// is there.
 	first, second *part
 	stacked       bool
-	share         float32
+	share         *ui.Signal[float32]
 	key           int
 	// box is the part as the window lays it out, and room where it stood
-	// when it was last built: the room its two parts share, which says
+	// when it was last laid out: the room its two parts share, which says
 	// how far its divider may go.
-	box  ui.Handle
+	box  ui.Element
 	room ui.Rect
 }
 
@@ -129,16 +130,32 @@ func fitShare(share, length, first, second float32) float32 {
 // that stops for it: less than a pixel of any screen.
 const fitSlack = 0.01
 
+func (t *part) bounds() ui.Rect {
+	if r := t.box.Bounds(); r.W > 0 && r.H > 0 {
+		t.room = r
+	}
+	return t.room
+}
+
 // fit keeps the part's divider where both its parts have what they need,
 // wherever it was dragged to: the share is written back, so that the
 // divider stops there.
 func (t *part) fit() {
+	if t.share == nil {
+		return
+	}
 	w1, h1 := t.first.needs(nil, false)
 	w2, h2 := t.second.needs(nil, false)
+	room := t.bounds()
+	cur := t.share.Peek()
+	var next float32
 	if t.stacked {
-		t.share = fitShare(t.share, t.room.H, h1, h2)
+		next = fitShare(cur, room.H, h1, h2)
 	} else {
-		t.share = fitShare(t.share, t.room.W, w1, w2)
+		next = fitShare(cur, room.W, w1, w2)
+	}
+	if next != cur {
+		t.share.Set(next)
 	}
 }
 
@@ -171,6 +188,8 @@ func (t *part) of(p *pane) (leaf, parent *part) {
 // stands now.
 func (v *sandboxView) arrange() {
 	v.panes = v.root.panes(nil)
+	v.bumpTree()
+	v.d.touch()
 	if k := v.keyboard; k != nil && v.panesShown() && slices.Contains(v.panes, k) {
 		v.giveKeyboard(k)
 	}
@@ -198,11 +217,12 @@ func (v *sandboxView) cannotDivide(p *pane, stacked bool) string {
 	}
 	// The page as it was last laid out holds what its Panes would need
 	// then; one that was not laid out yet refuses nothing.
+	room := v.roomBounds()
 	width, height := v.root.needs(p, stacked)
 	switch {
-	case !stacked && v.room.W > 0 && width > v.room.W:
+	case !stacked && room.W > 0 && width > room.W:
 		return tightAcross
-	case stacked && v.room.H > 0 && height > v.room.H:
+	case stacked && room.H > 0 && height > room.H:
 		return tightDown
 	}
 	return ""
@@ -216,11 +236,20 @@ func (v *sandboxView) divide(p *pane, stacked bool) *pane {
 	if leaf == nil || !running(v.status.State) || v.cannotDivide(p, stacked) != "" {
 		return nil
 	}
+	v.recordKeyboard()
+	size := p.bounds()
 	added := v.newPane()
 	v.partSeq++
 	// The two share the room the Pane had, in halves, but for what the
 	// Pane needs where it shows a browser.
-	*leaf = part{first: &part{pane: p}, second: &part{pane: added}, stacked: stacked, share: evenShare, key: v.partSeq, room: p.size}
+	*leaf = part{
+		first:   &part{pane: p},
+		second:  &part{pane: added},
+		stacked: stacked,
+		share:   ui.NewSignal[float32](evenShare),
+		key:     v.partSeq,
+		room:    size,
+	}
 	leaf.fit()
 	v.arrange()
 	return added
@@ -254,8 +283,9 @@ func (v *sandboxView) remove(p *pane) bool {
 	if other == leaf {
 		other = parent.second
 	}
+	v.recordKeyboard()
 	// The part that stays has the room the two shared.
-	room := parent.room
+	room := parent.bounds()
 	*parent = *other
 	parent.room = room
 	if parent.pane != nil {
@@ -266,29 +296,60 @@ func (v *sandboxView) remove(p *pane) bool {
 }
 
 // partView builds a part: its Pane, or its two parts either side of
-// their divider, which a double click puts back in the middle. What a
-// Pane's controls ask is kept in action, to be done once every Pane is
-// built.
-func (v *sandboxView) partView(c *ui.Context, t *part, action *func()) {
+// their divider, which a double click puts back in the middle.
+func (v *sandboxView) partView(t *part) {
 	if t.pane != nil {
-		if act := v.paneView(c, t.pane); act != nil {
-			*action = act
-		}
+		v.paneView(t.pane)
 		return
 	}
-	first := func() { v.partView(c, t.first, action) }
-	second := func() { v.partView(c, t.second, action) }
-	// Where the part stood in the last frame says how far its divider
-	// may go: a drag that took it further is brought back here, before
-	// anything is laid out by it.
-	if room := t.box.Bounds(c); room.W > 0 && room.H > 0 {
-		t.room = room
-	}
-	t.fit()
-	c.Key(fmt.Sprintf("part-%d", t.key))
+	c := ui.Current()
+	first := func() { v.partView(t.first) }
+	second := func() { v.partView(t.second) }
+	var sp *ui.SplitElement
 	if t.stacked {
-		ui.SplitVerticalPercent(c, &t.share, first, second).SplitReset(evenShare).Fill().Bind(&t.box)
+		sp = ui.SplitVerticalPercent(t.share, first, second)
 	} else {
-		ui.SplitPercent(c, &t.share, first, second).SplitReset(evenShare).Fill().Bind(&t.box)
+		sp = ui.SplitPercent(t.share, first, second)
 	}
+	sp.Reset(evenShare).Key(fmt.Sprintf("part-%d", t.key)).Style(s.Width(s.Fill), s.Height(s.Fill)).Ref(&t.box)
+	applyLimits := func() {
+		w1, h1 := t.first.needs(nil, false)
+		w2, h2 := t.second.needs(nil, false)
+		if t.stacked {
+			sp.Limits(ui.SplitLimits{FirstMin: h1, SecondMin: h2})
+		} else {
+			sp.Limits(ui.SplitLimits{FirstMin: w1, SecondMin: w2})
+		}
+		t.fit()
+	}
+	ui.Watch(func() struct {
+		share float32
+		size  ui.Size
+		side  float32
+		rev   uint64
+	} {
+		return struct {
+			share float32
+			size  ui.Size
+			side  float32
+			rev   uint64
+		}{
+			share: t.share.Get(),
+			size:  c.Size().Get(),
+			side:  v.d.sidebarWidth.Get(),
+			rev:   v.d.rev.Get(),
+		}
+	}, func(_, _ struct {
+		share float32
+		size  ui.Size
+		side  float32
+		rev   uint64
+	}) {
+		applyLimits()
+		c.Post(func() {
+			if t.box.Valid() {
+				applyLimits()
+			}
+		})
+	})
 }

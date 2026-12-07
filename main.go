@@ -309,9 +309,7 @@ func main() {
 		updates.push(u)
 	})
 	b.onRuntimeChange = func() {
-		if w := win.Load(); w != nil {
-			w.Invalidate()
-		}
+		dispatch(board.NotifyRuntimeChange)
 	}
 	configs, err := b.store.Load()
 	if err != nil {

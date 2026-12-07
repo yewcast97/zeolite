@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"zeolite/internal/sandbox"
 	"zeolite/internal/viewport"
 )
@@ -42,16 +44,16 @@ func TestPictures(t *testing.T) {
 	research, builder, scraper, broken := gated("s1", "Research"), gated("s2", "Builder"), gated("s3", "Scraper"), gated("s5", "Broken")
 	research.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{research, builder, scraper, broken, gated("s6", "New")}, browser)
-	h.tt.SetSize(1280, 820)
+	h.tt.Resize(1280, 820)
 	h.tt.SetScale(2)
 	frame := func() { h.settle("a frame", func() bool { return true }) }
 
 	// A new sandbox: its Setup, with nothing checked.
-	h.d.selected = "s6"
-	h.tt.SetSize(1280, 1500)
+	h.d.selected.Set("s6")
+	h.tt.Resize(1280, 1500)
 	frame()
 	h.capture("1-setup-new")
-	h.tt.SetSize(1280, 820)
+	h.tt.Resize(1280, 820)
 
 	// Checked: its gate is open, and its Setup says so.
 	v6 := h.d.view("s6")
@@ -70,7 +72,7 @@ func TestPictures(t *testing.T) {
 	h.d.Apply(sandbox.Update{SandboxID: "s3", Status: &sandbox.Status{State: sandbox.StateStarting}})
 	h.d.Apply(sandbox.Update{SandboxID: "s5", Status: &sandbox.Status{State: sandbox.StateError, Error: "the image could not be built"}})
 	v := h.d.view("s1")
-	h.d.selected = "s1"
+	h.d.selected.Set("s1")
 	frame()
 	h.connOf("s1", 0).shell.Write([]byte("agent@sandbox:~$ "))
 	frame()
@@ -78,11 +80,11 @@ func TestPictures(t *testing.T) {
 
 	// The Card's facts.
 	if card, ok := h.tt.Find("Research"); ok {
-		h.tt.Move(card.X+card.W/2, card.Y+card.H/2)
+		h.tt.MoveTo(ui.Point{X: card.X + card.W/2, Y: card.Y + card.H/2})
 		h.tt.Advance(700 * time.Millisecond)
 		frame()
 		h.capture("4-card-facts")
-		h.tt.Move(700, 500)
+		h.tt.MoveTo(ui.Point{X: 700, Y: 500})
 	}
 
 	// Two Panes, three, and four, each with its login shell; and the MCP
@@ -105,17 +107,18 @@ func TestPictures(t *testing.T) {
 			s.attention = true
 		}
 	}
+	h.d.touch()
 	frame()
 	h.capture("5a-hidden-asks")
 	if from, ok := h.tt.Find("Claude Code, in Pane 1"); ok {
 		if to, ok := h.tt.Find("Pane 3 of Research"); ok {
-			h.tt.Press(from.X+from.W/2, from.Y+from.H/2)
-			h.tt.Move(from.X+from.W/2+20, from.Y+from.H/2+20)
+			h.tt.Press(ui.Point{X: from.X + from.W/2, Y: from.Y + from.H/2}, 0)
+			h.tt.MoveTo(ui.Point{X: from.X + from.W/2 + 20, Y: from.Y + from.H/2 + 20})
 			h.tt.Frame()
-			h.tt.Move(to.X+to.W/2, to.Y+to.H/2)
+			h.tt.MoveTo(ui.Point{X: to.X + to.W/2, Y: to.Y + to.H/2})
 			frame()
 			h.capture("5a-dragging")
-			h.tt.Release(to.X+to.W/2, to.Y+to.H/2)
+			h.tt.Release(ui.Point{X: to.X + to.W/2, Y: to.Y + to.H/2})
 			frame()
 		}
 	}
@@ -132,17 +135,17 @@ func TestPictures(t *testing.T) {
 
 	// The Setup of a running sandbox.
 	h.click("Setup")
-	h.tt.SetSize(1280, 1500)
+	h.tt.Resize(1280, 1500)
 	frame()
 	h.capture("6-setup-running")
-	h.tt.SetSize(1280, 820)
+	h.tt.Resize(1280, 820)
 	h.click("Setup")
 
 	// A sandbox behind a locked gate, and one that starts.
-	h.d.selected = "s2"
+	h.d.selected.Set("s2")
 	frame()
 	h.capture("7-stopped-by-a-locked-gate")
-	h.d.selected = "s3"
+	h.d.selected.Set("s3")
 	frame()
 	h.capture("7b-starting")
 
@@ -150,15 +153,16 @@ func TestPictures(t *testing.T) {
 	// folder's page.
 	h.backend.folders = []string{"research"}
 	h.d.configs[0].SharedFolder, h.d.configs[1].SharedFolder, h.d.configs[4].SharedFolder = "research", "research", "docs"
+	h.d.touch()
 	h.d.listSharedFolders()
 	h.settle("the Shared Folders to be listed", func() bool { return len(h.d.folders) == 1 })
-	h.d.selected = sharedFolderKey("research")
+	h.d.selected.Set(sharedFolderKey("research"))
 	frame()
 	h.capture("8-shared-folder")
 
 	// A Pane that shows the browser beside one that shows a terminal,
 	// two that show it at once, and one whose Browser Tab is behind.
-	h.d.selected = "s1"
+	h.d.selected.Set("s1")
 	frame()
 	for len(v.panes) > 2 {
 		n := len(v.panes)
@@ -171,12 +175,12 @@ func TestPictures(t *testing.T) {
 	)
 	h.ready("s1", browser)
 	shown := h.showBrowser(1)
-	h.settle("the browser's frames", func() bool { return shown.bitmap != nil && len(shown.b.tabs) == 2 })
+	h.settle("the browser's frames", func() bool { return shown.bitmap.Peek() != nil && len(shown.b.tabs) == 2 })
 	h.park()
 	frame()
 	h.capture("8b-browser-in-a-pane")
 	second := h.showBrowser(0)
-	h.settle("the second browser's frames", func() bool { return second.bitmap != nil })
+	h.settle("the second browser's frames", func() bool { return second.bitmap.Peek() != nil })
 	h.backend.putBehind(second.tab, true)
 	h.settle("the Browser Tab behind to say so", func() bool { return h.tt.HasText(behindSays) })
 	h.park()
@@ -185,7 +189,7 @@ func TestPictures(t *testing.T) {
 
 	// Sixteen Panes, four by four, in the window as it opens and at its
 	// smallest.
-	h.d.selected = "s6"
+	h.d.selected.Set("s6")
 	frame()
 	h.click("Setup")
 	h.fill()
@@ -195,14 +199,14 @@ func TestPictures(t *testing.T) {
 	h.park()
 	frame()
 	h.capture("8a-sixteen-panes")
-	h.tt.SetSize(900, 600)
+	h.tt.Resize(900, 600)
 	frame()
 	h.capture("9a-smallest-sixteen-panes")
 
-	h.d.selected = "s1"
+	h.d.selected.Set("s1")
 	frame()
 	h.capture("9-smallest")
-	h.d.selected = "s6"
+	h.d.selected.Set("s6")
 	h.click("Setup")
 	frame()
 	h.capture("9b-smallest-setup")

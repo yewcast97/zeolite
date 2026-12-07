@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"zeolite/internal/pack"
 	"zeolite/internal/viewport"
 )
@@ -183,8 +185,9 @@ func (b *browser) take(tabs []viewport.BrowserTab) {
 	views := b.views()
 	wanted := make([]string, len(views))
 	for i, vp := range views {
-		if vp.chosen != vp.shownIndex() && vp.chosen >= 0 && vp.chosen < len(b.tabs) {
-			wanted[i] = b.tabs[vp.chosen].ID
+		ch := vp.chosen.Peek()
+		if ch != vp.shownIndex() && ch >= 0 && ch < len(b.tabs) {
+			wanted[i] = b.tabs[ch].ID
 		}
 	}
 	now := make(map[string]viewport.BrowserTab, len(tabs))
@@ -211,10 +214,11 @@ func (b *browser) take(tabs []viewport.BrowserTab) {
 		if vp.choosing && b.listings > vp.since {
 			vp.pick()
 		}
-		vp.chosen = vp.shownIndex()
+		idx := vp.shownIndex()
 		if at := slices.IndexFunc(b.tabs, func(t viewport.BrowserTab) bool { return t.ID == wanted[i] }); at >= 0 {
-			vp.chosen = at
+			idx = at
 		}
+		vp.chosen.Set(idx)
 	}
 }
 
@@ -254,7 +258,7 @@ func (v *sandboxView) cannotShow(p *pane, m pack.Manifest) string {
 		return m.Title + " is not ready yet"
 	case v.memoryIsNearlyFull():
 		return memoryIsFull
-	case p.size.W > 0 && (p.size.W < viewportMinWidth || p.size.H < viewportMinHeight):
+	case p.bounds().W > 0 && (p.bounds().W < viewportMinWidth || p.bounds().H < viewportMinHeight):
 		return paneTooSmall
 	}
 	return ""
@@ -301,7 +305,17 @@ func (v *sandboxView) newViewport(p *pane, m pack.Manifest) *viewportView {
 		p.viewport.close()
 	}
 	v.viewportSeq++
-	p.viewport = &viewportView{sv: v, b: v.browserOf(m), pack: m, key: v.viewportSeq, shown: make(chan struct{}, 1)}
+	p.viewport = &viewportView{
+		sv:      v,
+		b:       v.browserOf(m),
+		pack:    m,
+		key:     v.viewportSeq,
+		bitmap:  ui.NewSignal[*ui.Bitmap](nil),
+		shown:   make(chan struct{}, 1),
+		chosen:  ui.NewSignal(0),
+		address: ui.NewSignal(""),
+	}
+	v.d.touch()
 	return p.viewport
 }
 
@@ -333,6 +347,7 @@ func (v *sandboxView) changePlaces(a, b *viewportView) {
 		return
 	}
 	pa.viewport, pb.viewport = b, a
+	v.d.touch()
 }
 
 // copiedFor is how long a Pane's strip says that a link was copied.
@@ -348,12 +363,13 @@ const copiedSays = "Copied"
 // moment. Nothing on this Mac opens it.
 func (v *sandboxView) copyLink(p *pane, link string) {
 	d := v.d
-	d.services.WriteClipboard(link)
+	d.writeClipboard(link)
 	if p == nil {
 		return
 	}
 	p.copied++
 	said := p.copied
+	d.touch()
 	time.AfterFunc(copiedFor, func() {
 		d.update(func() {
 			if p.copied == said {

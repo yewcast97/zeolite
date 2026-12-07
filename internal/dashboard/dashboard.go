@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/plugins/terminal"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/sandbox"
@@ -24,16 +25,18 @@ import (
 // whatever else changes it does so inside the function given to update.
 type Dashboard struct {
 	backend Backend
-	// update runs a function on the main thread and draws a new frame,
-	// as mygo.Window.Update does.
+	// update runs a function on the main thread and marks the dashboard
+	// changed, as mygo.Window.Update does. post runs on the main thread
+	// without bumping rev (used for window minimum-size notifications).
 	update func(func())
+	post   func(func())
 	// setMinimum makes the window no smaller than a width and a height,
 	// as the main package does, and minimum is what it was last told.
 	setMinimum func(width, height int)
 	minimum    [2]int
-	// services are the window's, taken when it is built, by which a link
+	// ctx is the window's context, taken when it is built, by which a link
 	// and what is selected in a page reach this Mac's clipboard.
-	services ui.Services
+	ctx *ui.Context
 
 	configs []sandbox.Config
 	// saves holds the latest pending snapshot. Only the UI thread sends or closes it.
@@ -42,7 +45,7 @@ type Dashboard struct {
 	views     map[string]*sandboxView
 	// selected is what the page shows: the ID of a sandbox, or the key
 	// of a Shared Folder.
-	selected string
+	selected *ui.Signal[string]
 
 	// folders are the Shared Folders on this Mac's disk, by name, as the
 	// backend last listed them, and folderViews what the dashboard holds
@@ -58,19 +61,22 @@ type Dashboard struct {
 	foldersAsked bool
 	// applications are the folders of this Mac's /Applications as last
 	// listed off the main thread.
-	applications     []string
+	applications     *ui.Signal[[]string]
 	applicationsBusy bool
 	applicationsAt   time.Time
 
-	sidebarWidth   float32
+	sidebarWidth   *ui.Signal[float32]
 	saveProblem    string
 	foldersProblem string
 	// destroyingID is the ID of the sandbox whose Destroy confirmation
 	// alert is open, empty when none is open.
-	destroyingID string
+	destroyingID   string
+	destroyingOpen *ui.Signal[bool]
 	// opening is the Opening while the window shows it, and nil once it
 	// gave way to the page.
-	opening *opening
+	opening *ui.Signal[*opening]
+	// rev increments whenever non-signal dashboard state changes.
+	rev *ui.Signal[uint64]
 }
 
 // New returns a dashboard of the saved configs. update is how goroutines
@@ -80,20 +86,59 @@ type Dashboard struct {
 // MinWindowWidth by MinWindowHeight.
 func New(backend Backend, configs []sandbox.Config, update func(func()), setMinimum func(width, height int)) *Dashboard {
 	d := &Dashboard{
-		backend:      backend,
-		update:       update,
-		setMinimum:   setMinimum,
-		minimum:      [2]int{MinWindowWidth, MinWindowHeight},
-		configs:      configs,
-		views:        map[string]*sandboxView{},
-		folderViews:  map[string]*sharedFolderView{},
-		newTerminal:  terminal.New,
-		sidebarWidth: sidebarWidth,
+		backend:        backend,
+		post:           update,
+		setMinimum:     setMinimum,
+		minimum:        [2]int{MinWindowWidth, MinWindowHeight},
+		configs:        configs,
+		views:          map[string]*sandboxView{},
+		folderViews:    map[string]*sharedFolderView{},
+		newTerminal:    terminal.New,
+		selected:       ui.NewSignal(""),
+		applications:   ui.NewSignalFunc[[]string](nil, slices.Equal),
+		sidebarWidth:   ui.NewSignal[float32](sidebarWidth),
+		destroyingOpen: ui.NewSignal(false),
+		opening:        ui.NewSignal[*opening](nil),
+		rev:            ui.NewSignal[uint64](0),
+	}
+	d.update = func(fn func()) {
+		update(func() {
+			if fn != nil {
+				fn()
+			}
+			d.touch()
+		})
 	}
 	if len(configs) > 0 {
-		d.selected = configs[0].ID
+		d.selected.Set(configs[0].ID)
 	}
 	return d
+}
+
+// touch wakes reactive bindings that read dashboard model state.
+func (d *Dashboard) touch() {
+	d.rev.Set(d.rev.Peek() + 1)
+}
+
+// NotifyRuntimeChange wakes the view after Backend.Runtime changes.
+// It must be called on the main thread.
+func (d *Dashboard) NotifyRuntimeChange() {
+	d.touch()
+}
+
+// writeClipboard puts text on the system clipboard when the window context
+// has been attached.
+func (d *Dashboard) writeClipboard(text string) {
+	if d.ctx != nil {
+		d.ctx.WriteClipboard(text)
+	}
+}
+
+// askDestroy opens the Destroy confirmation alert for id.
+func (d *Dashboard) askDestroy(id string) {
+	d.destroyingID = id
+	d.destroyingOpen.Set(true)
+	d.touch()
 }
 
 // Apply takes news of a sandbox. It must be called on the main thread.
@@ -102,6 +147,7 @@ func (d *Dashboard) Apply(u sandbox.Update) {
 	if v == nil {
 		return
 	}
+	defer d.touch()
 	switch {
 	case u.Status != nil:
 		was := running(v.status.State)
@@ -272,7 +318,8 @@ func (d *Dashboard) nameErrors(cfg sandbox.Config) []sandbox.FieldError {
 func (d *Dashboard) create() {
 	cfg := sandbox.NewConfig(newID(), d.freeName(func(n int) string { return fmt.Sprintf("Sandbox %d", n) }))
 	d.configs = append(d.configs, cfg)
-	d.selected = cfg.ID
+	d.selected.Set(cfg.ID)
+	d.touch()
 	d.save()
 }
 
@@ -290,11 +337,18 @@ func (d *Dashboard) listApplications() {
 	go func() {
 		names := d.backend.Applications()
 		d.update(func() {
-			d.applications = names
+			d.applications.Set(names)
 			d.applicationsBusy = false
 			d.applicationsAt = time.Now()
 		})
 	}()
+}
+
+// maybeListApplications refreshes /Applications if the listing is stale.
+func (d *Dashboard) maybeListApplications() {
+	if d.applicationsAt.IsZero() || time.Since(d.applicationsAt) >= applicationsEvery {
+		d.listApplications()
+	}
 }
 
 // clone adds a copy of a sandbox, stopped, under another name bounded
@@ -325,7 +379,8 @@ func (d *Dashboard) clone(id string) {
 		return prefix + suffix
 	})
 	d.configs = append(d.configs, cfg)
-	d.selected = cfg.ID
+	d.selected.Set(cfg.ID)
+	d.touch()
 	d.save()
 }
 
@@ -342,6 +397,7 @@ func (d *Dashboard) destroy(id string) {
 	}
 	v.busy = true
 	v.closeLive()
+	d.touch()
 	go func() {
 		d.backend.Stop(id)
 		what := "Home"
@@ -363,8 +419,8 @@ func (d *Dashboard) destroy(id string) {
 					break
 				}
 			}
-			if d.selected == id {
-				d.selected = ""
+			if d.selected.Peek() == id {
+				d.selected.Set("")
 			}
 			d.save()
 		})
@@ -381,6 +437,7 @@ func (d *Dashboard) check(id string) {
 		return
 	}
 	v.showSetup = true
+	d.touch()
 	d.run(id)
 }
 
@@ -392,6 +449,7 @@ func (d *Dashboard) start(id string) {
 		return
 	}
 	v.showSetup = false
+	d.touch()
 	d.run(id)
 }
 
@@ -416,6 +474,7 @@ func (d *Dashboard) run(id string) {
 	if errs := d.backend.Validate(*cfg); len(errs) > 0 {
 		v.status = sandbox.Status{State: sandbox.StateError, Error: "Setup has errors: " + errs[0].Message}
 		v.errs = errs
+		d.touch()
 		return
 	}
 	live := v.live()
@@ -430,6 +489,7 @@ func (d *Dashboard) run(id string) {
 	v.status = sandbox.Status{State: sandbox.StateStarting}
 	v.gate, v.workstation, v.mcpCalls = sandbox.GateTelemetry{}, sandbox.WorkstationStatus{}, nil
 	v.running = copyConfig(*cfg)
+	d.touch()
 	started := copyConfig(*cfg)
 	go func() {
 		if live {
@@ -465,6 +525,7 @@ func (d *Dashboard) stop(id string) {
 	v.stopping = true
 	v.startSeq++
 	v.closeLive()
+	d.touch()
 	go func() {
 		d.backend.Stop(id)
 		d.update(func() {
@@ -477,46 +538,172 @@ func (d *Dashboard) stop(id string) {
 }
 
 // View builds the window's interface from the state.
-func (d *Dashboard) View(c *ui.Context) {
+func (d *Dashboard) View() {
+	c := ui.Current()
 	c.SetTheme(windowTheme)
-	d.services = c.Services()
-	defer d.fitWindow()
+	d.ctx = c
 	if !d.foldersAsked {
 		d.foldersAsked = true
 		d.listSharedFolders()
 	}
-	if d.openingView(c) {
-		return
-	}
-	folders := d.sharedFolderNames()
-	if len(d.configs) == 0 && len(folders) == 0 {
-		d.emptyView(c)
-		return
-	}
-	d.selectSomething(folders)
-	hidden, active := c.WindowHidden(), c.WindowActive()
-	if !hidden && active {
-		d.see()
-	}
-	selected := d.view(d.selected)
+
+	ui.Watch(func() struct {
+		opening bool
+		sel     string
+		side    float32
+		size    ui.Size
+		rev     uint64
+	} {
+		return struct {
+			opening bool
+			sel     string
+			side    float32
+			size    ui.Size
+			rev     uint64
+		}{
+			opening: d.opening.Get() != nil,
+			sel:     d.selected.Get(),
+			side:    d.sidebarWidth.Get(),
+			size:    c.Size().Get(),
+			rev:     d.rev.Get(),
+		}
+	}, func(_, _ struct {
+		opening bool
+		sel     string
+		side    float32
+		size    ui.Size
+		rev     uint64
+	}) {
+		d.fitWindow()
+		c.Post(d.fitWindow)
+	})
+
+	ui.Show(func() bool { return d.opening.Get() != nil },
+		func() { d.openingView() },
+		func() { d.mainView() },
+	)
+}
+
+func (d *Dashboard) mainView() {
+	ui.Show(func() bool {
+		d.rev.Get()
+		return len(d.configs) == 0 && len(d.sharedFolderNames()) == 0
+	},
+		func() { d.emptyView() },
+		func() { d.splitView() },
+	)
+}
+
+func (d *Dashboard) splitView() {
+	c := ui.Current()
+
+	ui.Watch(func() struct {
+		sel string
+		rev uint64
+	} {
+		return struct {
+			sel string
+			rev uint64
+		}{d.selected.Get(), d.rev.Get()}
+	}, func(_, _ struct {
+		sel string
+		rev uint64
+	}) {
+		d.selectSomething(d.sharedFolderNames())
+		if d.destroyingID != "" && d.config(d.destroyingID) == nil {
+			d.destroyingID = ""
+			d.destroyingOpen.Set(false)
+		}
+	})
+
+	ui.Watch(func() struct {
+		sel    string
+		hidden bool
+		active bool
+		rev    uint64
+	} {
+		return struct {
+			sel    string
+			hidden bool
+			active bool
+			rev    uint64
+		}{d.selected.Get(), c.WindowHidden().Get(), c.WindowActive().Get(), d.rev.Get()}
+	}, func(st, _ struct {
+		sel    string
+		hidden bool
+		active bool
+		rev    uint64
+	}) {
+		if !st.hidden && st.active {
+			d.see()
+		}
+	})
+
+	ui.Watch(d.destroyingOpen.Get, func(open, _ bool) {
+		if !open {
+			d.destroyingID = ""
+		}
+	})
+
+	sp := ui.Split(d.sidebarWidth, d.sidebarView, d.pageView)
+	sp.Style(s.Width(s.Fill), s.Height(s.Fill))
+
 	// The sidebar keeps its bounds, whatever its edge was dragged to and
 	// however the window was resized since: the width is written back, so
 	// that the divider stops where the sidebar does.
-	window, _ := c.Size()
-	page, _ := d.panesNeed()
-	d.sidebarWidth = fitSidebar(d.sidebarWidth, window, sidebarLeast(c.TitleBar().Left), page)
-	ui.Split(c, &d.sidebarWidth, func() { d.sidebarView(c, folders) }, func() {
-		if name, ok := sharedFolderOf(d.selected); ok {
-			d.folderView(name).view(c)
-		} else if selected != nil {
-			selected.view(c)
+	ui.Watch(func() struct {
+		width  float32
+		window float32
+		left   float32
+		sel    string
+		rev    uint64
+	} {
+		return struct {
+			width  float32
+			window float32
+			left   float32
+			sel    string
+			rev    uint64
+		}{
+			width:  d.sidebarWidth.Get(),
+			window: c.Size().Get().Width,
+			left:   c.TitleBar().Get().Left,
+			sel:    d.selected.Get(),
+			rev:    d.rev.Get(),
 		}
-	}).Fill()
+	}, func(st, _ struct {
+		width  float32
+		window float32
+		left   float32
+		sel    string
+		rev    uint64
+	}) {
+		least := sidebarLeast(st.left)
+		page, _ := d.panesNeed()
+		firstMax := max(min(st.window*sidebarShare, st.window-1-page), least)
+		if st.window > 0 {
+			sp.Limits(ui.SplitLimits{FirstMin: least, FirstMax: firstMax, SecondMin: page})
+			if fitted := fitSidebar(st.width, st.window, least, page); fitted != st.width {
+				d.sidebarWidth.Set(fitted)
+			}
+		}
+	})
 
-	if d.destroyingID != "" {
-		if cfg := d.config(d.destroyingID); cfg != nil {
-			open := true
-			question := fmt.Sprintf("Destroy “%s”?", cfg.Name)
+	ui.AlertDialog(
+		d.destroyingOpen,
+		func() string {
+			d.rev.Get()
+			if cfg := d.config(d.destroyingID); cfg != nil {
+				return fmt.Sprintf("Destroy “%s”?", cfg.Name)
+			}
+			return ""
+		},
+		func() string {
+			d.rev.Get()
+			cfg := d.config(d.destroyingID)
+			if cfg == nil {
+				return ""
+			}
 			consequence := "Deletes this sandbox’s Setup and Home (/workspace), including installed agents and logins."
 			if cfg.HostTools.Enabled {
 				consequence += " Host Tool Scratch will also be deleted."
@@ -524,27 +711,49 @@ func (d *Dashboard) View(c *ui.Context) {
 			if cfg.SharedFolder != "" {
 				consequence += fmt.Sprintf(" Shared Folder “%s” will be kept.", cfg.SharedFolder)
 			}
-			choice := ui.AlertDialogWith(c, &open, question, consequence,
-				ui.AlertButton{Label: "Cancel"}, ui.AlertButton{Label: "Destroy", Destructive: true})
-			if !open {
-				d.destroyingID = ""
-			}
-			if choice == 1 {
-				d.destroy(cfg.ID)
-			}
-		} else {
+			return consequence
+		},
+		ui.AlertButton{Label: "Cancel"},
+		ui.AlertButton{Label: "Destroy", Destructive: true, OnClick: func() {
+			id := d.destroyingID
 			d.destroyingID = ""
+			if id != "" {
+				d.destroy(id)
+			}
+		}},
+	)
+}
+
+func (d *Dashboard) pageView() {
+	ui.DynamicOn(func() string {
+		sel := d.selected.Get()
+		d.rev.Get()
+		if name, ok := sharedFolderOf(sel); ok {
+			if slices.Contains(d.sharedFolderNames(), name) {
+				return sel
+			}
+			return ""
 		}
-	}
+		if d.config(sel) != nil {
+			return sel
+		}
+		return ""
+	}, func(sel string) {
+		if name, ok := sharedFolderOf(sel); ok {
+			d.folderView(name).view()
+		} else if selected := d.view(sel); selected != nil {
+			selected.view()
+		}
+	})
 }
 
 // panesNeed is the least room the Panes of the page shown take, where
 // the page shows Panes: nothing otherwise.
 func (d *Dashboard) panesNeed() (width, height float32) {
-	if d.opening != nil {
+	if d.opening.Peek() != nil {
 		return 0, 0
 	}
-	if v := d.views[d.selected]; v != nil && v.panesShown() {
+	if v := d.views[d.selected.Peek()]; v != nil && v.panesShown() {
 		return v.root.needs(nil, false)
 	}
 	return 0, 0
@@ -557,15 +766,19 @@ func (d *Dashboard) panesNeed() (width, height float32) {
 func (d *Dashboard) windowNeeds() [2]int {
 	least := [2]int{MinWindowWidth, MinWindowHeight}
 	width, height := d.panesNeed()
-	v := d.views[d.selected]
-	if width == 0 || v.room.W <= 0 || v.room.H <= 0 {
+	v := d.views[d.selected.Peek()]
+	if width == 0 || v == nil {
+		return least
+	}
+	room := v.roomBounds()
+	if room.W <= 0 || room.H <= 0 {
 		return least
 	}
 	// The Panes reach the window's right and lower edges: what stands
 	// around them stands left of them and over them.
 	return [2]int{
-		max(least[0], int(math.Ceil(float64(v.room.X+width)))),
-		max(least[1], int(math.Ceil(float64(v.room.Y+height)))),
+		max(least[0], int(math.Ceil(float64(room.X+width)))),
+		max(least[1], int(math.Ceil(float64(room.Y+height)))),
 	}
 }
 
@@ -577,14 +790,16 @@ func (d *Dashboard) fitWindow() {
 		return
 	}
 	d.minimum = needs
-	d.update(func() { d.setMinimum(needs[0], needs[1]) })
+	if d.setMinimum != nil {
+		d.post(func() { d.setMinimum(needs[0], needs[1]) })
+	}
 }
 
 // see takes note of what the user looks at now, before anything of this
 // frame is built: what is in sight needs them no longer.
 func (d *Dashboard) see() {
-	if v := d.views[d.selected]; v != nil {
-		v.see()
+	if v := d.views[d.selected.Peek()]; v != nil && v.see() {
+		d.touch()
 	}
 }
 
@@ -592,55 +807,57 @@ func (d *Dashboard) see() {
 // first sandbox, or else the first Shared Folder, where what was shown
 // is gone.
 func (d *Dashboard) selectSomething(folders []string) {
-	if d.config(d.selected) != nil {
+	sel := d.selected.Peek()
+	if d.config(sel) != nil {
 		return
 	}
-	if name, ok := sharedFolderOf(d.selected); ok && slices.Contains(folders, name) {
+	if name, ok := sharedFolderOf(sel); ok && slices.Contains(folders, name) {
 		return
 	}
 	switch {
 	case len(d.configs) > 0:
-		d.selected = d.configs[0].ID
+		d.selected.Set(d.configs[0].ID)
 	case len(folders) > 0:
-		d.selected = sharedFolderKey(folders[0])
+		d.selected.Set(sharedFolderKey(folders[0]))
 	}
 }
 
-func (d *Dashboard) emptyView(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Fill().Center().Gap(t.Space(2.5)).DragWindow().Children(func() {
-		ui.Text(c, "No sandboxes yet").FontSize(textNotice).Bold().Font(chromeFont)
-		ui.Text(c, "Create a sandbox to run agents in an isolated workstation behind a gate you configure.").
-			TextColor(t.TextMuted)
-		d.runtimeBanner(c)
-		if ui.PrimaryButton(c.Key("new-sandbox"), "New Sandbox").Clicked() {
-			d.create()
-		}
+func (d *Dashboard) emptyView() {
+	t := ui.Current().Theme()
+	ui.Column().Style(
+		s.Width(s.Fill), s.Height(s.Fill),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.Gap(t.Space(2.5)),
+	).DragWindow().Children(func() {
+		ui.Text("No sandboxes yet").Style(s.FontSize(textNotice), s.FontWeight(s.Bold), s.Font(chromeFont))
+		ui.Text("Create a sandbox to run agents in an isolated workstation behind a gate you configure.").
+			Style(s.TextColor(t.TextMuted))
+		d.runtimeBanner()
+		ui.PrimaryButton("New Sandbox").Key("new-sandbox").OnClick(d.create)
 	})
 }
 
 // banner says loudly that something is wrong.
-func banner(c *ui.Context, text string) {
-	t := c.Theme()
-	ui.Row(c).Shrink(0).Padding(t.Space(2), t.Space(3)).Background(t.Danger).Children(func() {
-		ui.Text(c, text).TextColor(onStatus)
+func banner[T ui.StringValue](text T) {
+	t := ui.Current().Theme()
+	ui.Row().Style(s.NoShrink(true), s.Padding(t.Space(2), t.Space(3)), s.Background(t.Danger)).Children(func() {
+		ui.Text(text).Style(s.TextColor(onStatus))
 	})
 }
 
 // runtimeBanner says, loudly, what is wrong where sandboxes run, and
 // the last thing that went wrong outside any sandbox.
-func (d *Dashboard) runtimeBanner(c *ui.Context) {
-	runtime := d.backend.Runtime()
-	if runtime.ConfigProblem != "" {
-		banner(c, runtime.ConfigProblem)
-	}
-	if runtime.Problem != "" {
-		banner(c, runtime.Problem)
-	}
-	if d.saveProblem != "" {
-		banner(c, d.saveProblem)
-	}
-	if d.foldersProblem != "" {
-		banner(c, d.foldersProblem)
-	}
+func (d *Dashboard) runtimeBanner() {
+	ui.Show(func() bool { d.rev.Get(); return d.backend.Runtime().ConfigProblem != "" }, func() {
+		banner(func() string { d.rev.Get(); return d.backend.Runtime().ConfigProblem })
+	})
+	ui.Show(func() bool { d.rev.Get(); return d.backend.Runtime().Problem != "" }, func() {
+		banner(func() string { d.rev.Get(); return d.backend.Runtime().Problem })
+	})
+	ui.Show(func() bool { d.rev.Get(); return d.saveProblem != "" }, func() {
+		banner(func() string { d.rev.Get(); return d.saveProblem })
+	})
+	ui.Show(func() bool { d.rev.Get(); return d.foldersProblem != "" }, func() {
+		banner(func() string { d.rev.Get(); return d.foldersProblem })
+	})
 }

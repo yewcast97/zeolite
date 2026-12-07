@@ -191,7 +191,7 @@ func (h *harness) painted() int {
 // in a window of the app's first size.
 func openingHarness(t *testing.T) *harness {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
-	h.tt.SetSize(1280, 860)
+	h.tt.Resize(1280, 860)
 	h.d.ShowOpening()
 	return h
 }
@@ -201,10 +201,10 @@ func openingHarness(t *testing.T) *harness {
 func TestTheOpeningGivesWayToThePage(t *testing.T) {
 	h := openingHarness(t)
 	h.tt.Frame()
-	if h.d.opening == nil || h.tt.HasText("Research") {
+	if h.d.opening.Peek() == nil || h.tt.HasText("Research") {
 		t.Fatalf("at its first frame the window shows %q, want the Opening alone", h.tt.Texts())
 	}
-	if _, ok := h.tt.Access("Skip Opening"); !ok {
+	if _, ok := h.tt.AccessNamed("Skip Opening"); !ok {
 		t.Error("the Opening has no label for whoever does not see it")
 	}
 	h.tt.Advance(openingLasts / 3)
@@ -217,17 +217,17 @@ func TestTheOpeningGivesWayToThePage(t *testing.T) {
 	if string(early) == string(h.tt.Image().Pix) {
 		t.Error("the Opening's picture is the same a second later")
 	}
-	if h.d.opening == nil || h.tt.HasText("Research") {
+	if h.d.opening.Peek() == nil || h.tt.HasText("Research") {
 		t.Fatal("the Opening gave way before it had lasted")
 	}
 	h.tt.Advance(openingLasts / 3)
 	h.tt.Frame()
-	if h.d.opening != nil || !h.tt.HasText("Research") {
+	if h.d.opening.Peek() != nil || !h.tt.HasText("Research") {
 		t.Fatalf("once the Opening had lasted the window shows %q, want the page", h.tt.Texts())
 	}
 	// It does not come back.
 	h.tt.Advance(openingLasts)
-	if h.d.opening != nil || !h.tt.HasText("Research") {
+	if h.d.opening.Peek() != nil || !h.tt.HasText("Research") {
 		t.Error("the Opening came back")
 	}
 }
@@ -236,19 +236,19 @@ func TestTheOpeningGivesWayToThePage(t *testing.T) {
 // presses what has the keyboard.
 func TestTheOpeningIsSkipped(t *testing.T) {
 	for name, skip := range map[string]func(h *harness){
-		"a click": func(h *harness) { h.tt.ClickAt(640, 430) },
+		"a click": func(h *harness) { h.tt.ClickAt(ui.Point{X: 640, Y: 430}) },
 		"Escape":  func(h *harness) { h.tt.Key(0, ui.KeyEscape) },
 		"Enter":   func(h *harness) { h.tt.Key(0, ui.KeyEnter) },
 	} {
 		h := openingHarness(t)
 		h.tt.Frame()
 		h.tt.Advance(openingLasts / 4)
-		if h.d.opening == nil {
+		if h.d.opening.Peek() == nil {
 			t.Fatalf("%s: the Opening was gone before anything was done", name)
 		}
 		skip(h)
 		h.tt.Frame()
-		if h.d.opening != nil || !h.tt.HasText("Research") {
+		if h.d.opening.Peek() != nil || !h.tt.HasText("Research") {
 			t.Errorf("after %s the window shows %q, want the page", name, h.tt.Texts())
 		}
 	}
@@ -260,12 +260,12 @@ func TestTheOpeningIsNotShownWhereItIsNotWanted(t *testing.T) {
 	h := openingHarness(t)
 	h.tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	h.tt.Frame()
-	if h.d.opening != nil || !h.tt.HasText("Research") {
+	if h.d.opening.Peek() != nil || !h.tt.HasText("Research") {
 		t.Errorf("with less motion asked for, the window shows %q, want the page", h.tt.Texts())
 	}
 	plain := newHarness(t, []sandbox.Config{gated("s1", "Research")})
 	plain.tt.Frame()
-	if plain.d.opening != nil || !plain.tt.HasText("Research") {
+	if plain.d.opening.Peek() != nil || !plain.tt.HasText("Research") {
 		t.Errorf("a dashboard that was not told to shows %q, want the page", plain.tt.Texts())
 	}
 }

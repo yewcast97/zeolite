@@ -26,7 +26,7 @@ func browsing(t *testing.T, width, height int, tabs ...viewport.BrowserTab) (*ha
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Plain")}, browser)
-	h.tt.SetSize(width, height)
+	h.tt.Resize(float32(width), float32(height))
 	h.backend.browse(tabs...)
 	v := h.d.view("s1")
 	v.running = cfg
@@ -48,7 +48,7 @@ func (h *harness) paneAt(pane int) ui.Rect {
 // another adds a Pane by a control of a strip, and waits for its shell.
 func (h *harness) another(label string) {
 	h.t.Helper()
-	v := h.d.views[h.d.selected]
+	v := h.d.views[h.d.selected.Peek()]
 	n := len(v.panes)
 	h.click(label)
 	h.settle("another Pane's shell", func() bool {
@@ -110,7 +110,7 @@ func TestAPaneShowsABrowserInTheSessionsPlace(t *testing.T) {
 		t.Errorf("over a plain shell the control says %s", told)
 	}
 	vp := h.showBrowser(0)
-	h.settle("the browser's Browser Tab in the Pane", func() bool { return vp.bitmap != nil && vp.address == homeTab.Address })
+	h.settle("the browser's Browser Tab in the Pane", func() bool { return vp.bitmap.Peek() != nil && vp.address.Peek() == homeTab.Address })
 	if _, over := shell.state(); !over || len(v.sessions) != 0 || v.panes[0].session != nil {
 		t.Fatalf("the plain shell of a Pane that shows a browser is closed: %v; the sandbox holds %d sessions", over, len(v.sessions))
 	}
@@ -151,7 +151,7 @@ func TestAPaneShowsABrowserInTheSessionsPlace(t *testing.T) {
 		t.Errorf("over an Agent Session the control says %s", told)
 	}
 	vp = h.showBrowser(0)
-	h.settle("the Browser Tab that stayed, in the Pane again", func() bool { return vp.bitmap != nil && vp.tab == "t1" && vp.stream != nil })
+	h.settle("the Browser Tab that stayed, in the Pane again", func() bool { return vp.bitmap.Peek() != nil && vp.tab == "t1" && vp.stream != nil })
 	if _, over := agent.state(); over || len(v.sessions) != 1 || !h.says("Claude Code, Hidden") {
 		t.Fatalf("the Agent Session of a Pane that shows a browser is closed: %v: %q", over, h.tt.Texts())
 	}
@@ -206,9 +206,9 @@ func TestSeveralPanesShowTheBrowserAtOnce(t *testing.T) {
 	one := h.showBrowser(0)
 	two := h.showBrowser(1)
 	h.settle("both Panes to show a Browser Tab", func() bool {
-		return one.bitmap != nil && two.bitmap != nil && one.stream != nil && two.stream != nil
+		return one.bitmap.Peek() != nil && two.bitmap.Peek() != nil && one.stream != nil && two.stream != nil
 	})
-	if one.tab != "t2" || two.tab != "t1" || one.address != docsTab.Address || two.address != homeTab.Address {
+	if one.tab != "t2" || two.tab != "t1" || one.address.Peek() != docsTab.Address || two.address.Peek() != homeTab.Address {
 		t.Fatalf("the Panes show the Browser Tabs %q and %q, want the browser's first and then its second", one.tab, two.tab)
 	}
 	// Both draw at once: each stream is asked for frames while the other
@@ -242,8 +242,8 @@ func TestSeveralPanesShowTheBrowserAtOnce(t *testing.T) {
 	if got := h.backend.opens(); len(got) != 2 || one.tab != "t2" || two.tab != "t1" || one.stream == nil || two.stream == nil {
 		t.Fatalf("changing places opened %d streams; the Viewports show %q and %q", len(got), one.tab, two.tab)
 	}
-	if at, ok := h.tt.Find("Address of Pane 1"); !ok || v.panes[0].viewport.address != homeTab.Address || at.W <= 0 {
-		t.Errorf("after they changed places the first Pane's Address Bar holds %q", v.panes[0].viewport.address)
+	if at, ok := h.tt.Find("Address of Pane 1"); !ok || v.panes[0].viewport.address.Peek() != homeTab.Address || at.W <= 0 {
+		t.Errorf("after they changed places the first Pane's Address Bar holds %q", v.panes[0].viewport.address.Peek())
 	}
 
 	// A third Pane: every Browser Tab is shown, so a blank one is opened
@@ -252,13 +252,13 @@ func TestSeveralPanesShowTheBrowserAtOnce(t *testing.T) {
 	h.settle("a blank Browser Tab for the third Pane", func() bool {
 		return three.tab == "link1" && three.stream != nil && h.tt.Focused("Address of Pane 3")
 	})
-	if got := h.backend.linksOpened(); len(got) != 1 || got[0] != "s1 "+blankAddress || three.address != "" {
-		t.Fatalf("the browser was asked for %q, and the Address Bar holds %q", got, three.address)
+	if got := h.backend.linksOpened(); len(got) != 1 || got[0] != "s1 "+blankAddress || three.address.Peek() != "" {
+		t.Fatalf("the browser was asked for %q, and the Address Bar holds %q", got, three.address.Peek())
 	}
 	h.tt.Type("example.net")
 	h.tt.Frame()
-	if three.address != "example.net" {
-		t.Errorf("what was typed for the new Browser Tab is %q in its Address Bar", three.address)
+	if three.address.Peek() != "example.net" {
+		t.Errorf("what was typed for the new Browser Tab is %q in its Address Bar", three.address.Peek())
 	}
 
 	// Close Browser Tab where every other tab is shown by another Pane:
@@ -287,7 +287,7 @@ func TestTheBrowsersControlIsDimmedAndSaysWhy(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.backend.browse(homeTab)
 	v := h.d.view("s1")
 	v.running = cfg
@@ -301,7 +301,7 @@ func TestTheBrowsersControlIsDimmedAndSaysWhy(t *testing.T) {
 		if !ok {
 			t.Fatalf("no %s: %q", label, h.tt.Texts())
 		}
-		h.tt.ClickAt(at.X+at.W/2, at.Y+at.H/2)
+		h.tt.ClickAt(ui.Point{X: at.X+at.W/2, Y: at.Y+at.H/2})
 		for range 3 {
 			h.settle("a frame", func() bool { return true })
 		}
@@ -397,7 +397,7 @@ func TestAPaneThatShowsABrowserKeepsItsSize(t *testing.T) {
 	h.another(beside(0))
 	h.another(below(1))
 	vp := h.showBrowser(1)
-	h.settle("the browser in the second Pane", func() bool { return vp.bitmap != nil })
+	h.settle("the browser in the second Pane", func() bool { return vp.bitmap.Peek() != nil })
 	kept := func() {
 		t.Helper()
 		for i, p := range v.panes {
@@ -444,8 +444,7 @@ func TestAPaneThatShowsABrowserKeepsItsSize(t *testing.T) {
 	// A double click puts a divider back in the middle, where both have
 	// room.
 	two = h.paneAt(1)
-	h.tt.ClickAt(two.X+two.W/2, two.Y+two.H)
-	h.tt.ClickAt(two.X+two.W/2, two.Y+two.H)
+	h.doubleClickAt(two.X+two.W/2, two.Y+two.H)
 	h.settle("a frame", func() bool { return true })
 	if two, three := h.paneAt(1), h.paneAt(2); two.H < three.H-1 || two.H > three.H+1 {
 		t.Errorf("after a double click on their divider the Panes are %v and %v high", two.H, three.H)
@@ -456,7 +455,7 @@ func TestAPaneThatShowsABrowserKeepsItsSize(t *testing.T) {
 	// sidebar leaves it that, in a window narrow enough for that to be
 	// less than its fifth.
 	width = 640
-	h.tt.SetSize(640, 900)
+	h.tt.Resize(640, 900)
 	h.settle("the narrower window", func() bool { return true })
 	h.settle("a frame", func() bool { return true })
 	needs, _ := v.root.needs(nil, false)
@@ -487,13 +486,13 @@ func TestNoPaneIsAddedThatWouldPressABrowsersPane(t *testing.T) {
 	h, v, _ := browsing(t, 1200, 900, docsTab, homeTab)
 	h.another(beside(0))
 	one, two := h.showBrowser(0), h.showBrowser(1)
-	h.settle("two browsers side by side", func() bool { return one.bitmap != nil && two.bitmap != nil })
+	h.settle("two browsers side by side", func() bool { return one.bitmap.Peek() != nil && two.bitmap.Peek() != nil })
 	for i := range 2 {
 		if why := v.cannotDivide(v.panes[i], false); why != tightAcross {
 			t.Fatalf("Add Pane Beside on %s, beside two browsers in a page of %v, says %q", paneName(i), v.room.W, why)
 		}
 		at, _ := h.tt.Find(beside(i))
-		h.tt.ClickAt(at.X+at.W/2, at.Y+at.H/2)
+		h.tt.ClickAt(ui.Point{X: at.X+at.W/2, Y: at.Y+at.H/2})
 		h.settle("a frame", func() bool { return true })
 		if told := strings.Split(h.told(beside(i)), "|"); !slices.Contains(told, tightAcross) {
 			t.Errorf("the dimmed Add Pane Beside says %q", told)
@@ -549,7 +548,7 @@ func TestTheWindowsLeastSizeFollowsThePanes(t *testing.T) {
 	}
 	// One browser's Pane fits the window's own least: nothing is told.
 	one := h.showBrowser(0)
-	h.settle("the browser", func() bool { return one.bitmap != nil })
+	h.settle("the browser", func() bool { return one.bitmap.Peek() != nil })
 	for range 3 {
 		h.settle("a frame", func() bool { return true })
 	}
@@ -561,7 +560,7 @@ func TestTheWindowsLeastSizeFollowsThePanes(t *testing.T) {
 	// line between.
 	h.another(beside(0))
 	h.showBrowser(1)
-	wide := [2]int{int(h.d.sidebarWidth) + 1 + 2*viewportMinWidth + 1, MinWindowHeight}
+	wide := [2]int{int(h.d.sidebarWidth.Peek()) + 1 + 2*viewportMinWidth + 1, MinWindowHeight}
 	told("two browsers side by side", wide)
 	// A third under them needs the Header, its line, and twice 340 with
 	// a line between.
@@ -603,7 +602,7 @@ func TestTheWindowsLeastSizeFollowsThePanes(t *testing.T) {
 func TestAViewportSaysThatItsBrowserTabIsBehind(t *testing.T) {
 	h, _, _ := browsing(t, 1280, 900, homeTab)
 	vp := h.showBrowser(0)
-	h.settle("the browser", func() bool { return vp.bitmap != nil && vp.stream != nil })
+	h.settle("the browser", func() bool { return vp.bitmap.Peek() != nil && vp.stream != nil })
 	stream := h.backend.opens()[0]
 	if h.tt.HasText(behindSays) || stream.sawInput("front") {
 		t.Fatalf("a Browser Tab in front is said to be behind, or was brought forward: %q", h.tt.Texts())
@@ -611,14 +610,14 @@ func TestAViewportSaysThatItsBrowserTabIsBehind(t *testing.T) {
 
 	h.backend.putBehind("t1", true)
 	h.settle("the Viewport to say that its Browser Tab is behind", func() bool { return h.tt.HasText(behindSays) })
-	if !h.says(viewport1) || vp.bitmap == nil || stream.sawInput("front") {
+	if !h.says(viewport1) || vp.bitmap.Peek() == nil || stream.sawInput("front") {
 		t.Fatalf("behind another, the Viewport shows %q", h.tt.Texts())
 	}
 	// A press on its frames brings it forward, and the page gets none of
 	// that press.
 	inputs := len(stream.inputsSince(0))
 	box, _ := h.tt.Find(viewport1)
-	h.tt.ClickAt(box.X+box.W/2, box.Y+box.H/2)
+	h.tt.ClickAt(ui.Point{X: box.X+box.W/2, Y: box.Y+box.H/2})
 	h.settle("the Browser Tab to be brought forward", func() bool { return stream.sawInput("front") && !h.tt.HasText(behindSays) })
 	for _, input := range stream.inputsSince(inputs) {
 		if strings.HasPrefix(input, "mousePressed") || strings.HasPrefix(input, "mouseReleased") {
@@ -628,7 +627,7 @@ func TestAViewportSaysThatItsBrowserTabIsBehind(t *testing.T) {
 	asked := stream.timesAsked()
 	h.settle("frames again", func() bool { return stream.timesAsked() >= asked+3 })
 	// In front, a press is the page's.
-	h.tt.ClickAt(box.X+box.W/2, box.Y+box.H/2)
+	h.tt.ClickAt(ui.Point{X: box.X+box.W/2, Y: box.Y+box.H/2})
 	h.settle("a press to reach the page", func() bool {
 		return slices.ContainsFunc(stream.inputsSince(inputs), func(in string) bool { return strings.HasPrefix(in, "mousePressed") })
 	})
@@ -639,15 +638,15 @@ func TestAnInactiveTabCanBeBroughtForwardBeforeItsFirstFrame(t *testing.T) {
 	h.backend.putBehind(homeTab.ID, true)
 	vp := h.showBrowser(0)
 	h.settle("the inactive tab notice", func() bool { return h.tt.HasText(behindSays) })
-	if vp.bitmap != nil {
+	if vp.bitmap.Peek() != nil {
 		t.Fatal("the inactive tab produced a frame")
 	}
 	box, ok := h.tt.Find(viewport1)
 	if !ok {
 		t.Fatal("the inactive tab has no click target")
 	}
-	h.tt.ClickAt(box.X+box.W/2, box.Y+box.H/2)
-	h.settle("the tab's first frame", func() bool { return vp.bitmap != nil && !h.tt.HasText(behindSays) })
+	h.tt.ClickAt(ui.Point{X: box.X+box.W/2, Y: box.Y+box.H/2})
+	h.settle("the tab's first frame", func() bool { return vp.bitmap.Peek() != nil && !h.tt.HasText(behindSays) })
 }
 
 // Listing errors surface in a choosing Viewport so it does not stay
@@ -667,7 +666,7 @@ func TestBrowserListingErrorShowsInViewportAndRecovers(t *testing.T) {
 	h.backend.mu.Unlock()
 	h.click("Try Again")
 	h.settle("the Viewport to recover after Try Again", func() bool {
-		return vp.bitmap != nil && vp.tab == homeTab.ID && vp.err == ""
+		return vp.bitmap.Peek() != nil && vp.tab == homeTab.ID && vp.err == ""
 	})
 }
 
@@ -678,7 +677,7 @@ func TestOpenLinkFallsBackToClipboardWhenBrowserUnavailableOrMemoryFull(t *testi
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg}, browser)
-	h.tt.SetSize(1280, 900)
+	h.tt.Resize(1280, 900)
 	h.backend.browse(homeTab)
 	v := h.d.view("s1")
 	v.running = cfg
@@ -1031,14 +1030,14 @@ func TestViewportAddressUndoDoesNotCrossViewports(t *testing.T) {
 		}
 	}
 	vp1 := h.showBrowser(0)
-	h.settle("the first Viewport Stream", func() bool { return vp1.bitmap != nil && len(h.backend.opens()) == 1 })
-	h.settle("the Address Bar to show the tab's address", func() bool { return vp1.address == homeTab.Address })
+	h.settle("the first Viewport Stream", func() bool { return vp1.bitmap.Peek() != nil && len(h.backend.opens()) == 1 })
+	h.settle("the Address Bar to show the tab's address", func() bool { return vp1.address.Peek() == homeTab.Address })
 
 	h.click("Address of Pane 1")
 	h.tt.Key(ui.Cmd, ui.KeyA)
 	h.tt.Type("https://first.example")
 	h.tt.Frame()
-	if got := vp1.address; got != "https://first.example" {
+	if got := vp1.address.Peek(); got != "https://first.example" {
 		t.Fatalf("first Viewport address = %q, want https://first.example", got)
 	}
 
@@ -1049,14 +1048,14 @@ func TestViewportAddressUndoDoesNotCrossViewports(t *testing.T) {
 		return v.panes[0].viewport == nil && v.panes[0].session != nil && closed(first)
 	})
 	vp2 := h.showBrowser(0)
-	h.settle("the second Viewport Stream", func() bool { return vp2.bitmap != nil && len(h.backend.opens()) == 2 })
-	h.settle("the fresh Address Bar", func() bool { return vp2.address == homeTab.Address })
+	h.settle("the second Viewport Stream", func() bool { return vp2.bitmap.Peek() != nil && len(h.backend.opens()) == 2 })
+	h.settle("the fresh Address Bar", func() bool { return vp2.address.Peek() == homeTab.Address })
 
 	h.click("Address of Pane 1")
 	h.tt.Key(ui.Cmd, ui.KeyZ)
 	h.tt.Frame()
 	h.tt.Frame()
-	if got := vp2.address; got != homeTab.Address {
+	if got := vp2.address.Peek(); got != homeTab.Address {
 		t.Errorf("undo in fresh Viewport's Address Bar restored %q, want %q", got, homeTab.Address)
 	}
 }

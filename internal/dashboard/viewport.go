@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/pack"
@@ -61,14 +62,14 @@ type viewportView struct {
 	// on the sandbox and no input overtakes another.
 	inputs chan func()
 
-	bitmap     *ui.Bitmap
+	bitmap     *ui.Signal[*ui.Bitmap]
 	frameW     int
 	frameH     int
 	pageW      float64
 	pageH      float64
 	boxW, boxH float32
-	// shown is signalled by each build of the view: the stream is asked
-	// for its next frame only after the one before was built into a
+	// shown is signalled by each painted frame of the view: the stream is asked
+	// for its next frame only after the one before was painted into a
 	// frame of the window, so a Viewport nobody sees asks for nothing.
 	shown chan struct{}
 
@@ -79,31 +80,34 @@ type viewportView struct {
 	// that no other Viewport shows: a listing later than since, the
 	// number of them when it began to wait.
 	tab      string
-	chosen   int
+	chosen   *ui.Signal[int]
 	choosing bool
 	since    int
 	wantGen  int64
 	// address is what the Address Bar holds: the address of the Browser
 	// Tab shown, or what is typed there while the bar has the keyboard.
-	// bar is the bar's field, and frames the box that shows the frames,
-	// which has the keyboard again once an address is sent.
-	address string
-	bar     ui.Handle
-	frames  ui.Handle
+	// bar is the bar's field, frames the box that shows the frames (which
+	// has the keyboard again once an address is sent), and root the
+	// Viewport's root column (repainted to pace the frame and tab loops).
+	address *ui.Signal[string]
+	bar     ui.Element
+	frames  ui.Element
+	root    ui.Element
 	// sent is the address the Browser Tab shown was last sent to, and
 	// sentFrom the address the browser listed for it then: until it
 	// lists another, the tab is on its way, and the bar holds sent.
 	sent, sentFrom string
-	// toBar is whether the Address Bar is to have the keyboard at the
-	// next build: a new Browser Tab's.
+	// toBar is whether the Address Bar is to have the keyboard once the
+	// bar is mounted: a new Browser Tab's.
 	toBar bool
 	// closing is the stream whose Browser Tab the browser is being asked
 	// to close.
 	closing ViewportStream
 	// caretX and caretY are where the pointer was last pressed on the
-	// frames, in their box: what an input method composes shows there,
+	// frames, in window DIPs: what an input method composes shows there,
 	// the page's own caret being the page's to know.
 	caretX, caretY float32
+	composing      bool
 	// fronting is true after a pointer press on a behind Browser Tab
 	// brought it forward, so the matching release is not sent to the page.
 	fronting bool
@@ -116,7 +120,7 @@ func (vp *viewportView) close() {
 	if stream := vp.stream; stream != nil {
 		go stream.Close()
 	}
-	vp.stream, vp.cancel, vp.opening, vp.fronting = nil, nil, false, false
+	vp.stream, vp.cancel, vp.opening, vp.fronting, vp.composing = nil, nil, false, false, false
 }
 
 // live is whether a Pane still shows the Viewport: not once its Pane
@@ -163,7 +167,7 @@ func (vp *viewportView) open() {
 				// Browser Tab is the next to try.
 				if ctx.Err() == nil {
 					vp.opening, vp.err, vp.tab = false, err.Error(), ""
-					vp.chosen = vp.shownIndex()
+					vp.chosen.Set(vp.shownIndex())
 				}
 			})
 			return
@@ -182,7 +186,7 @@ func (vp *viewportView) open() {
 			}
 			stop()
 			vp.stream, vp.tab = stream, stream.Tab()
-			vp.chosen = vp.shownIndex()
+			vp.chosen.Set(vp.shownIndex())
 		})
 		go func() {
 			for {
@@ -209,7 +213,7 @@ func (vp *viewportView) open() {
 					vp.tab = ""
 					if other := vp.b.free(gone); other != "" {
 						vp.tab = other
-						vp.chosen = vp.shownIndex()
+						vp.chosen.Set(vp.shownIndex())
 						return
 					}
 					vp.err = "Viewport Stream ended: " + err.Error()
@@ -284,28 +288,53 @@ func (s *session) openLink(link string) bool {
 			shown[0].openTab(link, false, nil)
 			return true
 		}
-		if v.daemonReady(b.pack.Name) && !v.memoryIsNearlyFull() {
-			if added := v.divideFor(from); added != nil {
-				v.newViewport(added, b.pack).openTab(link, false, nil)
-				return true
-			}
+		if v.daemonReady(b.pack.Name) && !v.memoryIsNearlyFull() && v.canDivideFor(from) {
+			v.d.post(func() {
+				if !running(v.status.State) || v.paneOf(s) != from {
+					return
+				}
+				if shown := b.views(); len(shown) > 0 {
+					shown[0].openTab(link, false, nil)
+					return
+				}
+				if added := v.divideFor(from); added != nil {
+					v.newViewport(added, b.pack).openTab(link, false, nil)
+					return
+				}
+				v.copyLink(from, link)
+			})
+			return true
 		}
 	}
 	v.copyLink(from, link)
 	return true
 }
 
+func (v *sandboxView) canDivideFor(p *pane) bool {
+	leaf, _ := v.root.of(p)
+	if leaf == nil || !running(v.status.State) {
+		return false
+	}
+	size := p.bounds()
+	half := func(length float32) float32 { return (length - 1) / 2 }
+	if half(size.W) >= viewportMinWidth && size.H >= viewportMinHeight && v.cannotDivide(p, false) == "" {
+		return true
+	}
+	return size.W >= viewportMinWidth && half(size.H) >= viewportMinHeight && v.cannotDivide(p, true) == ""
+}
+
 // divideFor adds a Pane for a Viewport beside a Pane, or below it,
 // where the half it would have is as large as a Viewport takes: nil
 // where neither is, or the Pane cannot be divided.
 func (v *sandboxView) divideFor(p *pane) *pane {
+	size := p.bounds()
 	half := func(length float32) float32 { return (length - 1) / 2 }
-	if half(p.size.W) >= viewportMinWidth && p.size.H >= viewportMinHeight {
+	if half(size.W) >= viewportMinWidth && size.H >= viewportMinHeight {
 		if added := v.divide(p, false); added != nil {
 			return added
 		}
 	}
-	if p.size.W >= viewportMinWidth && half(p.size.H) >= viewportMinHeight {
+	if size.W >= viewportMinWidth && half(size.H) >= viewportMinHeight {
 		return v.divide(p, true)
 	}
 	return nil
@@ -343,7 +372,8 @@ func (vp *viewportView) openTab(address string, typing bool, then func(shown boo
 				// The browser lists it from now on.
 				vp.b.hurry()
 				if typing {
-					vp.toBar, vp.address = true, ""
+					vp.toBar = true
+					vp.address.Set("")
 				}
 			}
 			if then != nil {
@@ -359,21 +389,22 @@ func (vp *viewportView) openTab(address string, typing bool, then func(shown boo
 func (vp *viewportView) switchTo(tab string) {
 	vp.close()
 	vp.tab, vp.sent = tab, ""
-	vp.chosen = vp.shownIndex()
+	vp.chosen.Set(vp.shownIndex())
 }
 
 // navigate sends the Browser Tab shown to what the Address Bar holds,
 // and gives the keyboard back to the frames. The bar holds the address
 // it sent until the browser lists another than it was sent from.
-func (vp *viewportView) navigate(c *ui.Context) {
-	stream, address := vp.stream, viewport.Address(vp.address)
+func (vp *viewportView) navigate() {
+	stream, address := vp.stream, viewport.Address(vp.address.Peek())
 	if stream == nil || address == "" {
 		return
 	}
 	vp.sent = ""
 	vp.sentFrom = vp.shownAddress()
-	vp.sent, vp.address = address, address
-	vp.frames.Focus(c)
+	vp.sent = address
+	vp.address.Set(address)
+	vp.frames.Focus()
 	vp.send(func() { stream.Navigate(address) })
 }
 
@@ -424,14 +455,13 @@ func withBrowserTimeout(question func(context.Context)) {
 // nothing is selected, the clipboard stays as it is.
 func (vp *viewportView) copy(cut bool) {
 	stream, d := vp.stream, vp.sv.d
-	services := d.services
 	vp.send(func() {
 		withBrowserTimeout(func(ctx context.Context) {
 			text, err := stream.Selection(ctx)
 			if err != nil || text == "" {
 				return
 			}
-			d.update(func() { services.WriteClipboard(text) })
+			d.update(func() { d.writeClipboard(text) })
 			if cut {
 				stream.Edit(viewport.EditCut)
 			}
@@ -527,13 +557,15 @@ func (vp *viewportView) tabTitles() []string {
 // to the GPU as it is; anything else as RGBA.
 func (vp *viewportView) show(f viewport.Frame) {
 	b := f.Image.Bounds()
-	if vp.bitmap == nil || b.Dx() != vp.frameW || b.Dy() != vp.frameH {
+	bm := vp.bitmap.Peek()
+	if bm == nil || b.Dx() != vp.frameW || b.Dy() != vp.frameH {
 		vp.frameW, vp.frameH = b.Dx(), b.Dy()
-		vp.bitmap = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, vp.frameW, vp.frameH)))
+		bm = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, vp.frameW, vp.frameH)))
+		vp.bitmap.Set(bm)
 	}
 	vp.pageW, vp.pageH = f.PageWidth, f.PageHeight
 	if ycc, ok := f.Image.(*image.YCbCr); ok && ycc.SubsampleRatio == image.YCbCrSubsampleRatio420 {
-		vp.bitmap.UpdateYUV(&ui.YUVImage{
+		bm.UpdateYUV(&ui.YUVImage{
 			Format:    ui.I420,
 			Width:     b.Dx(),
 			Height:    b.Dy(),
@@ -542,9 +574,11 @@ func (vp *viewportView) show(f viewport.Frame) {
 			Matrix:    ui.BT601,
 			FullRange: true,
 		})
-		return
+	} else {
+		bm.Update(f.Image)
 	}
-	vp.bitmap.Update(f.Image)
+	vp.root.Repaint()
+	vp.frames.Repaint()
 }
 
 // toPage maps a point of the view's box to the page the frame shows,
@@ -594,196 +628,367 @@ func viewportMods(m ui.Modifiers) viewport.Modifiers {
 	return out
 }
 
-// handle forwards input to the stream, in the order it comes. A key
-// that goes back or forward in a history does so in the Browser Tab's:
-// a mouse's side buttons and a swipe between pages, which come as keys,
-// and Command with a bracket. The Edit menu's commands are the page's:
-// Copy and Cut put what is selected there on this Mac's clipboard, and
-// Paste types what the clipboard holds.
-func (vp *viewportView) handle(ev ui.InputEvent) bool {
+// onPointer forwards pointer press, drag move and release events (in
+// element-local DIPs) to the stream.
+func (vp *viewportView) onPointer(ev ui.PointerEvent) {
 	stream := vp.stream
 	if stream == nil {
-		return false
+		return
+	}
+	if vp.boxW <= 0 || vp.boxH <= 0 {
+		r := vp.frames.Bounds()
+		vp.boxW, vp.boxH = r.W, r.H
 	}
 	x, y := vp.toPage(ev.X, ev.Y)
 	mods := viewportMods(ev.Mods)
-	var send func()
 	switch ev.Kind {
-	case ui.InputPointerMove:
-		send = func() { stream.Pointer(viewport.PointerMoved, x, y, ev.Button, 0, mods) }
-	case ui.InputPointerDown:
-		vp.caretX, vp.caretY = ev.X, ev.Y
+	case ui.PointerMove:
+		vp.send(func() { stream.Pointer(viewport.PointerMoved, x, y, ev.Button, 0, mods) })
+	case ui.PointerPress:
+		vp.caretX, vp.caretY = ev.Window.X, ev.Window.Y
+		vp.frames.Focus()
 		// A press on the frames of a Browser Tab that stands behind
 		// another brings it forward, and is no press in its page.
 		if stream.Behind() {
 			vp.fronting = true
 			vp.send(func() { stream.Front() })
-			return true
+			return
 		}
 		vp.fronting = false
-		send = func() { stream.Pointer(viewport.PointerPressed, x, y, ev.Button, max(1, ev.Clicks), mods) }
-	case ui.InputPointerUp:
+		vp.send(func() { stream.Pointer(viewport.PointerPressed, x, y, ev.Button, max(1, ev.Clicks), mods) })
+	case ui.PointerRelease:
 		if vp.fronting {
 			vp.fronting = false
-			return true
+			return
 		}
-		send = func() { stream.Pointer(viewport.PointerReleased, x, y, ev.Button, max(1, ev.Clicks), mods) }
-	case ui.InputScroll:
-		send = func() { stream.Scroll(x, y, float64(ev.DX), float64(ev.DY), mods) }
-	case ui.InputText:
-		send = func() { stream.Text(ev.Text) }
-	case ui.InputCompose:
-		send = func() { stream.Compose(ev.Text, ev.Caret) }
-	case ui.InputCommand:
-		switch command, edits := editCommands[ev.Text]; {
-		case edits:
-			send = func() { stream.Edit(command) }
-		case ev.Text == "copy" || ev.Text == "cut":
-			vp.copy(ev.Text == "cut")
-			return true
-		case ev.Text == "paste":
-			text := vp.sv.d.services.ReadClipboard()
-			if text == "" {
-				return true
-			}
-			send = func() { stream.Text(text) }
-		default:
-			return false
-		}
-	case ui.InputKeyDown, ui.InputKeyUp:
-		down := ev.Kind == ui.InputKeyDown
-		back := ev.Key == ui.KeyBack || ev.Mods == ui.Super && ev.Key == ui.KeyBracketLeft
-		forward := ev.Key == ui.KeyForward || ev.Mods == ui.Super && ev.Key == ui.KeyBracketRight
-		if back || forward {
-			step := ViewportStream.Back
-			if forward {
-				step = ViewportStream.Forward
-			}
-			if down {
-				vp.along(step)
-			}
-			return true
-		}
-		key, ok := viewportKeys[ev.Key]
-		if !ok {
-			return false
-		}
-		send = func() { stream.PressKey(key, down, mods) }
-	default:
+		vp.send(func() { stream.Pointer(viewport.PointerReleased, x, y, ev.Button, max(1, ev.Clicks), mods) })
+	}
+}
+
+// onPointerMove forwards unpressed pointer moves (in element-local DIPs)
+// to the stream.
+func (vp *viewportView) onPointerMove(lx, ly float32) {
+	stream := vp.stream
+	if stream == nil {
+		return
+	}
+	if vp.boxW <= 0 || vp.boxH <= 0 {
+		r := vp.frames.Bounds()
+		vp.boxW, vp.boxH = r.W, r.H
+	}
+	x, y := vp.toPage(lx, ly)
+	mods := viewportMods(ui.Current().Modifiers())
+	vp.send(func() { stream.Pointer(viewport.PointerMoved, x, y, 0, 0, mods) })
+}
+
+// onScroll forwards wheel and touchpad scroll events to the stream.
+func (vp *viewportView) onScroll(ev ui.ScrollEvent) bool {
+	stream := vp.stream
+	if stream == nil {
 		return false
 	}
-	vp.send(send)
+	if vp.boxW <= 0 || vp.boxH <= 0 {
+		r := vp.frames.Bounds()
+		vp.boxW, vp.boxH = r.W, r.H
+	}
+	x, y := vp.toPage(ev.X, ev.Y)
+	mods := viewportMods(ev.Mods)
+	vp.send(func() { stream.Scroll(x, y, float64(ev.DX), float64(ev.DY), mods) })
 	return true
+}
+
+// onKey forwards non-printing key presses and history navigation keys to
+// the stream.
+func (vp *viewportView) onKey(ev ui.KeyEvent) bool {
+	return vp.handleKey(ev, true)
+}
+
+// KeyReleased implements the optional TextClient key-release hook.
+func (vp *viewportView) KeyReleased(ev ui.KeyEvent) bool {
+	return vp.handleKey(ev, false)
+}
+
+func (vp *viewportView) handleKey(ev ui.KeyEvent, down bool) bool {
+	stream := vp.stream
+	if stream == nil {
+		return false
+	}
+	back := ev.Key == ui.KeyBack || ev.Mods == ui.Super && ev.Key == ui.KeyBracketLeft
+	forward := ev.Key == ui.KeyForward || ev.Mods == ui.Super && ev.Key == ui.KeyBracketRight
+	if back || forward {
+		step := ViewportStream.Back
+		if forward {
+			step = ViewportStream.Forward
+		}
+		if down {
+			vp.along(step)
+		}
+		return true
+	}
+	key, ok := viewportKeys[ev.Key]
+	if !ok {
+		return false
+	}
+	mods := viewportMods(ev.Mods)
+	vp.send(func() { stream.PressKey(key, down, mods) })
+	return true
+}
+
+// InsertText implements ui.TextClient.
+func (vp *viewportView) InsertText(text string, _ bool, _, _ int) {
+	vp.composing = false
+	if stream := vp.stream; stream != nil {
+		vp.send(func() { stream.Text(text) })
+	}
+}
+
+// Compose implements ui.TextClient.
+func (vp *viewportView) Compose(text string, caret int, _ bool, _, _ int) {
+	vp.composing = text != ""
+	if stream := vp.stream; stream != nil {
+		vp.send(func() { stream.Compose(text, caret) })
+	}
+}
+
+// EndComposition implements ui.TextClient.
+func (vp *viewportView) EndComposition() {
+	if !vp.composing {
+		return
+	}
+	vp.composing = false
+	if stream := vp.stream; stream != nil {
+		vp.send(func() { stream.Compose("", 0) })
+	}
+}
+
+// TextInputState implements ui.TextClient, returning the last click's
+// position in window coordinates.
+func (vp *viewportView) TextInputState() ui.TextInputState {
+	return ui.TextInputState{Caret: ui.Rect{X: vp.caretX, Y: vp.caretY, W: 1, H: textBody}}
+}
+
+// Command handles Edit menu commands while the viewport frames have focus.
+func (vp *viewportView) Command(name string, run bool) bool {
+	stream := vp.stream
+	if stream == nil {
+		return false
+	}
+	if command, edits := editCommands[name]; edits {
+		if run {
+			vp.send(func() { stream.Edit(command) })
+		}
+		return true
+	}
+	switch name {
+	case "copy", "cut":
+		if run {
+			vp.copy(name == "cut")
+		}
+		return true
+	case "paste":
+		if run && vp.sv.d.ctx != nil {
+			if text := vp.sv.d.ctx.Clipboard().Text(); text != "" {
+				vp.send(func() { stream.Text(text) })
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // behindSays is what a Viewport says while its Browser Tab stands
 // behind another in the browser's window, where it draws nothing.
 const behindSays = "Browser Tab is inactive — click to bring to front"
 
-// view is the Viewport of the Pane called name, under the Pane's strip.
-func (vp *viewportView) view(c *ui.Context, name string) {
-	t := c.Theme()
-	// This build shows whatever frame the bitmap holds, and whatever
-	// Browser Tabs the browser last listed.
+func (vp *viewportView) signalShown() {
 	select {
 	case vp.shown <- struct{}{}:
 	default:
 	}
 	vp.b.seen()
-	if vp.err != "" {
-		ui.Column(c).Grow(1).FillWidth().Center().Gap(t.Space(2)).Padding(t.Space(3)).Children(func() {
-			ui.Text(c, vp.err).TextColor(t.Danger)
-			if ui.Button(c.Key("viewport-retry"), "Try Again").Clicked() {
-				vp.err = ""
-				// A Viewport that was left with no Browser Tab takes
-				// another.
-				if vp.tab == "" {
-					vp.choose()
-				}
-			}
-		})
-		return
-	}
-	// The strip's tab that its user chose is the Browser Tab to show. One
-	// that another Pane shows changes places with this one's: no two
-	// Panes show one Browser Tab.
-	if tabs := vp.b.tabs; vp.chosen != vp.shownIndex() && vp.chosen >= 0 && vp.chosen < len(tabs) {
-		want := tabs[vp.chosen].ID
-		if other := vp.b.shownBy(want, vp); other != nil {
-			vp.chosen = vp.shownIndex()
-			sv := vp.sv
-			sv.d.update(func() { sv.changePlaces(vp, other) })
-		} else {
-			vp.switchTo(want)
+}
+
+func (vp *viewportView) syncAddress() {
+	if !vp.bar.Focused() && !vp.toBar {
+		addr := vp.shownAddress()
+		if vp.address.Peek() != addr {
+			vp.address.Set(addr)
 		}
 	}
-	ready := vp.sv.daemonReady(vp.pack.Name)
-	if vp.stream == nil && !vp.opening && ready && vp.tab != "" {
-		vp.open()
+	if vp.toBar && vp.bar.Valid() {
+		vp.toBar = false
+		vp.bar.Focus()
 	}
-	behind := vp.stream != nil && vp.stream.Behind()
-	switch {
-	case vp.bitmap != nil || behind:
-	case !ready:
-		vp.sv.note(c, "Waiting for "+vp.pack.Title+" to be ready…")
-		return
-	default:
-		vp.sv.note(c, "Connecting to "+vp.pack.Title+"…")
-		return
-	}
-	if len(vp.b.tabs) > 1 {
-		tabStrip(c, "Browser Tabs of "+name, &vp.chosen, vp.tabTitles())
-	}
-	// The Address Bar follows the Browser Tab shown, but while something
-	// is typed there, and while it waits for the keyboard, emptied for
-	// where a new Browser Tab is to go.
-	if !vp.bar.Focused(c) && !vp.toBar {
-		vp.address = vp.shownAddress()
-	}
+}
+
+// view is the Viewport of the Pane called name, under the Pane's strip.
+func (vp *viewportView) view(name string) {
+	c := ui.Current()
+	t := c.Theme()
+	d := vp.sv.d
 	in := func(label string) string { return label + " in " + name }
-	// The row is the same one whether or not a strip stands over it: the
-	// Address Bar keeps the keyboard when the browser's second Browser
-	// Tab comes.
-	ui.Row(c.Key("viewport-bar")).Shrink(0).FillWidth().MinHeight(stripHeight).AlignItems(ui.Center).Gap(t.Space(1)).Padding(t.Space(1), t.Space(2)).Font(chromeFont).
-		Background(panelTheme.Background).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-		if glyphButtonIn(c, "viewport-back", glyphBack, in(backLabel), backLabel, t.Text).Clicked() {
-			vp.along(ViewportStream.Back)
-		}
-		if glyphButtonIn(c, "viewport-forward", glyphForward, in(forwardLabel), forwardLabel, t.Text).Clicked() {
-			vp.along(ViewportStream.Forward)
-		}
-		c.Key("viewport-address")
-		ui.TextInput(c, &vp.address).Label("Address of " + name).Placeholder("Address").FontSize(textSmall).Grow(1).Shrink(1).MinWidth(0).
-			Bind(&vp.bar).OnSubmit(func() { vp.navigate(c) })
-		if vp.toBar {
-			vp.toBar = false
-			vp.bar.Focus(c)
-		}
-		if glyphButtonIn(c, "viewport-new-tab", glyphAdd, in(newTabLabel), newTabLabel, t.Text).Clicked() {
-			vp.openTab(blankAddress, true, nil)
-		}
-		if glyphButtonIn(c, "viewport-close-tab", glyphClose, in(closeTabLabel), closeTabLabel, t.Text).Clicked() {
-			vp.closeTab()
-		}
-	})
-	// A Browser Tab that stands behind another draws nothing: the frame
-	// it last drew stays, and a line says why it stands still.
-	if behind {
-		ui.Row(c.Key("viewport-behind")).Shrink(0).FillWidth().Padding(t.Space(1), t.Space(2)).Font(chromeFont).Background(panelTheme.Background).
-			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-			ui.Text(c, behindSays).FontSize(textSmall).TextColor(t.Warning).MaxLines(1)
-		})
-	}
-	// The frames take text: the window gives what is typed, and what an
-	// input method composes, only to what says that it does.
-	ui.Box(c.Key("viewport")).Grow(1).FillWidth().Label("Viewport of " + name).Focusable().Bind(&vp.frames).
-		Background(t.Background).
-		Draw(func(_ *ui.Painter, r ui.Rect) { vp.boxW, vp.boxH = r.W, r.H }).
-		HandleInput(vp.handle).
-		TextCaret(ui.Rect{X: vp.caretX, Y: vp.caretY, W: 1, H: textBody}).
+
+	ui.Column().Style(s.Grow(1), s.Width(s.Fill)).Ref(&vp.root).
+		Draw(func(_ *ui.Painter, _ ui.Rect) {
+			vp.signalShown()
+		}).
 		Children(func() {
-			if vp.bitmap != nil {
-				ui.Image(c, vp.bitmap).Fit(ui.Contain).Fill()
-			}
+			ui.Watch(func() struct {
+				rev    uint64
+				chosen int
+			} {
+				return struct {
+					rev    uint64
+					chosen int
+				}{d.rev.Get(), vp.chosen.Get()}
+			}, func(st, _ struct {
+				rev    uint64
+				chosen int
+			}) {
+				vp.b.seen()
+				if vp.err != "" {
+					vp.root.Repaint()
+					return
+				}
+				// The strip's tab that its user chose is the Browser Tab to show. One
+				// that another Pane shows changes places with this one's: no two
+				// Panes show one Browser Tab.
+				if tabs := vp.b.tabs; st.chosen != vp.shownIndex() && st.chosen >= 0 && st.chosen < len(tabs) {
+					want := tabs[st.chosen].ID
+					if other := vp.b.shownBy(want, vp); other != nil {
+						vp.chosen.Set(vp.shownIndex())
+						sv := vp.sv
+						sv.d.update(func() { sv.changePlaces(vp, other) })
+					} else {
+						vp.switchTo(want)
+					}
+				}
+				ready := vp.sv.daemonReady(vp.pack.Name)
+				if vp.stream == nil && !vp.opening && ready && vp.tab != "" {
+					vp.open()
+				}
+				vp.root.Repaint()
+			})
+
+			ui.Show(func() bool { d.rev.Get(); return vp.err != "" },
+				func() {
+					ui.Column().Style(
+						s.Grow(1), s.Width(s.Fill),
+						s.Align(s.Center), s.Justify(s.Center),
+						s.Gap(t.Space(2)), s.Padding(t.Space(3)),
+					).Children(func() {
+						ui.Text(func() string { d.rev.Get(); return vp.err }).Style(s.TextColor(t.Danger))
+						ui.Button("Try Again").Key("viewport-retry").OnClick(func() {
+							vp.err = ""
+							// A Viewport that was left with no Browser Tab takes
+							// another.
+							if vp.tab == "" {
+								vp.choose()
+							}
+							d.touch()
+						})
+					})
+				},
+				func() {
+					isBehind := func() bool {
+						d.rev.Get()
+						return vp.stream != nil && vp.stream.Behind()
+					}
+					ui.Show(func() bool {
+						return vp.bitmap.Get() != nil || isBehind()
+					},
+						func() {
+							ui.Show(func() bool { d.rev.Get(); return len(vp.b.tabs) > 1 }, func() {
+								tabStrip("Browser Tabs of "+name, vp.chosen, func() []string {
+									d.rev.Get()
+									return vp.tabTitles()
+								})
+							})
+							// The row is the same one whether or not a strip stands over it: the
+							// Address Bar keeps the keyboard when the browser's second Browser
+							// Tab comes.
+							ui.Row().Key("viewport-bar").Style(
+								s.NoShrink(true), s.Width(s.Fill), s.MinHeight(stripHeight),
+								s.Align(s.Center), s.Gap(t.Space(1)), s.Padding(t.Space(1), t.Space(2)),
+								s.Font(chromeFont), s.Background(panelTheme.Background),
+								s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border),
+							).Children(func() {
+								glyphButtonIn("viewport-back", glyphBack, in(backLabel), backLabel, t.Text).
+									OnClick(func() { vp.along(ViewportStream.Back) })
+								glyphButtonIn("viewport-forward", glyphForward, in(forwardLabel), forwardLabel, t.Text).
+									OnClick(func() { vp.along(ViewportStream.Forward) })
+								ui.TextInput(vp.address).Placeholder("Address").OnSubmit(vp.navigate).
+									Key("viewport-address").
+									Label("Address of " + name).
+									Style(s.FontSize(textSmall), s.Grow(1), s.Shrink(1), s.MinWidth(0)).
+									Ref(&vp.bar).
+									OnFocusLeave(vp.syncAddress)
+								glyphButtonIn("viewport-new-tab", glyphAdd, in(newTabLabel), newTabLabel, t.Text).
+									OnClick(func() { vp.openTab(blankAddress, true, nil) })
+								glyphButtonIn("viewport-close-tab", glyphClose, in(closeTabLabel), closeTabLabel, t.Text).
+									OnClick(func() { vp.closeTab() })
+							})
+							ui.Watch(func() struct {
+								rev uint64
+								bm  *ui.Bitmap
+							} {
+								return struct {
+									rev uint64
+									bm  *ui.Bitmap
+								}{d.rev.Get(), vp.bitmap.Get()}
+							}, func(_, _ struct {
+								rev uint64
+								bm  *ui.Bitmap
+							}) {
+								vp.syncAddress()
+							})
+							// A Browser Tab that stands behind another draws nothing: the frame
+							// it last drew stays, and a line says why it stands still.
+							ui.Show(isBehind, func() {
+								ui.Row().Key("viewport-behind").Style(
+									s.NoShrink(true), s.Width(s.Fill),
+									s.Padding(t.Space(1), t.Space(2)), s.Font(chromeFont),
+									s.Background(panelTheme.Background),
+									s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border),
+								).Children(func() {
+									ui.Text(behindSays).Style(s.FontSize(textSmall), s.TextColor(t.Warning), s.MaxLines(1))
+								})
+							})
+							// The frames take text: the window gives what is typed, and what an
+							// input method composes, only to what says that it does.
+							framesEl := ui.Box().Key("viewport").
+								Style(s.Grow(1), s.Width(s.Fill), s.Background(t.Background)).
+								Label("Viewport of " + name).
+								TextClient(vp).
+								Ref(&vp.frames).
+								Draw(func(_ *ui.Painter, r ui.Rect) { vp.boxW, vp.boxH = r.W, r.H }).
+								OnPointer(vp.onPointer).
+								OnPointerMove(vp.onPointerMove).
+								OnScroll(vp.onScroll).
+								OnKey(vp.onKey)
+							if p := vp.sv.paneOfViewport(vp); p != nil && p.wantFocus {
+								p.wantFocus = false
+								framesEl.AutoFocus()
+							}
+							framesEl.Children(func() {
+								ui.Show(func() bool { return vp.bitmap.Get() != nil }, func() {
+									ui.Image(func() ui.ImageSource { return vp.bitmap.Get() }).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
+								})
+							})
+						},
+						func() {
+							ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+								ui.Text(func() string {
+									d.rev.Get()
+									if !vp.sv.daemonReady(vp.pack.Name) {
+										return "Waiting for " + vp.pack.Title + " to be ready…"
+									}
+									return "Connecting to " + vp.pack.Title + "…"
+								}).Style(s.TextColor(t.TextMuted))
+							})
+						},
+					)
+				},
+			)
 		})
 }

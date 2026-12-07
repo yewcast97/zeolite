@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/terminal"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/palette"
@@ -124,26 +125,26 @@ const tipWidth = 380
 // colors.
 var windowTheme = func() *ui.Theme {
 	t := ui.DarkTheme()
-	t.Background = ui.Hex(palette.Background)
-	t.Surface = ui.Hex(palette.Raised)
-	t.SurfaceHover = ui.Hex(palette.RaisedHover)
-	t.SurfacePressed = ui.Hex(palette.RaisedPressed)
-	t.Border = ui.Hex(palette.Border)
-	t.Text = ui.Hex(palette.Text)
-	t.TextMuted = ui.Hex(palette.Muted)
-	t.Accent = ui.Hex(palette.Accent)
-	t.AccentHover = ui.Hex(palette.AccentHover)
-	t.AccentPressed = ui.Hex(palette.AccentPressed)
-	t.AccentText = ui.Hex(palette.AccentText)
+	t.Background = s.Hex(palette.Background)
+	t.Surface = s.Hex(palette.Raised)
+	t.SurfaceHover = s.Hex(palette.RaisedHover)
+	t.SurfacePressed = s.Hex(palette.RaisedPressed)
+	t.Border = s.Hex(palette.Border)
+	t.Text = s.Hex(palette.Text)
+	t.TextMuted = s.Hex(palette.Muted)
+	t.Accent = s.Hex(palette.Accent)
+	t.AccentHover = s.Hex(palette.AccentHover)
+	t.AccentPressed = s.Hex(palette.AccentPressed)
+	t.AccentText = s.Hex(palette.AccentText)
 	// An inactive window keeps its colors: it still says what its gates do.
 	t.InactiveAccent = t.Accent
-	t.Danger = ui.Hex(palette.Danger)
-	t.Warning = ui.Hex(palette.Warning)
-	t.Success = ui.Hex(palette.Success)
-	t.Selection = ui.Hex(palette.Selection)
-	t.Focus = ui.Hex(palette.Accent).Alpha(0.6)
-	t.Inverse, t.InverseText = ui.Hex(palette.Raised), ui.Hex(palette.Text)
-	t.Scrollbar = ui.Hex(palette.Muted).Alpha(0.35)
+	t.Danger = s.Hex(palette.Danger)
+	t.Warning = s.Hex(palette.Warning)
+	t.Success = s.Hex(palette.Success)
+	t.Selection = s.Hex(palette.Selection)
+	t.Focus = s.Hex(palette.Accent).Alpha(0.6)
+	t.Inverse, t.InverseText = s.Hex(palette.Raised), s.Hex(palette.Text)
+	t.Scrollbar = s.Hex(palette.Muted).Alpha(0.35)
 	t.Radius = 6
 	t.FontSize = textBody
 	// What a glyph says is told soon after the pointer rests on it.
@@ -152,10 +153,10 @@ var windowTheme = func() *ui.Theme {
 }()
 
 // onStatus is the color of text on a status color: on a banner.
-var onStatus = ui.Hex(palette.OnStatus)
+var onStatus = s.Hex(palette.OnStatus)
 
 // attention is the color of the Attention mark.
-var attention = ui.Hex(palette.Attention)
+var attention = s.Hex(palette.Attention)
 
 // panelTheme is the theme of what stands beside the Sandbox Terminal:
 // the sidebar and the bars. It is the window's on the panel's color, and
@@ -163,12 +164,12 @@ var attention = ui.Hex(palette.Attention)
 // can be done, a chosen row is only where one is.
 var panelTheme = func() *ui.Theme {
 	t := *windowTheme
-	t.Background = ui.Hex(palette.Panel)
-	t.Accent = ui.Hex(palette.RaisedHover)
-	t.AccentHover = ui.Hex(palette.RaisedPressed)
-	t.AccentPressed = ui.Hex(palette.RaisedPressed)
-	t.AccentText = ui.Hex(palette.Text)
-	t.InactiveAccent = ui.Hex(palette.Raised)
+	t.Background = s.Hex(palette.Panel)
+	t.Accent = s.Hex(palette.RaisedHover)
+	t.AccentHover = s.Hex(palette.RaisedPressed)
+	t.AccentPressed = s.Hex(palette.RaisedPressed)
+	t.AccentText = s.Hex(palette.Text)
+	t.InactiveAccent = s.Hex(palette.Raised)
 	return &t
 }()
 
@@ -195,14 +196,14 @@ var registerSymbolFont = sync.OnceValue(func() error { return ui.RegisterFont(sy
 // terminalTheme colors a Terminal Session.
 var terminalTheme = func() *terminal.Theme {
 	t := &terminal.Theme{
-		Foreground: ui.Hex(palette.Text),
-		Background: ui.Hex(palette.Background),
-		Cursor:     ui.Hex(palette.Accent),
-		CursorText: ui.Hex(palette.Background),
-		Selection:  ui.Hex(palette.Selection),
+		Foreground: s.Hex(palette.Text),
+		Background: s.Hex(palette.Background),
+		Cursor:     s.Hex(palette.Accent),
+		CursorText: s.Hex(palette.Background),
+		Selection:  s.Hex(palette.Selection),
 	}
 	for i, color := range palette.Terminal {
-		t.Palette[i] = ui.Hex(color)
+		t.Palette[i] = s.Hex(color)
 	}
 	return t
 }()

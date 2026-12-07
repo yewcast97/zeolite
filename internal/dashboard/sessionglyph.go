@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/sandbox"
@@ -18,21 +19,20 @@ func agentTitle(executable string) string {
 // glyphsView is the row of the Agent Sessions' glyphs in the Header,
 // which takes the room between the sandbox's name and its controls and
 // scrolls where the glyphs do not fit.
-func (v *sandboxView) glyphsView(c *ui.Context) {
-	t := c.Theme()
-	var chosen *session
-	ui.ScrollHorizontal(c).Grow(1).Shrink(1).MinWidth(0).Height(headerHeight).Label("Agent Sessions").Children(func() {
-		ui.Row(c).Height(headerHeight).Gap(t.Space(1)).Padding(0, t.Space(3)).AlignItems(ui.Center).Children(func() {
-			for _, s := range v.agentSessions() {
-				if v.sessionGlyphView(c, s).Clicked() {
-					chosen = s
-				}
-			}
+func (v *sandboxView) glyphsView() {
+	t := ui.Current().Theme()
+	ui.ScrollView().Style(
+		s.Overflow(s.ScrollX),
+		s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Height(headerHeight),
+	).Label("Agent Sessions").Children(func() {
+		ui.Row().Style(s.Height(headerHeight), s.Gap(t.Space(1)), s.Padding(0, t.Space(3)), s.Align(s.Center)).Children(func() {
+			ui.For(
+				func() []*session { v.d.rev.Get(); return v.agentSessions() },
+				func(sess *session) string { return sess.id },
+				func(sess *session) { v.sessionGlyphView(sess) },
+			)
 		})
 	})
-	if chosen != nil {
-		v.choose(chosen)
-	}
 }
 
 // sessionGlyphSays is what an Agent Session's glyph says of its session,
@@ -67,28 +67,53 @@ func (v *sandboxView) sessionGlyphSays(s *session) (label, tip string) {
 // the session is Hidden, with the Attention mark at its top right while
 // the session asks for its user. It is dragged onto a Pane to show the
 // session there.
-func (v *sandboxView) sessionGlyphView(c *ui.Context, s *session) ui.Element {
-	t := c.Theme()
-	label, tip := v.sessionGlyphSays(s)
-	c.Key("session-glyph-" + s.id)
-	b := ui.ButtonBase(c).Size(sessionGlyph, sessionGlyph).Shrink(0).Radius(t.Radius).Label(label).Tooltip(tip).Drag(s)
-	switch {
-	case b.Pressed():
-		b.Background(t.SurfacePressed)
-	case b.Hovered():
-		b.Background(t.SurfaceHover)
+func (v *sandboxView) sessionGlyphView(sess *session) ui.Element {
+	t := ui.Current().Theme()
+	d := v.d
+	type glyphState struct {
+		agent  string
+		hidden bool
+		asks   bool
 	}
-	g := agentGlyphs[s.agent]
-	color := t.Text
-	if v.paneOf(s) == nil {
-		color = t.TextMuted
-	}
-	asks := s.asks()
-	return b.Draw(func(p *ui.Painter, r ui.Rect) {
+	var st glyphState
+	b := ui.ButtonBase().Key("session-glyph-" + sess.id).Style(
+		s.Width(sessionGlyph), s.Height(sessionGlyph), s.NoShrink(true),
+		s.Radius(t.Radius),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+	).Label(func() string {
+		d.rev.Get()
+		label, _ := v.sessionGlyphSays(sess)
+		return label
+	}).Tooltip(func() string {
+		d.rev.Get()
+		_, tip := v.sessionGlyphSays(sess)
+		return tip
+	}).Drag(sess).OnClick(func() {
+		v.choose(sess)
+	})
+	b.Draw(func(p *ui.Painter, r ui.Rect) {
+		g := agentGlyphs[st.agent]
+		color := t.Text
+		if st.hidden {
+			color = t.TextMuted
+		}
 		g.paint(color, glyphCell)(p, r)
-		if asks {
+		if st.asks {
 			side := float32(len(glyphHand)) * markCell
 			glyphHand.paint(attention, markCell)(p, ui.Rect{X: r.X + r.W - side, Y: r.Y, W: side, H: side})
 		}
 	})
+	ui.Watch(func() glyphState {
+		d.rev.Get()
+		return glyphState{
+			agent:  sess.agent,
+			hidden: v.paneOf(sess) == nil,
+			asks:   sess.asks(),
+		}
+	}, func(now, _ glyphState) {
+		st = now
+		b.Repaint()
+	})
+	return b
 }

@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/sandbox"
@@ -69,6 +70,8 @@ type sandboxView struct {
 	// lived counts the times the sandbox's sessions were closed with
 	// it: a shell that was being started meanwhile is not shown.
 	lived int
+	// treeRev increments when the Pane tree structure changes.
+	treeRev *ui.Signal[uint64]
 	// ended is whether a Terminal Session of the sandbox ended by itself
 	// since the user last looked at the sandbox.
 	ended bool
@@ -83,7 +86,28 @@ func newSandboxView(d *Dashboard, cfg sandbox.Config) *sandboxView {
 		seenExits: map[string][]string{},
 		draft:     newDraft(cfg, d.backend.Packs()),
 		browsers:  map[string]*browser{},
+		treeRev:   ui.NewSignal[uint64](0),
 	}
+}
+
+func (v *sandboxView) bumpTree() {
+	v.treeRev.Set(v.treeRev.Peek() + 1)
+}
+
+func (v *sandboxView) roomBounds() ui.Rect {
+	if v.root == nil {
+		return ui.Rect{}
+	}
+	var r ui.Rect
+	if p := v.root.pane; p != nil {
+		r = p.box.Bounds()
+	} else {
+		r = v.root.box.Bounds()
+	}
+	if r.W > 0 && r.H > 0 {
+		v.room = r
+	}
+	return v.room
 }
 
 // live is whether the sandbox has containers, or is about to: it runs,
@@ -126,23 +150,30 @@ func (v *sandboxView) sessionAttention() (bool, string) {
 // the one shown: that a session ended is news no longer, and neither is
 // what the sessions in sight asked for. A session is in sight while the
 // Panes are: not behind the Setup, and not behind the MCP calls.
-func (v *sandboxView) see() {
+// It reports whether any attention state changed.
+func (v *sandboxView) see() bool {
+	changed := v.ended
 	v.ended = false
 	if !v.panesShown() {
-		return
+		return changed
 	}
 	for _, p := range v.panes {
-		s := p.session
-		if s == nil {
+		sess := p.session
+		if sess == nil {
 			continue
 		}
-		s.attention = false
+		if sess.attention {
+			sess.attention = false
+			changed = true
+		}
 		// An agent that ended out of sight has been looked at now: its
 		// session is a plain shell's from here on.
-		if s.agentEnded {
-			s.agent, s.agentEnded = "", false
+		if sess.agentEnded {
+			sess.agent, sess.agentEnded = "", false
+			changed = true
 		}
 	}
+	return changed
 }
 
 // closeLive ends what the sandbox's workstation was showing, as when it
@@ -165,82 +196,116 @@ func (v *sandboxView) closeLive() {
 // called.
 const mcpCallsLabel = "MCP Calls"
 
-func (v *sandboxView) view(c *ui.Context) {
-	cfg := v.d.config(v.id)
-	if cfg == nil {
-		return
-	}
-	t := c.Theme()
-	ui.Column(c.Key("sandbox-" + v.id)).Fill().Children(func() {
+func (v *sandboxView) view() {
+	d := v.d
+	t := ui.Current().Theme()
+	ui.Column().Key("sandbox-" + v.id).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		// The Header is the window's title bar here: it drags the window.
 		// It holds the sandbox's name, the glyphs of its Agent Sessions and
 		// what can be done with it, each a glyph: its state is its Card's
 		// to show.
-		ui.Row(c).Height(headerHeight).Shrink(0).Gap(t.Space(1)).Padding(0, t.Space(3), 0, t.Space(4)).AlignItems(ui.Center).
-			Font(chromeFont).Background(panelTheme.Background).DragWindow().Children(func() {
-			ui.Text(c, cfg.Name).FontSize(textTitle).Bold().MaxLines(1).Shrink(1)
+		ui.Row().Style(
+			s.Height(headerHeight), s.NoShrink(true), s.Gap(t.Space(1)),
+			s.Padding(0, t.Space(3), 0, t.Space(4)), s.Align(s.Center),
+			s.Font(chromeFont), s.Background(panelTheme.Background),
+		).DragWindow().Children(func() {
+			ui.Text(func() string {
+				d.rev.Get()
+				if cfg := d.config(v.id); cfg != nil {
+					return cfg.Name
+				}
+				return ""
+			}).Style(s.FontSize(textTitle), s.FontWeight(s.Bold), s.MaxLines(1), s.Shrink(1))
 			// The Agent Sessions' glyphs, in the order the sessions were
 			// opened: the row scrolls where they do not fit.
-			if running(v.status.State) {
-				v.glyphsView(c)
-			} else {
-				ui.Spacer(c)
-			}
-			live := v.live()
+			ui.Show(func() bool { d.rev.Get(); return running(v.status.State) },
+				func() { v.glyphsView() },
+				func() { ui.Spacer() },
+			)
 			// The MCP calls, in the Panes' place, once there is one to
 			// list.
-			if running(v.status.State) && !v.showSetup && len(v.mcpCalls) > 0 {
-				if toggle(c, "mcp-calls", glyphCalls, mcpCallsLabel, v.showCalls).Clicked() {
+			ui.Show(func() bool {
+				d.rev.Get()
+				return running(v.status.State) && !v.showSetup && len(v.mcpCalls) > 0
+			}, func() {
+				toggle("mcp-calls", glyphCalls, mcpCallsLabel, func() bool {
+					d.rev.Get()
+					return v.showCalls
+				}).OnClick(func() {
 					v.showCalls = !v.showCalls
-				}
-			}
-			if !live {
-				if glyphButtonIn(c, "start", glyphStart, "Start", "Start", t.Accent).Disabled(v.busy).Clicked() {
-					v.d.start(v.id)
-				}
-			} else {
-				if glyphButton(c, "stop", glyphStop, "Stop").Disabled(v.busy && !v.starting).Clicked() {
-					v.d.stop(v.id)
-				}
-				// Setup shows the Setup in the page's place while the
-				// sandbox starts or runs, and the page again.
-				if toggle(c, "setup", glyphSetup, "Setup", v.showSetup).Clicked() {
-					v.showSetup = !v.showSetup
-				}
-			}
-			if glyphButton(c, "clone", glyphCopy, "Clone").Clicked() {
-				v.d.clone(v.id)
-			}
+					d.touch()
+				})
+			})
+			ui.Show(func() bool { d.rev.Get(); return !v.live() },
+				func() {
+					glyphButtonIn("start", glyphStart, "Start", "Start", t.Accent).
+						Disabled(func() bool { d.rev.Get(); return v.busy }).
+						OnClick(func() { d.start(v.id) })
+				},
+				func() {
+					glyphButton("stop", glyphStop, "Stop").
+						Disabled(func() bool { d.rev.Get(); return v.busy && !v.starting }).
+						OnClick(func() { d.stop(v.id) })
+					// Setup shows the Setup in the page's place while the
+					// sandbox starts or runs, and the page again.
+					toggle("setup", glyphSetup, "Setup", func() bool {
+						d.rev.Get()
+						return v.showSetup
+					}).OnClick(func() {
+						v.showSetup = !v.showSetup
+						d.touch()
+					})
+				},
+			)
+			glyphButton("clone", glyphCopy, "Clone").OnClick(func() { d.clone(v.id) })
 			// A start under way would race the deletion of the Home.
-			if glyphButton(c, "destroy", glyphTrash, "Destroy").Disabled(v.busy).Clicked() {
-				v.d.destroyingID = v.id
-			}
+			glyphButton("destroy", glyphTrash, "Destroy").
+				Disabled(func() bool { d.rev.Get(); return v.busy }).
+				OnClick(func() { d.askDestroy(v.id) })
 		})
-		if v.status.State == sandbox.StateError && v.status.Error != "" {
-			banner(c, v.status.Error)
-		}
-		v.d.runtimeBanner(c)
+		ui.Show(func() bool {
+			d.rev.Get()
+			return v.status.State == sandbox.StateError && v.status.Error != ""
+		}, func() {
+			banner(func() string { d.rev.Get(); return v.status.Error })
+		})
+		d.runtimeBanner()
 
-		if v.live() && !v.showSetup {
-			v.terminalView(c)
-		} else {
-			v.setupView(c)
-		}
+		ui.Show(func() bool { d.rev.Get(); return v.live() && !v.showSetup },
+			func() { v.terminalView() },
+			func() { v.setupView() },
+		)
 	})
 }
 
 // toggle is a control of the Header that shows something in the page's
 // place, and the page again: its glyph is in the accent color, on a
 // ground of its own, while what it shows is shown.
-func toggle(c *ui.Context, key string, g glyph, label string, on bool) ui.Element {
-	t := c.Theme()
-	color := t.Text
-	if on {
-		color = t.Accent
-	}
-	b := glyphButtonIn(c, key, g, label, label, color)
-	if on {
-		b.Background(t.SurfacePressed)
-	}
+func toggle(key string, g glyph, label string, on func() bool) ui.Element {
+	t := ui.Current().Theme()
+	active := false
+	b := ui.ButtonBase().Key(key).Style(
+		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
+		s.Radius(t.Radius),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+		s.Dynamic(func() s.Attr {
+			if on() {
+				return s.Background(t.SurfacePressed)
+			}
+			return s.Attr{}
+		}),
+	).Label(label).Tooltip(label)
+	b.Draw(func(p *ui.Painter, r ui.Rect) {
+		color := t.Text
+		if active {
+			color = t.Accent
+		}
+		g.paint(color, glyphCell)(p, r)
+	})
+	ui.Watch(on, func(now, _ bool) {
+		active = now
+		b.Repaint()
+	})
 	return b
 }

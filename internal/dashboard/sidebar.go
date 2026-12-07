@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/sandbox"
@@ -64,38 +65,85 @@ const (
 	sidebarSharedFolders = "Shared Folders"
 )
 
+// cardKey identifies a sandbox's sidebar row and remounts it only when
+// its display name changes, keeping pointer hover and keyboard focus
+// intact across telemetry updates.
+type cardKey struct {
+	id, name string
+}
+
+func (d *Dashboard) cardKeys() []cardKey {
+	cards := d.cards()
+	keys := make([]cardKey, len(cards))
+	for i, one := range cards {
+		keys[i] = cardKey{id: one.id, name: one.name}
+	}
+	return keys
+}
+
+func (d *Dashboard) cardStatus(id string) sandbox.Status {
+	if v := d.views[id]; v != nil {
+		return v.status
+	}
+	return sandbox.Status{State: sandbox.StateStopped}
+}
+
+func (d *Dashboard) cardNeeds(id string) bool {
+	if v := d.views[id]; v != nil {
+		return v.needsUser()
+	}
+	return false
+}
+
+func (d *Dashboard) cardFacts(id string) []fact {
+	if v := d.views[id]; v != nil {
+		return v.facts()
+	}
+	return []fact{{"State", sandbox.Status{State: sandbox.StateStopped}.String()}}
+}
+
 // sidebarView is the sidebar, where a row chooses what the page shows:
 // the Cards of the sandboxes, those that need their user first, and
 // then a row for each Shared Folder, which shows the folder's page.
-func (d *Dashboard) sidebarView(c *ui.Context, folders []string) {
+func (d *Dashboard) sidebarView() {
 	// The window's controls sit over the sidebar, which starts below them
 	// and drags the window where it is empty above its list.
+	c := ui.Current()
 	bar := c.TitleBar()
-	ui.Themed(c, panelTheme).Fill().Font(chromeFont).Children(func() {
-		t := c.Theme()
-		ui.Box(c).Height(max(bar.Bottom, headerHeight-t.Space(4))).FillWidth().Shrink(0).DragWindow()
-		cards := d.cards()
-		ui.Sidebar(c, &d.selected, func() {
-			if len(cards) > 0 {
-				ui.SidebarSection(c, sidebarSandboxes, nil, func() {
-					for _, one := range cards {
-						d.cardView(c, one)
-					}
+	ui.Themed(panelTheme).Style(s.Width(s.Fill), s.Height(s.Fill), s.Font(chromeFont)).Children(func() {
+		t := ui.Current().Theme()
+		ui.Box().Style(
+			s.Width(s.Fill), s.NoShrink(true),
+			s.Height(func() float32 { return max(bar.Get().Bottom, headerHeight-t.Space(4)) }),
+		).DragWindow()
+		ui.Sidebar(d.selected, func() {
+			ui.Show(func() bool { d.rev.Get(); return len(d.configs) > 0 }, func() {
+				ui.SidebarSection(sidebarSandboxes, nil, func() {
+					ui.For(
+						func() []cardKey { d.rev.Get(); return d.cardKeys() },
+						func(k cardKey) string { return k.id },
+						func(k cardKey) { d.cardView(k) },
+					)
 				})
-			}
-			if len(folders) > 0 {
-				ui.SidebarSection(c, sidebarSharedFolders, nil, func() {
-					for _, folder := range folders {
-						folderRow(c, sharedFolderKey(folder), folder).
-							Tooltip("Shared Folder " + folder + " — " + d.givenLine(folder))
-					}
+			})
+			ui.Show(func() bool { d.rev.Get(); return len(d.sharedFolderNames()) > 0 }, func() {
+				ui.SidebarSection(sidebarSharedFolders, nil, func() {
+					ui.For(
+						func() []string { d.rev.Get(); return d.sharedFolderNames() },
+						func(folder string) string { return folder },
+						func(folder string) {
+							folderRow(sharedFolderKey(folder), folder).
+								Tooltip(func() string {
+									d.rev.Get()
+									return "Shared Folder " + folder + " — " + d.givenLine(folder)
+								})
+						},
+					)
 				})
-			}
-		}).Grow(1).FillWidth().Background(ui.Transparent)
-		ui.Row(c).Padding(t.Space(2)).Children(func() {
-			if glyphButton(c, "new-sandbox", glyphAdd, "New Sandbox").Clicked() {
-				d.create()
-			}
+			})
+		}).Style(s.Grow(1), s.Width(s.Fill), s.Background(s.Transparent))
+		ui.Row().Style(s.Padding(t.Space(2))).Children(func() {
+			glyphButton("new-sandbox", glyphAdd, "New Sandbox").OnClick(d.create)
 		})
 	})
 }
@@ -104,34 +152,37 @@ func (d *Dashboard) sidebarView(c *ui.Context, folders []string) {
 // name, then the Attention mark while it needs its user, and the glyph
 // of its state. The rest it says to whoever rests the pointer on it, in
 // the app's own words.
-func (d *Dashboard) cardView(c *ui.Context, one card) {
-	t := c.Theme()
-	item := ui.SidebarItem(c, one.id, nil, one.name).Padding(t.Space(1), t.Space(2)).MinHeight(cardGlyph + t.Space(2))
+func (d *Dashboard) cardView(k cardKey) {
+	t := ui.Current().Theme()
+	item := ui.SidebarItem(k.id, nil, k.name).Key(k.id).
+		Style(s.Padding(t.Space(1), t.Space(2)), s.MinHeight(cardGlyph+t.Space(2)))
 	item.Children(func() {
-		if one.needs {
-			attentionMark(c)
-		}
-		stateGlyph(c, one.status)
+		ui.Show(func() bool { d.rev.Get(); return d.cardNeeds(k.id) }, func() {
+			attentionMark()
+		})
+		ui.DynamicOn(func() sandbox.Status { d.rev.Get(); return d.cardStatus(k.id) }, func(st sandbox.Status) {
+			stateGlyph(st)
+		})
 	})
-	factsTip(c, item, one.facts)
+	factsTip(item, func() []fact { d.rev.Get(); return d.cardFacts(k.id) })
 }
 
 // folderRow is a Shared Folder's row of the sidebar, which leads with
 // the glyph of a folder: the row leaves room for it before the folder's
 // name, and paints it there. The toolkit's own place for a row's picture
 // takes a vector drawing, and a glyph is a grid.
-func folderRow(c *ui.Context, key, name string) ui.Element {
-	t := c.Theme()
+func folderRow(key, name string) ui.Element {
+	t := ui.Current().Theme()
 	lead := t.Space(2)
-	return ui.SidebarItem(c, key, nil, name).
-		Padding(t.Space(1), t.Space(2), t.Space(1), lead+cardGlyph+t.Space(2)).MinHeight(cardGlyph + t.Space(2)).
+	return ui.SidebarItem(key, nil, name).Key(key).
+		Style(s.Padding(t.Space(1), t.Space(2), t.Space(1), lead+cardGlyph+t.Space(2)), s.MinHeight(cardGlyph+t.Space(2))).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			glyphFolder.paint(t.TextMuted, glyphCell)(p, ui.Rect{X: r.X + lead, Y: r.Y, W: cardGlyph, H: r.H})
 		})
 }
 
 // stateColor is the color a sandbox's state is shown in.
-func stateColor(t *ui.Theme, state sandbox.State) ui.Color {
+func stateColor(t *ui.Theme, state sandbox.State) s.Color {
 	switch state {
 	case sandbox.StateGateOpen:
 		return t.Success
@@ -145,35 +196,45 @@ func stateColor(t *ui.Theme, state sandbox.State) ui.Color {
 
 // stateGlyph shows a sandbox's status as the glyph of its state, in the
 // state's color. Whoever does not see it is told the status in words.
-func stateGlyph(c *ui.Context, s sandbox.Status) ui.Element {
-	if s.State == "" {
-		s.State = sandbox.StateStopped
+func stateGlyph(st sandbox.Status) ui.Element {
+	if st.State == "" {
+		st.State = sandbox.StateStopped
 	}
-	g, ok := stateGlyphs[s.State]
+	g, ok := stateGlyphs[st.State]
 	if !ok {
 		g = stateGlyphs[sandbox.StateStopped]
 	}
-	return g.view(c, stateColor(c.Theme(), s.State), glyphCell).Label(s.String())
+	return g.view(stateColor(ui.Current().Theme(), st.State), glyphCell).Label(st.String())
 }
 
 // factsTip shows facts beside an element while the pointer rests on it:
 // what each is, and its value, in two columns.
-func factsTip(c *ui.Context, anchor ui.Element, facts []fact) {
-	t := c.Theme()
-	ui.TooltipBase(c, anchor, func(tip ui.Element) {
-		tip.MaxWidth(tipWidth).Padding(t.Space(2), t.Space(2.5)).Radius(t.Radius).Font(chromeFont).
-			Background(windowTheme.Surface).BorderWidth(1, 1, 1, 1).BorderColor(t.Border).
-			AttachTo(anchor, ui.AnchorTopRight, ui.AnchorTopLeft).Margin(0, 0, 0, t.Space(2))
-		tip.Children(func() {
-			ui.Column(c).Gap(t.Space(1)).Children(func() {
-				for _, f := range facts {
-					ui.Row(c).Gap(t.Space(3)).Children(func() {
-						ui.Text(c, f.label).FontSize(textSmall).TextColor(windowTheme.TextMuted).Width(t.Space(24)).Shrink(0)
-						ui.Text(c, f.value).FontSize(textSmall).TextColor(windowTheme.Text).Shrink(1)
+func factsTip(anchor ui.Element, facts func() []fact) {
+	t := ui.Current().Theme()
+	ui.PreviewCardBase(anchor, func(tip ui.Element) {
+		tip.Style(
+			s.MaxWidth(tipWidth),
+			s.Padding(t.Space(2), t.Space(2.5)),
+			s.Radius(t.Radius),
+			s.Font(chromeFont),
+			s.Background(windowTheme.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(t.Border),
+		)
+		ui.Column().Style(s.Gap(t.Space(1))).Children(func() {
+			ui.Dynamic(func() {
+				for _, f := range facts() {
+					ui.Row().Style(s.Gap(t.Space(3))).Children(func() {
+						ui.Text(f.label).Style(s.FontSize(textSmall), s.TextColor(windowTheme.TextMuted), s.Width(t.Space(24)), s.NoShrink(true))
+						ui.Text(f.value).Style(s.FontSize(textSmall), s.TextColor(windowTheme.Text), s.Shrink(1))
 					})
 				}
 			})
 		})
+	}, ui.PreviewCardOptions{
+		Placement:  ui.Placement{Side: ui.SideRight, Align: s.Start, Offset: t.Space(2)},
+		Delay:      windowTheme.TooltipDelay,
+		CloseDelay: -1,
 	})
 }
 
@@ -183,6 +244,6 @@ const attentionLabel = "Needs attention"
 
 // attentionMark is the Attention mark: a raised hand in the palette's
 // Attention color, beside what needs the user.
-func attentionMark(c *ui.Context) ui.Element {
-	return glyphHand.view(c, attention, glyphCell).Label(attentionLabel)
+func attentionMark() ui.Element {
+	return glyphHand.view(attention, glyphCell).Label(attentionLabel)
 }

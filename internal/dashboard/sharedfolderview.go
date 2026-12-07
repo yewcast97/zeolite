@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/sandbox"
@@ -63,7 +64,7 @@ type sharedFolderView struct {
 
 	// confirmDelete is whether the alert that asks before the folder is
 	// deleted is open, and deleting whether it is being deleted.
-	confirmDelete bool
+	confirmDelete *ui.Signal[bool]
 	deleting      bool
 	// problem is why the folder was not deleted.
 	problem string
@@ -74,7 +75,7 @@ type sharedFolderView struct {
 func (d *Dashboard) folderView(name string) *sharedFolderView {
 	v := d.folderViews[name]
 	if v == nil {
-		v = &sharedFolderView{d: d, name: name}
+		v = &sharedFolderView{d: d, name: name, confirmDelete: ui.NewSignal(false)}
 		d.folderViews[name] = v
 	}
 	return v
@@ -112,6 +113,7 @@ func (d *Dashboard) givenLine(name string) string {
 func (v *sharedFolderView) delete() {
 	d := v.d
 	v.deleting, v.problem = true, ""
+	d.touch()
 	go func() {
 		err := d.backend.RemoveSharedFolder(v.name)
 		names, listErr := d.backend.SharedFolders()
@@ -133,70 +135,88 @@ func (v *sharedFolderView) delete() {
 	}()
 }
 
-func (v *sharedFolderView) view(c *ui.Context) {
+func (v *sharedFolderView) view() {
+	c := ui.Current()
 	t := c.Theme()
 	d := v.d
-	path := d.backend.Runtime().SharedFolderRoot + "/" + v.name
-	onDisk := slices.Contains(d.folders, v.name)
-	given := v.given()
-	ui.Column(c.Key(sharedFolderKey(v.name))).Fill().Children(func() {
+	path := func() string {
+		d.rev.Get()
+		return d.backend.Runtime().SharedFolderRoot + "/" + v.name
+	}
+	onDisk := func() bool {
+		d.rev.Get()
+		return slices.Contains(d.folders, v.name)
+	}
+	ui.Column().Key(sharedFolderKey(v.name)).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		// The header is the window's title bar here: it drags the window.
-		ui.Row(c).Height(headerHeight).Shrink(0).Gap(t.Space(2.5)).Padding(0, t.Space(3), 0, t.Space(4)).AlignItems(ui.Center).
-			Font(chromeFont).Background(panelTheme.Background).DragWindow().Children(func() {
-			glyphFolder.view(c, t.TextMuted, glyphCell).Label("Shared Folder")
-			ui.Text(c, v.name).FontSize(textTitle).Bold().MaxLines(1).Shrink(1)
-			ui.Spacer(c)
-			if glyphButton(c, "delete-shared-folder", glyphTrash, "Delete").Disabled(v.deleting || !onDisk).Clicked() {
-				v.confirmDelete = true
-			}
+		ui.Row().Style(
+			s.Height(headerHeight), s.NoShrink(true),
+			s.Gap(t.Space(2.5)), s.Padding(0, t.Space(3), 0, t.Space(4)),
+			s.Align(s.Center), s.Font(chromeFont), s.Background(panelTheme.Background),
+		).DragWindow().Children(func() {
+			glyphFolder.view(t.TextMuted, glyphCell).Label("Shared Folder")
+			ui.Text(v.name).Style(s.FontSize(textTitle), s.FontWeight(s.Bold), s.MaxLines(1), s.Shrink(1))
+			ui.Spacer()
+			glyphButton("delete-shared-folder", glyphTrash, "Delete").
+				Disabled(func() bool { d.rev.Get(); return v.deleting || !slices.Contains(d.folders, v.name) }).
+				OnClick(func() { v.confirmDelete.Set(true) })
 		})
-		if v.problem != "" {
-			banner(c, v.problem)
-		}
-		d.runtimeBanner(c)
+		ui.Show(func() bool { d.rev.Get(); return v.problem != "" }, func() {
+			banner(func() string { d.rev.Get(); return v.problem })
+		})
+		d.runtimeBanner()
 
-		ui.Column(c).Shrink(0).Gap(t.Space(2.5)).Padding(t.Space(3), t.Space(4)).Font(chromeFont).Children(func() {
+		ui.Column().Style(s.NoShrink(true), s.Gap(t.Space(2.5)), s.Padding(t.Space(3), t.Space(4)), s.Font(chromeFont)).Children(func() {
 			// Where it is on this Mac, and who works in it.
-			ui.Row(c).Gap(t.Space(1.5)).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, path).MaxLines(1).Shrink(1)
-				if glyphButton(c, "copy-path", glyphCopy, "Copy Path").Clicked() {
-					c.Services().WriteClipboard(path)
-				}
-				if glyphButton(c, "show-in-finder", glyphReveal, "Show in Finder").Disabled(!onDisk).Clicked() {
-					go d.backend.ShowSharedFolder(v.name)
-				}
-				about := "Each sandbox using this Shared Folder mounts it at " + sandbox.SharedFolderPath + " and reads and writes all of it. Treat files written by agents as downloads."
-				if !onDisk {
-					about = "This folder will be created when a sandbox using it starts. " + about
-				}
-				info(c, "this Shared Folder", about)
+			ui.Row().Style(s.Gap(t.Space(1.5)), s.Align(s.Center)).Children(func() {
+				ui.Text(path).Style(s.MaxLines(1), s.Shrink(1))
+				glyphButton("copy-path", glyphCopy, "Copy Path").OnClick(func() {
+					c.WriteClipboard(d.backend.Runtime().SharedFolderRoot + "/" + v.name)
+				})
+				glyphButton("show-in-finder", glyphReveal, "Show in Finder").
+					Disabled(func() bool { return !onDisk() }).
+					OnClick(func() { go d.backend.ShowSharedFolder(v.name) })
+				info("this Shared Folder", func() string {
+					about := "Each sandbox using this Shared Folder mounts it at " + sandbox.SharedFolderPath + " and reads and writes all of it. Treat files written by agents as downloads."
+					if !onDisk() {
+						about = "This folder will be created when a sandbox using it starts. " + about
+					}
+					return about
+				})
 			})
 			// The sandboxes given the folder.
-			ui.Row(c).Wrap().Gap(t.Space(4)).AlignItems(ui.Center).Children(func() {
-				for _, cfg := range given {
-					status := sandbox.Status{State: sandbox.StateStopped}
-					if sv := d.views[cfg.ID]; sv != nil {
-						status = sv.status
+			ui.Row().Style(s.Wrap(true), s.Gap(t.Space(4)), s.Align(s.Center)).Children(func() {
+				ui.Dynamic(func() {
+					d.rev.Get()
+					for _, cfg := range v.given() {
+						status := sandbox.Status{State: sandbox.StateStopped}
+						if sv := d.views[cfg.ID]; sv != nil {
+							status = sv.status
+						}
+						ui.Row().Key("given-" + cfg.ID).Style(s.Gap(t.Space(1.5)), s.Align(s.Center)).Children(func() {
+							stateGlyph(status)
+							ui.Text(cfg.Name).Style(s.MaxLines(1))
+						})
 					}
-					ui.Row(c.Key("given-" + cfg.ID)).Gap(t.Space(1.5)).AlignItems(ui.Center).Children(func() {
-						stateGlyph(c, status)
-						ui.Text(c, cfg.Name).MaxLines(1)
-					})
-				}
+				})
 			})
-			if len(given) == 0 {
-				ui.Text(c, "No sandbox uses this Shared Folder. Select it in a sandbox's Setup.").FontSize(textSmall).TextColor(t.TextMuted)
-			}
+			ui.Show(func() bool { d.rev.Get(); return len(v.given()) == 0 }, func() {
+				ui.Text("No sandbox uses this Shared Folder. Select it in a sandbox's Setup.").Style(s.FontSize(textSmall), s.TextColor(t.TextMuted))
+			})
 		})
 	})
 
 	question := fmt.Sprintf("Delete the Shared Folder “%s”?", v.name)
-	consequence := "Permanently deletes all files in this Shared Folder."
-	if len(given) > 0 {
-		consequence += " Sandboxes using it will get a fresh empty folder on next start."
+	consequence := func() string {
+		d.rev.Get()
+		msg := "Permanently deletes all files in this Shared Folder."
+		if len(v.given()) > 0 {
+			msg += " Sandboxes using it will get a fresh empty folder on next start."
+		}
+		return msg
 	}
-	if ui.AlertDialogWith(c, &v.confirmDelete, question, consequence,
-		ui.AlertButton{Label: "Cancel"}, ui.AlertButton{Label: "Delete", Destructive: true}) == 1 {
-		v.delete()
-	}
+	ui.AlertDialog(v.confirmDelete, question, consequence,
+		ui.AlertButton{Label: "Cancel"},
+		ui.AlertButton{Label: "Delete", Destructive: true, OnClick: v.delete},
+	)
 }

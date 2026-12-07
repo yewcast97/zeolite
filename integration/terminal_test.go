@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/terminal"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/orchestrator"
@@ -73,7 +74,9 @@ func showSession(t *testing.T, sandboxID string, onBell func()) (*shownTerminal,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { term.Close(); session.Close() })
-	tt := ui.NewTester(func(c *ui.Context) { terminal.View(c, term).Fill().AutoFocus() }, 1000, 480)
+	tt := ui.NewTester(func() {
+		terminal.View(term).Style(s.Width(s.Fill), s.Height(s.Fill)).AutoFocus()
+	}, 1000, 480)
 	shown := &shownTerminal{t, term, tt}
 	shown.waitFor("the prompt", atPrompt)
 	return shown, session
@@ -177,8 +180,12 @@ func TestSandboxTerminal(t *testing.T) {
 
 	// One view, showing whichever session is chosen, as a Pane shows
 	// one session at a time.
-	shown := first
-	tt := ui.NewTester(func(c *ui.Context) { terminal.View(c, shown).Fill().AutoFocus() }, 800, 480)
+	shown := ui.NewSignal(first)
+	tt := ui.NewTester(func() {
+		ui.Dynamic(func() {
+			terminal.View(shown.Get()).Style(s.Width(s.Fill), s.Height(s.Fill)).AutoFocus()
+		})
+	}, 800, 480)
 	a := &shownTerminal{t, first, tt}
 	b := &shownTerminal{t, second, tt}
 
@@ -197,7 +204,7 @@ func TestSandboxTerminal(t *testing.T) {
 	// The TTY in the workstation has the size of the view, and follows it.
 	cols, rows := first.Size()
 	a.expectTTYSize("at first")
-	tt.SetSize(1200, 700)
+	tt.Resize(1200, 700)
 	a.waitFor("the terminal to resize", func(string) bool { c, r := first.Size(); return c != cols || r != rows })
 	cols, rows = first.Size()
 	a.expectTTYSize("after a resize")
@@ -208,7 +215,7 @@ func TestSandboxTerminal(t *testing.T) {
 	tt.Type("i")
 	tt.Type("typed in the sandbox: 你好")
 	tt.Key(0, ui.KeyEscape)
-	tt.SetSize(900, 520)
+	tt.Resize(900, 520)
 	a.waitFor("a resize inside the editor", func(string) bool { c, r := first.Size(); return c != cols || r != rows })
 	tt.Type(":wq")
 	tt.Key(0, ui.KeyEnter)
@@ -230,13 +237,13 @@ func TestSandboxTerminal(t *testing.T) {
 	// while the second is the one shown.
 	a.run("echo marker-of-the-first-session")
 	a.waitFor("the marker", has("\nmarker-of-the-first-session"))
-	shown = second
+	shown.Set(second)
 	b.waitFor("the second session's prompt", atPrompt)
 	b.run("echo $$ > /workspace/second.pid; echo in-the-second")
 	if text := b.waitFor("the second session", has("\nin-the-second")); strings.Contains(text, "marker-of-the-first-session") {
 		t.Error("the second session shows the first one's screen")
 	}
-	shown = first
+	shown.Set(first)
 	a.waitFor("the first session's screen again", has("\nmarker-of-the-first-session"))
 
 	// Closing a session leaves nothing of it running: not the shell, not
