@@ -29,15 +29,20 @@ type TerminalSession struct {
 
 // sessionCommand is the command a Terminal Session runs in the
 // workstation. The supervisor records it as this session's, so that
-// Close can end it: Docker would leave it running.
-func sessionCommand(id string) []string {
+// Close can end it: Docker would leave it running. When from is non-empty,
+// the supervisor starts the login shell in that session's working directory.
+func sessionCommand(id, from string) []string {
+	if from != "" {
+		return []string{sandboximage.SupervisorPath, "shell", id, from}
+	}
 	return []string{sandboximage.SupervisorPath, "shell", id}
 }
 
 // OpenTerminalSession starts a Terminal Session in the sandbox's
-// workstation: a login shell, as the agent's user, in /workspace.
-// Whatever else runs in it, its user starts there by typing.
-func (o *Orchestrator) OpenTerminalSession(ctx context.Context, sandboxID string) (*TerminalSession, error) {
+// workstation: a login shell, as the agent's user, in /workspace, or in the
+// working directory of fromSessionID when it names an open session of this
+// sandbox. Whatever else runs in it, its user starts there by typing.
+func (o *Orchestrator) OpenTerminalSession(ctx context.Context, sandboxID, fromSessionID string) (*TerminalSession, error) {
 	o.mu.Lock()
 	p := o.running[sandboxID]
 	o.mu.Unlock()
@@ -47,6 +52,9 @@ func (o *Orchestrator) OpenTerminalSession(ctx context.Context, sandboxID string
 	p.mu.Lock()
 	ws := p.workstation
 	ready := p.workstationReady
+	if fromSessionID != "" && !p.sessions[fromSessionID] {
+		fromSessionID = ""
+	}
 	p.mu.Unlock()
 	if !ready || ws == "" {
 		return nil, fmt.Errorf("the sandbox is not running")
@@ -65,7 +73,7 @@ func (o *Orchestrator) OpenTerminalSession(ctx context.Context, sandboxID string
 		ConsoleSize:  size,
 		Env:          []string{"TERM=xterm-256color"},
 		WorkingDir:   sandbox.HomePath,
-		Cmd:          sessionCommand(id),
+		Cmd:          sessionCommand(id, fromSessionID),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("starting a terminal session: %w", err)

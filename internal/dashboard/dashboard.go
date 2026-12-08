@@ -75,6 +75,10 @@ type Dashboard struct {
 	// opening is the Opening while the window shows it, and nil once it
 	// gave way to the page.
 	opening *ui.Signal[*opening]
+	// openViewportWindow opens the app's single standalone Viewport window.
+	openViewportWindow func(title string, view func(), onClosed func()) ViewportWindow
+	// viewport is the open standalone Viewport window, or nil when closed.
+	viewport *viewportWindow
 	// rev increments whenever non-signal dashboard state changes.
 	rev *ui.Signal[uint64]
 }
@@ -115,6 +119,13 @@ func New(backend Backend, configs []sandbox.Config, update func(func()), setMini
 	return d
 }
 
+// SetViewportOpener sets how the dashboard creates its single standalone
+// Viewport window. main wires it to mygo.NewWindow; tests wire it to a
+// second ui.Tester.
+func (d *Dashboard) SetViewportOpener(fn func(title string, view func(), onClosed func()) ViewportWindow) {
+	d.openViewportWindow = fn
+}
+
 // touch wakes reactive bindings that read dashboard model state.
 func (d *Dashboard) touch() {
 	d.rev.Set(d.rev.Peek() + 1)
@@ -147,7 +158,10 @@ func (d *Dashboard) Apply(u sandbox.Update) {
 	if v == nil {
 		return
 	}
-	defer d.touch()
+	defer func() {
+		d.syncViewport()
+		d.touch()
+	}()
 	switch {
 	case u.Status != nil:
 		was := running(v.status.State)
@@ -192,6 +206,7 @@ func (d *Dashboard) Close() {
 		<-d.savesDone
 		d.saves = nil
 	}
+	d.closeViewportWindow()
 	for _, v := range d.views {
 		v.closeLive()
 	}
@@ -614,6 +629,7 @@ func (d *Dashboard) splitView() {
 			d.destroyingID = ""
 			d.destroyingOpen.Set(false)
 		}
+		d.syncViewport()
 	})
 
 	ui.Watch(func() struct {

@@ -160,8 +160,7 @@ func TestPictures(t *testing.T) {
 	frame()
 	h.capture("8-shared-folder")
 
-	// A Pane that shows the browser beside one that shows a terminal,
-	// two that show it at once, and one whose Browser Tab is behind.
+	// Standalone Viewport window with two Browser Tabs, and while behind.
 	h.d.selected.Set("s1")
 	frame()
 	for len(v.panes) > 2 {
@@ -174,18 +173,15 @@ func TestPictures(t *testing.T) {
 		viewport.BrowserTab{ID: "t2", Title: "Sign in", Address: "https://accounts.example.com/"},
 	)
 	h.ready("s1", browser)
-	shown := h.showBrowser(1)
-	h.settle("the browser's frames", func() bool { return shown.bitmap.Peek() != nil && len(shown.b.tabs) == 2 })
+	shown := h.showBrowser()
+	h.settle("the browser's frames", func() bool { return shown.bitmap.Peek() != nil && len(shown.tabs) == 2 })
 	h.park()
 	frame()
-	h.capture("8b-browser-in-a-pane")
-	second := h.showBrowser(0)
-	h.settle("the second browser's frames", func() bool { return second.bitmap.Peek() != nil })
-	h.backend.putBehind(second.tab, true)
-	h.settle("the Browser Tab behind to say so", func() bool { return h.tt.HasText(behindSays) })
-	h.park()
-	frame()
-	h.capture("8c-two-browsers-one-behind")
+	h.capture("8b-browser-header-active")
+	h.backend.putBehind(shown.tab, true)
+	h.settle("the Browser Tab behind to say so", func() bool { return h.vpTT.HasText(behindSays) })
+	h.vpClose()
+	h.settle("Viewport closed", func() bool { return h.d.viewport == nil })
 
 	// Sixteen Panes, four by four, in the window as it opens and at its
 	// smallest.

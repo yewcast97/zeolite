@@ -77,19 +77,15 @@ func (t *part) extent(divided *pane, stacked bool) (across, down int) {
 }
 
 // needs is the least room the part takes, were the Pane divided two,
-// stacked or side by side: as much as a Viewport takes for a Pane that
-// shows one, what a divider leaves either side of itself for any other,
-// and for two parts what both need and the line between them. With no
-// Pane divided it is what the part needs as it stands.
+// stacked or side by side: what a divider leaves either side of itself
+// for every Pane, and for two parts what both need and the line between
+// them. With no Pane divided it is what the part needs as it stands.
 func (t *part) needs(divided *pane, stacked bool) (width, height float32) {
 	if t == nil {
 		return 0, 0
 	}
 	if t.pane != nil {
 		width, height = paneMin, paneMin
-		if t.pane.viewport != nil {
-			width, height = viewportMinWidth, viewportMinHeight
-		}
 		switch {
 		case t.pane != divided:
 		case stacked:
@@ -196,13 +192,12 @@ func (v *sandboxView) arrange() {
 }
 
 // What a control that adds a Pane says while it can add none: four
-// stand that way already, or the page has no room for another beside
-// the Panes that show a browser, which keep their size.
+// stand that way already, or the page has no room for another.
 const (
 	fullAcross  = "Maximum 4 Panes wide"
 	fullDown    = "Maximum 4 Panes tall"
-	tightAcross = "Not enough width (Viewports require 480×340)"
-	tightDown   = "Not enough height (Viewports require 480×340)"
+	tightAcross = "Not enough width"
+	tightDown   = "Not enough height"
 )
 
 // cannotDivide says why a Pane cannot be divided now, stacked or side by
@@ -240,8 +235,7 @@ func (v *sandboxView) divide(p *pane, stacked bool) *pane {
 	size := p.bounds()
 	added := v.newPane()
 	v.partSeq++
-	// The two share the room the Pane had, in halves, but for what the
-	// Pane needs where it shows a browser.
+	// The two share the room the Pane had, in halves.
 	*leaf = part{
 		first:   &part{pane: p},
 		second:  &part{pane: added},

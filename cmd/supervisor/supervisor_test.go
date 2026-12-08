@@ -109,8 +109,102 @@ func TestASessionIsALoginShell(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(main), `len(args) == 2 && args[0] == "shell"`) {
-		t.Error("the supervisor's command for a session is not a shell by the session's ID alone")
+	if !strings.Contains(string(main), `(len(args) == 2 || len(args) == 3) && args[0] == "shell"`) {
+		t.Error("the supervisor's command for a session is not a shell by the session's ID and optional source session ID alone")
+	}
+}
+
+func TestASessionInheritsWorkingDirectoryFromAnotherSession(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	root := t.TempDir()
+	baseDir := filepath.Join(root, "base")
+	targetDir := filepath.Join(root, "target")
+	goneDir := filepath.Join(root, "gone")
+	for _, d := range []string{baseDir, targetDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseReal, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetReal, err := filepath.EvalSymlinks(targetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldProc, oldSessions := procDir, sessionDir
+	procDir, sessionDir = filepath.Join(root, "proc"), filepath.Join(root, "sessions")
+	t.Cleanup(func() { procDir, sessionDir = oldProc, oldSessions })
+	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	makeProc := func(pid int, start uint64, cwd string) {
+		dir := filepath.Join(procDir, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stat := fmt.Sprintf("%d (bash) S 1 %d %d 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 0 0", pid, pid, pid, start)
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(cwd, filepath.Join(dir, "cwd")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeProc(101, 4242, targetDir)
+	makeProc(102, 9999, targetDir)
+	makeProc(103, 5555, goneDir)
+
+	if err := os.WriteFile(filepath.Join(sessionDir, "live"), []byte("101 4242"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "reused"), []byte("102 1111"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "missingdir"), []byte("103 5555"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reset := func() {
+		if err := os.Chdir(baseDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wd := func() string {
+		got, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		real, err := filepath.EvalSymlinks(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return real
+	}
+
+	reset()
+	if !enterSessionDir("live") || wd() != targetReal {
+		t.Fatalf("live session cwd = %q, want %q", wd(), targetReal)
+	}
+
+	for _, id := range []string{"", "../etc", "unknown", "reused", "missingdir"} {
+		reset()
+		if enterSessionDir(id) || wd() != baseReal {
+			t.Errorf("enterSessionDir(%q) changed wd to %q, want unchanged %q", id, wd(), baseReal)
+		}
+	}
+
+	env := withoutEnv([]string{"HOME=/workspace", "PWD=/workspace", "TERM=xterm-256color", "PWD_KEEP=1"}, "PWD")
+	if len(env) != 3 || env[0] != "HOME=/workspace" || env[1] != "TERM=xterm-256color" || env[2] != "PWD_KEEP=1" {
+		t.Errorf("withoutEnv(PWD) = %q", env)
 	}
 }
 

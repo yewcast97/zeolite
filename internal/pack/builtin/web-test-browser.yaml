@@ -32,7 +32,8 @@ daemonProcess:
     # QUIC is UDP, which the gate never passes: without this, pages wait
     # for it to time out.
     - --disable-quic
-    # WebGL without a GPU.
+    # 2D pages composite in software; SwiftShader is kept for WebGL without a GPU.
+    - --disable-gpu-compositing
     - --use-gl=angle
     - --use-angle=swiftshader
     - --enable-unsafe-swiftshader

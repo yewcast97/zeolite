@@ -65,7 +65,7 @@ func (s *shownTerminal) waitFor(what string, ok func(text string) bool) string {
 // the session is closed when the test ends, if the test did not.
 func showSession(t *testing.T, sandboxID string, onBell func()) (*shownTerminal, *orchestrator.TerminalSession) {
 	t.Helper()
-	session, err := orch.OpenTerminalSession(context.Background(), sandboxID)
+	session, err := orch.OpenTerminalSession(context.Background(), sandboxID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,9 +152,9 @@ func TestSandboxTerminal(t *testing.T) {
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	baseline := processes(t, cfg.ID)
 
-	open := func() (*terminal.Terminal, *orchestrator.TerminalSession) {
+	open := func(from string) (*terminal.Terminal, *orchestrator.TerminalSession) {
 		t.Helper()
-		session, err := orch.OpenTerminalSession(context.Background(), cfg.ID)
+		session, err := orch.OpenTerminalSession(context.Background(), cfg.ID, from)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,8 +164,8 @@ func TestSandboxTerminal(t *testing.T) {
 		}
 		return term, session
 	}
-	first, firstSession := open()
-	second, secondSession := open()
+	first, firstSession := open("")
+	second, secondSession := open("")
 	// Each session has an ID of its own in the workstation, under which
 	// the supervisor recorded it.
 	if a, b := firstSession.ID(), secondSession.ID(); a == "" || a == b {
@@ -246,6 +246,23 @@ func TestSandboxTerminal(t *testing.T) {
 	shown.Set(first)
 	a.waitFor("the first session's screen again", has("\nmarker-of-the-first-session"))
 
+	// A session forked from the first inherits its current working directory.
+	a.run("mkdir -p /workspace/sub/nested && cd /workspace/sub/nested && echo first_pwd=$(pwd)")
+	a.waitFor("first session in nested dir", has("first_pwd=/workspace/sub/nested"))
+	forked, forkedSession := open(firstSession.ID())
+	c := &shownTerminal{t, forked, tt}
+	shown.Set(forked)
+	c.waitFor("the forked session's prompt", atPrompt)
+	c.run("echo forked_where=$(pwd)")
+	c.waitFor("the forked session to inherit working directory", has("forked_where=/workspace/sub/nested"))
+	forked.Close()
+	if err := forkedSession.Close(); err != nil {
+		t.Errorf("closing the forked session: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the forked session's processes to end", func() bool { return processes(t, cfg.ID) == baseline+2 })
+	shown.Set(first)
+	a.waitFor("back to the first session", has("first_pwd=/workspace/sub/nested"))
+
 	// Closing a session leaves nothing of it running: not the shell, not
 	// a job it put in the background, not an editor left open.
 	a.run("sleep 1000 &")
@@ -265,7 +282,7 @@ func TestSandboxTerminal(t *testing.T) {
 	waitFor(t, 5*time.Second, "the second session's processes to end", func() bool { return processes(t, cfg.ID) == baseline })
 
 	// Stopping the sandbox ends a session that is still open.
-	third, _ := open()
+	third, _ := open("")
 	defer third.Close()
 	orch.Stop(context.Background(), cfg.ID)
 	select {

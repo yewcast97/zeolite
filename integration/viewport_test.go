@@ -20,6 +20,8 @@ import (
 const clickPage = `<!doctype html><title>click target</title>
 <body style="margin:0;background:#246"><input id=i autofocus style="position:absolute;left:40px;top:300px">
 <script>
+const gl = document.createElement("canvas").getContext("webgl");
+fetch("/webgl/" + (gl ? "ok" : "none"));
 document.addEventListener("click", e => fetch("/clicked/" + e.clientX + "/" + e.clientY));
 document.getElementById("i").addEventListener("input", e => fetch("/typed/" + encodeURIComponent(e.target.value)));
 document.getElementById("i").addEventListener("compositionupdate", e => fetch("/composed/" + encodeURIComponent(e.data)));
@@ -80,10 +82,28 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 		t.Errorf("the browser calls itself:\n%s", out)
 	}
 
+	// WebGL still works via SwiftShader even with --disable-gpu-compositing.
+	waitFor(t, 10*time.Second, "the test page to report WebGL status", func() bool {
+		log, _ := inSandbox(cfg.ID, "cat /workspace/server.log")
+		return strings.Contains(log, "GET /webgl/")
+	})
+	if log, _ := inSandbox(cfg.ID, "cat /workspace/server.log"); !strings.Contains(log, "GET /webgl/ok ") {
+		t.Errorf("WebGL unavailable under --disable-gpu-compositing:\n%s", log)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
 		return orch.DialWorkstation(ctx, cfg.ID, browser.ViewportStream.Port)
+	}
+	bconn, err := viewport.OpenBrowser(ctx, dial, browser.ViewportStream.Port)
+	if err != nil {
+		t.Fatalf("opening persistent Browser connection: %v", err)
+	}
+	defer bconn.Close()
+	initTabs, err := bconn.NextTabs(ctx)
+	if err != nil || len(initTabs) != 1 || initTabs[0].Address != "http://127.0.0.1:8000/" {
+		t.Fatalf("initial NextTabs = %+v (%v)", initTabs, err)
 	}
 	stream, err := viewport.OpenCDP(ctx, dial, browser.ViewportStream.Port, "")
 	if err != nil {
@@ -227,21 +247,39 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 	lists("the Browser Tab to stay at the end of its history", "http://127.0.0.1:8000/second.html", "second")
 	corner(stream, "the page after", func(r, g, b uint32) bool { return r > g && r > b })
 
-	// A second Browser Tab, a green page, opened as a link clicked in a
-	// Pane is, at an address with escapes of its own: the browser has it
-	// at that address, as it is. It lists both, and a stream that is
-	// asked for one shows that one, while the first stream's Browser Tab
-	// stays what it was.
+	// Responsive Resize updates the layout viewport and screencast dimensions.
+	if err := stream.Resize(960, 600); err != nil {
+		t.Fatalf("stream.Resize(960, 600): %v", err)
+	}
+	resized := false
+	for range 15 {
+		f, err := stream.Next(ctx)
+		if err != nil {
+			t.Fatalf("waiting for resized frame: %v", err)
+		}
+		if b := f.Image.Bounds(); b.Dx() == 960 && b.Dy() == 600 && f.PageWidth == 960 && f.PageHeight == 600 {
+			resized = true
+			break
+		}
+		stream.Pointer(viewport.PointerMoved, 120, 120, -1, 0, 0)
+	}
+	if !resized {
+		t.Errorf("stream.Resize(960, 600) did not yield a 960x600 frame")
+	}
+
+	// A second Browser Tab, a green page, opened via the persistent Browser
+	// connection at an address with escapes of its own: NextTabs pushes the
+	// 2-tab update without polling.
 	const linked = "http://127.0.0.1:8000/third.html?redirect_uri=http%3A%2F%2Flocalhost%3A8085%2Fcallback&scope=a%20b+c#state"
-	opened, err := viewport.NewTab(ctx, dial, browser.ViewportStream.Port, linked)
+	opened, err := bconn.NewTab(ctx, linked)
 	if err != nil || opened == "" {
 		t.Fatalf("the Browser Tab opened at %s is %q (%v)", linked, opened, err)
 	}
 	var third, second string
-	waitFor(t, 10*time.Second, "the browser to list its second Browser Tab", func() bool {
-		tabs, err := listed()
-		if err != nil || len(tabs) != 2 {
-			return false
+	for {
+		tabs, err := bconn.NextTabs(ctx)
+		if err != nil {
+			t.Fatalf("NextTabs waiting for second Browser Tab: %v", err)
 		}
 		third, second = "", ""
 		for _, tab := range tabs {
@@ -254,8 +292,10 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 				second = tab.ID
 			}
 		}
-		return third == opened && second == stream.Tab()
-	})
+		if len(tabs) == 2 && third == opened && second == stream.Tab() {
+			break
+		}
+	}
 	other, err := viewport.OpenCDP(ctx, dial, browser.ViewportStream.Port, third)
 	if err != nil {
 		t.Fatalf("opening the Viewport Stream of the second Browser Tab: %v", err)
@@ -264,25 +304,35 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 	if other.Tab() != third {
 		t.Errorf("the stream asked for %s shows %s", third, other.Tab())
 	}
+	if err := other.Front(); err != nil {
+		t.Fatalf("other.Front: %v", err)
+	}
 	corner(other, "the second Browser Tab", func(r, g, b uint32) bool { return g > r && g > b })
-	// And back: the first one, chosen again, is the red page still.
+	// And back: in the single Chromium window, bringing the first tab to front
+	// shows the red page still.
 	back, err := viewport.OpenCDP(ctx, dial, browser.ViewportStream.Port, second)
 	if err != nil {
 		t.Fatalf("opening the Viewport Stream of the first Browser Tab again: %v", err)
 	}
 	defer back.Close()
+	if err := back.Front(); err != nil {
+		t.Fatalf("back.Front: %v", err)
+	}
 	corner(back, "the first Browser Tab, chosen again", func(r, g, b uint32) bool { return r > g && r > b })
-	// A stream closes the Browser Tab it shows: the browser lists the
-	// other alone, whose streams go on. The tab that was closed had a
-	// window of its own, so that nothing is drawn anew for its going:
-	// the one that is left is sent to another page, and shows it.
-	if err := other.CloseTab(ctx); err != nil {
+	// Close the second Browser Tab on the persistent Browser connection:
+	// NextTabs delivers the 1-tab update and the first tab keeps navigating.
+	if err := bconn.CloseTab(ctx, third); err != nil {
 		t.Fatalf("closing the second Browser Tab: %v", err)
 	}
-	waitFor(t, 10*time.Second, "the browser to list one Browser Tab again", func() bool {
-		tabs, err := listed()
-		return err == nil && len(tabs) == 1 && tabs[0].ID == second
-	})
+	for {
+		tabs, err := bconn.NextTabs(ctx)
+		if err != nil {
+			t.Fatalf("NextTabs waiting for tab close: %v", err)
+		}
+		if len(tabs) == 1 && tabs[0].ID == second {
+			break
+		}
+	}
 	if err := back.Navigate("http://127.0.0.1:8000/third.html"); err != nil {
 		t.Fatal(err)
 	}
@@ -305,19 +355,12 @@ setInterval(() => { n++; document.body.style.background = n % 2 ? "#c22" : "#2a4
 document.getElementById("i").addEventListener("input", e => fetch("/typed/" + location.search.slice(1) + "/" + encodeURIComponent(e.target.value)));
 </script>`
 
-// Several Panes show the browser at once, each a Browser Tab of its own,
-// and each must draw while the others do. A browser draws the front tab
-// of each of its windows and no other: so the Browser Tabs the app opens
-// each have a window of their own, where they draw together, take what
-// is typed without ever having been brought forward, and have pages of
-// one size, as wide as the browser's first. A Browser Tab that is opened with no
-// window of its own, as the pack's own MCP server opens one for an
-// agent, goes to the front of the window last brought forward, and the
-// tab that was in front there stands behind it: its stream says so and
-// gives no frame, until it is brought forward. The app's own Browser
-// Tabs are untouched by that, as long as none of them was brought
-// forward: which is why a stream brings none forward unasked.
-func TestBrowserTabsDrawAtOnce(t *testing.T) {
+// The app opens every Browser Tab in Chromium's single window so non-front
+// tabs are natively hidden and throttled to ~0% CPU instead of rendering in
+// parallel windows. Only the front tab draws; every background tab reports
+// Behind() == true and emits no frames (including when playwright-mcp opens a
+// new tab) until Front() brings it forward.
+func TestBackgroundTabsStandBehindAndDrawNothingUntilFronted(t *testing.T) {
 	catalog, err := pack.NewCatalog()
 	if err != nil {
 		t.Fatal(err)
@@ -354,21 +397,18 @@ sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/`
 		t.Helper()
 		tab, err := viewport.NewTab(ctx, dial, port, page+name)
 		if err != nil {
-			t.Fatalf("opening the Browser Tab %s: %v", name, err)
+			t.Fatalf("opening Browser Tab %s: %v", name, err)
 		}
 		s, err := viewport.OpenCDP(ctx, dial, port, tab)
 		if err != nil {
-			t.Fatalf("opening the stream of the Browser Tab %s: %v", name, err)
+			t.Fatalf("opening stream of Browser Tab %s: %v", name, err)
 		}
 		t.Cleanup(func() { s.Close() })
 		return s
 	}
-	// frames is how many frames each stream gives in a time, all of them
-	// read together, and the size of the page of the last of each.
-	type size struct{ width, height float64 }
-	frames := func(d time.Duration, streams ...*viewport.Stream) ([]int, []size) {
+	frames := func(d time.Duration, streams ...*viewport.Stream) []int {
 		t.Helper()
-		counts, sizes := make([]int, len(streams)), make([]size, len(streams))
+		counts := make([]int, len(streams))
 		until, stop := context.WithTimeout(ctx, d)
 		defer stop()
 		done := make(chan struct{})
@@ -376,130 +416,70 @@ sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/`
 			go func() {
 				defer func() { done <- struct{}{} }()
 				for {
-					frame, err := s.Next(until)
-					if err != nil {
+					if _, err := s.Next(until); err != nil {
 						return
 					}
 					counts[i]++
-					sizes[i] = size{frame.PageWidth, frame.PageHeight}
 				}
 			}()
 		}
 		for range streams {
 			<-done
 		}
-		return counts, sizes
+		return counts
 	}
 	behind := func(what string, s *viewport.Stream, want bool) {
 		t.Helper()
 		waitFor(t, 10*time.Second, what, func() bool { return s.Behind() == want })
 	}
 
-	// The browser's first Browser Tab, which the pack opened, in the
-	// browser's first window.
 	first, err := viewport.OpenCDP(ctx, dial, port, "")
 	if err != nil {
-		t.Fatalf("opening the stream of the browser's first Browser Tab: %v", err)
+		t.Fatalf("opening the browser's first Browser Tab: %v", err)
 	}
 	defer first.Close()
 	if err := first.Navigate(page + "first"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Two Browser Tabs the app opens: both draw, with the first, at once.
-	// Their pages are of one size, and as wide as the first's, which is
-	// lower by what the browser says over it of how it was started.
-	a, b := open("a"), open("b")
-	counts, sizes := frames(3*time.Second, first, a, b)
-	t.Logf("in three seconds the browser's first Browser Tab gave %d frames, and the two the app opened %d and %d; their pages are %v, %v and %v", counts[0], counts[1], counts[2], sizes[0], sizes[1], sizes[2])
-	for i, name := range []string{"the browser's first Browser Tab", "the first Browser Tab the app opened", "the second Browser Tab the app opened"} {
-		if counts[i] < 10 {
-			t.Errorf("%s gave %d frames in three seconds, while two others drew, of a page that changes ten times a second", name, counts[i])
-		}
-		if sizes[i].width != viewport.MaxFrameWidth || sizes[i].height < 400 || sizes[i].height > viewport.MaxFrameHeight {
-			t.Errorf("the page of %s measures %v", name, sizes[i])
-		}
-	}
-	if sizes[1] != sizes[2] {
-		t.Errorf("the pages of the two Browser Tabs the app opened measure %v and %v", sizes[1], sizes[2])
-	}
-	if first.Behind() || a.Behind() || b.Behind() {
-		t.Errorf("of three Browser Tabs that draw, the browser says these are behind: %v, %v, %v", first.Behind(), a.Behind(), b.Behind())
+	// Opening a and then b in the single Chromium window leaves first and a
+	// behind while only b draws.
+	a := open("a")
+	behind("first behind after opening a", first, true)
+	b := open("b")
+	behind("a behind after opening b", a, true)
+	behind("b in front", b, false)
+
+	// Drain any single frame buffered before visibility flipped, then count.
+	_ = frames(300*time.Millisecond, first, a)
+	counts := frames(2*time.Second, first, a, b)
+	t.Logf("single-window frames in 2s: first=%d a=%d b=%d", counts[0], counts[1], counts[2])
+	if counts[0] != 0 || counts[1] != 0 || counts[2] < 7 {
+		t.Errorf("expected only front tab b to draw (first=%d a=%d b=%d)", counts[0], counts[1], counts[2])
 	}
 
-	// What is typed reaches each, though neither was ever brought
-	// forward.
-	a.Text("to-a")
-	b.Text("to-b")
-	waitFor(t, 10*time.Second, "what was typed to reach both Browser Tabs", func() bool {
-		log, _ := inSandbox(cfg.ID, "cat /workspace/server.log")
-		return strings.Contains(log, "GET /typed/a/to-a ") && strings.Contains(log, "GET /typed/b/to-b ")
-	})
-
-	// A Browser Tab opened with no window of its own, as the browser's
-	// own way of opening one has it, goes to the front of the browser's
-	// first window: the tab that was in front there is behind it, and
-	// gives no frame, while the app's two draw on.
-	plain := `curl -s -X PUT 'http://127.0.0.1:9222/json/new?http://127.0.0.1:8000/?plain' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'`
-	out, code := inSandbox(cfg.ID, plain)
-	if code != 0 || trimmed(out) == "" {
-		t.Fatalf("opening a Browser Tab with no window of its own: %s", out)
-	}
-	behind("the browser's first Browser Tab to be behind the new one", first, true)
-	counts, _ = frames(2*time.Second, first, a, b)
-	if counts[0] > 1 || counts[1] < 7 || counts[2] < 7 {
-		t.Errorf("with a Browser Tab in front of the browser's first, the first gave %d frames in two seconds and the app's two %d and %d", counts[0], counts[1], counts[2])
-	}
-	if a.Behind() || b.Behind() {
-		t.Errorf("a Browser Tab opened in the browser's first window put the app's own behind: %v, %v", a.Behind(), b.Behind())
-	}
-	// A stream opened on a tab that is behind says so at once, and
-	// brings nothing forward.
-	late, err := viewport.OpenCDP(ctx, dial, port, first.Tab())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer late.Close()
-	behind("a stream opened on a Browser Tab that is behind to say so", late, true)
-	// Brought forward, it draws again.
-	if err := first.Front(); err != nil {
-		t.Fatal(err)
-	}
-	behind("the browser's first Browser Tab to be in front again", first, false)
-	if counts, _ = frames(2*time.Second, first); counts[0] < 7 {
-		t.Errorf("brought forward, the browser's first Browser Tab gave %d frames in two seconds", counts[0])
-	}
-
-	// The pack's own MCP server opens a Browser Tab for an agent the same
-	// way: in the window last brought forward, which is not one of the
-	// app's two, and they draw on.
+	// Opening a tab via playwright-mcp puts b behind too until Front() is called.
 	calls := `'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_tabs","arguments":{"action":"new"}}}'`
 	agent := make(chan string, 1)
 	go func() {
 		out, _ := inSandbox(cfg.ID, `(printf '%s\n' `+calls+`; sleep 6) | timeout 30 playwright-mcp --cdp-endpoint http://127.0.0.1:9222 2>&1 | tail -c 600`)
 		agent <- out
 	}()
-	behind("the browser's first Browser Tab to be behind the agent's", first, true)
-	counts, _ = frames(2*time.Second, a, b)
-	if counts[0] < 7 || counts[1] < 7 || a.Behind() || b.Behind() {
-		t.Errorf("with a Browser Tab the pack's MCP server opened, the app's two gave %d and %d frames in two seconds, and are behind: %v, %v", counts[0], counts[1], a.Behind(), b.Behind())
+	behind("b behind after playwright-mcp opens a tab", b, true)
+	_ = frames(300*time.Millisecond, b)
+	if c := frames(2*time.Second, first, a, b); c[0] != 0 || c[1] != 0 || c[2] != 0 {
+		t.Errorf("background tabs drew while playwright-mcp tab was in front: %v", c)
 	}
 	if said := <-agent; !strings.Contains(said, "(current)") {
-		t.Errorf("the pack's MCP server did not open a Browser Tab: %s", said)
+		t.Errorf("playwright-mcp did not open a Browser Tab: %s", said)
 	}
 
-	// What must not be done unasked: a Browser Tab of the app's that is
-	// brought forward takes the window that the next tab with no window
-	// of its own comes to the front of, which then stands before it.
+	// Bringing a forward restores its frames while keeping b and first behind.
 	if err := a.Front(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(500 * time.Millisecond)
-	if out, code := inSandbox(cfg.ID, plain); code != 0 || trimmed(out) == "" {
-		t.Fatalf("opening a Browser Tab with no window of its own: %s", out)
-	}
-	behind("a Browser Tab that was brought forward to be behind the next one opened", a, true)
-	if b.Behind() {
-		t.Error("the Browser Tab that was not brought forward is behind too")
+	behind("a in front after Front()", a, false)
+	if c := frames(2*time.Second, first, a, b); c[0] != 0 || c[1] < 7 || c[2] != 0 {
+		t.Errorf("after Front() on a, frames in 2s = %v (want only a >= 7)", c)
 	}
 }

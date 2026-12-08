@@ -100,10 +100,12 @@ func (b *fakeBrowser) dial(ctx context.Context) (io.ReadWriteCloser, error) {
 	return d.DialContext(ctx, "tcp", b.server.Listener.Addr().String())
 }
 
-// browser is the browser's own websocket: it opens a page when it is
-// asked to, after saying something nobody asked for, and refuses
-// anything else.
+// browser is the browser's own websocket: it handles target discovery,
+// creation, and closing, and refuses anything else.
 func (b *fakeBrowser) browser(ws *websocket.Conn) {
+	b.mu.Lock()
+	b.pages = append(b.pages, ws)
+	b.mu.Unlock()
 	for {
 		var c command
 		if err := websocket.JSON.Receive(ws, &c); err != nil {
@@ -113,14 +115,29 @@ func (b *fakeBrowser) browser(ws *websocket.Conn) {
 		b.commands = append(b.commands, c)
 		refuses := b.opensNothing
 		b.mu.Unlock()
-		websocket.JSON.Send(ws, map[string]any{"method": "Target.targetCreated", "params": map[string]any{"targetInfo": map[string]any{"targetId": "page3"}}})
-		switch {
-		case c.Method != "Target.createTarget":
-			websocket.JSON.Send(ws, map[string]any{"id": c.ID, "error": map[string]any{"message": "'" + c.Method + "' wasn't found"}})
-		case refuses:
-			websocket.JSON.Send(ws, map[string]any{"id": c.ID, "error": map[string]any{"message": "Could not create new page"}})
-		default:
+		switch c.Method {
+		case "Target.setDiscoverTargets":
+			websocket.JSON.Send(ws, map[string]any{"method": "Target.targetCreated", "params": map[string]any{"targetInfo": map[string]any{"targetId": "worker1", "type": "service_worker", "title": "a worker", "url": "https://example.com/worker.js"}}})
+			websocket.JSON.Send(ws, map[string]any{"method": "Target.targetCreated", "params": map[string]any{"targetInfo": map[string]any{"targetId": "page1", "type": "page", "title": "Example Domain", "url": "https://example.com/"}}})
+			websocket.JSON.Send(ws, map[string]any{"method": "Target.targetCreated", "params": map[string]any{"targetInfo": map[string]any{"targetId": "page2", "type": "page", "title": "", "url": "about:blank"}}})
+			websocket.JSON.Send(ws, map[string]any{"id": c.ID, "result": map[string]any{}})
+		case "Target.createTarget":
+			if refuses {
+				websocket.JSON.Send(ws, map[string]any{"id": c.ID, "error": map[string]any{"message": "Could not create new page"}})
+				continue
+			}
+			addr, _ := c.Params["url"].(string)
+			websocket.JSON.Send(ws, map[string]any{"method": "Target.targetCreated", "params": map[string]any{"targetInfo": map[string]any{"targetId": "page3", "type": "page", "title": "New", "url": addr}}})
 			websocket.JSON.Send(ws, map[string]any{"id": c.ID, "result": map[string]any{"targetId": "page3"}})
+		case "Target.closeTarget":
+			tid, _ := c.Params["targetId"].(string)
+			b.mu.Lock()
+			b.closed = append(b.closed, tid)
+			b.mu.Unlock()
+			websocket.JSON.Send(ws, map[string]any{"id": c.ID, "result": map[string]any{"success": true}})
+			websocket.JSON.Send(ws, map[string]any{"method": "Target.targetDestroyed", "params": map[string]any{"targetId": tid}})
+		default:
+			websocket.JSON.Send(ws, map[string]any{"id": c.ID, "error": map[string]any{"message": "'" + c.Method + "' wasn't found"}})
 		}
 	}
 }
@@ -266,7 +283,7 @@ func TestScreencastIsPacedByItsReader(t *testing.T) {
 	}
 	defer s.Close()
 
-	if start := b.waitCommand("Page.startScreencast"); start.Params["format"] != "jpeg" || start.Params["maxWidth"] != float64(MaxFrameWidth) {
+	if start := b.waitCommand("Page.startScreencast"); start.Params["format"] != "jpeg" || start.Params["maxWidth"] != float64(DefaultFrameWidth) || start.Params["maxHeight"] != float64(DefaultFrameHeight) {
 		t.Errorf("screencast started with %v", start.Params)
 	}
 
@@ -639,12 +656,13 @@ func TestAStreamSaysThatItsBrowserTabIsBehind(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	deadline := time.Now().Add(3 * time.Second)
-	for !s.Behind() {
-		if time.Now().After(deadline) {
-			t.Fatal("the stream of a Browser Tab behind another never said so")
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-s.BehindChanged():
+	case <-time.After(3 * time.Second):
+		t.Fatal("the stream of a Browser Tab behind another never signalled BehindChanged")
+	}
+	if !s.Behind() {
+		t.Fatal("the stream of a Browser Tab behind another did not report Behind")
 	}
 	soon, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 	if _, err := s.Next(soon); err == nil {
@@ -658,17 +676,21 @@ func TestAStreamSaysThatItsBrowserTabIsBehind(t *testing.T) {
 	if err := s.Front(); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-s.BehindChanged():
+	case <-time.After(3 * time.Second):
+		t.Fatal("bringing a Browser Tab forward never signalled BehindChanged")
+	}
 	if _, err := s.Next(ctx); err != nil || s.Behind() {
 		t.Errorf("brought to the front, the Browser Tab gave its frame with %v, and is said to be behind: %v", err, s.Behind())
 	}
 }
 
 // A new Browser Tab is opened by the browser itself, at an address as it
-// is, with the escapes of its own, in a window of its own and in the
-// background: so it draws whatever the browser's other tabs do, and
-// takes the front of no window. A browser that opens none is an error,
-// in its words, and one that does not say where its own websocket is, is
-// asked nothing.
+// is, with the escapes of its own, in the browser's single window so that
+// background tabs are throttled by the browser. A browser that opens none
+// is an error, in its words, and one that does not say where its own
+// websocket is, is asked nothing.
 func TestNewTab(t *testing.T) {
 	b := newFakeBrowser(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -684,7 +706,7 @@ func TestNewTab(t *testing.T) {
 			t.Errorf("a Browser Tab asked for at %q is %q (%v)", address, tab, err)
 		}
 		c := b.waitCommand("Target.createTarget")
-		if c.Params["url"] != address || c.Params["newWindow"] != true || c.Params["background"] != true || c.Params["width"] != float64(MaxFrameWidth) || c.Params["height"] != float64(MaxFrameHeight) {
+		if c.Params["url"] != address || len(c.Params) != 1 {
 			t.Errorf("a Browser Tab at %q was asked of the browser as %v", address, c.Params)
 		}
 	}
@@ -1104,5 +1126,229 @@ func TestDuplicateCommandAnswerDoesNotStallReader(t *testing.T) {
 	// If the reader had stalled on the duplicate answer, a second Back would time out.
 	if err := s.Back(ctx); err != nil {
 		t.Fatalf("second command after duplicate answers failed: %v", err)
+	}
+}
+
+func TestOpenBrowserStreamsTabEventsAndRunsCommands(t *testing.T) {
+	prevDelays := titleRefreshDelays
+	titleRefreshDelays = []time.Duration{20 * time.Millisecond, 60 * time.Millisecond}
+	t.Cleanup(func() { titleRefreshDelays = prevDelays })
+
+	var dials int
+	var dialMu sync.Mutex
+	var wsConn *websocket.Conn
+	var sendMu sync.Mutex
+	sendWS := func(ws *websocket.Conn, v any) {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		_ = websocket.JSON.Send(ws, v)
+	}
+	var stateMu sync.Mutex
+	mockTargets := []map[string]any{
+		{"targetId": "ui1", "type": "browser_ui", "title": "chrome", "url": "chrome://top"},
+		{"targetId": "t1", "type": "page", "title": "Home\n\u202e", "url": "https://example.com/"},
+	}
+	var getTargetsCount int
+	wsReady := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"webSocketDebuggerUrl": "ws://" + r.Host + "/devtools/browser/one"})
+	})
+	mux.HandleFunc("/json/list", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("OpenBrowser unexpectedly polled /json/list")
+	})
+	mux.Handle("/devtools/browser/one", websocket.Handler(func(ws *websocket.Conn) {
+		wsConn = ws
+		close(wsReady)
+		for {
+			var c command
+			if err := websocket.JSON.Receive(ws, &c); err != nil {
+				return
+			}
+			switch c.Method {
+			case "Target.setDiscoverTargets":
+				stateMu.Lock()
+				snap := slices.Clone(mockTargets)
+				stateMu.Unlock()
+				for _, info := range snap {
+					sendWS(ws, map[string]any{"method": "Target.targetCreated", "params": map[string]any{"targetInfo": info}})
+				}
+				sendWS(ws, map[string]any{"id": c.ID, "result": map[string]any{}})
+			case "Target.createTarget":
+				addr, _ := c.Params["url"].(string)
+				interim := map[string]any{"targetId": "t2", "type": "page", "title": addr, "url": addr}
+				// Simulate Chromium parsing <title> after commit without firing a
+				// second Target.targetInfoChanged event.
+				parsed := map[string]any{"targetId": "t2", "type": "page", "title": "Parsed Second", "url": addr}
+				stateMu.Lock()
+				mockTargets = append(mockTargets, parsed)
+				stateMu.Unlock()
+				sendWS(ws, map[string]any{"method": "Target.targetCreated", "params": map[string]any{"targetInfo": interim}})
+				sendWS(ws, map[string]any{"id": c.ID, "result": map[string]any{"targetId": "t2"}})
+			case "Target.getTargets":
+				stateMu.Lock()
+				getTargetsCount++
+				snap := slices.Clone(mockTargets)
+				stateMu.Unlock()
+				sendWS(ws, map[string]any{"id": c.ID, "result": map[string]any{"targetInfos": snap}})
+			case "Target.closeTarget":
+				tid, _ := c.Params["targetId"].(string)
+				stateMu.Lock()
+				mockTargets = slices.DeleteFunc(mockTargets, func(m map[string]any) bool { return m["targetId"] == tid })
+				stateMu.Unlock()
+				sendWS(ws, map[string]any{"id": c.ID, "result": map[string]any{"success": true}})
+				sendWS(ws, map[string]any{"method": "Target.targetDestroyed", "params": map[string]any{"targetId": tid}})
+			default:
+				sendWS(ws, map[string]any{"id": c.ID, "error": map[string]any{"code": -32601, "message": "not found"}})
+			}
+		}
+	}))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		dialMu.Lock()
+		dials++
+		dialMu.Unlock()
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}
+
+	openCtx, cancelOpen := context.WithTimeout(context.Background(), 5*time.Second)
+	br, err := OpenBrowser(openCtx, dial, 9222)
+	cancelOpen() // Persistent connection must outlive OpenBrowser's startup ctx.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer br.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tabs, err := br.NextTabs(ctx)
+	if err != nil || !slices.Equal(tabs, []BrowserTab{{ID: "t1", Title: "Home", Address: "https://example.com/"}}) {
+		t.Fatalf("initial NextTabs = %+v (%v)", tabs, err)
+	}
+
+	id, err := br.NewTab(ctx, "https://example.org/docs")
+	if err != nil || id != "t2" {
+		t.Fatalf("NewTab = %q (%v)", id, err)
+	}
+	// First NextTabs reflects targetCreated (or coalesced Target.getTargets);
+	// follow-up Target.getTargets delivers the parsed <title> without polling.
+	for {
+		tabs, err = br.NextTabs(ctx)
+		if err != nil {
+			t.Fatalf("after NewTab, NextTabs error: %v", err)
+		}
+		if len(tabs) == 2 && tabs[1].ID == "t2" && tabs[1].Title == "Parsed Second" && tabs[1].Address == "https://example.org/docs" {
+			break
+		}
+	}
+
+	<-wsReady
+	stateMu.Lock()
+	for i, m := range mockTargets {
+		if m["targetId"] == "t2" {
+			mockTargets[i] = map[string]any{"targetId": "t2", "type": "page", "title": "Docs", "url": "https://example.org/docs/v2"}
+		}
+	}
+	stateMu.Unlock()
+	sendWS(wsConn, map[string]any{"method": "Target.targetInfoChanged", "params": map[string]any{"targetInfo": map[string]any{"targetId": "t2", "type": "page", "title": "Docs", "url": "https://example.org/docs/v2"}}})
+	tabs, err = br.NextTabs(ctx)
+	if err != nil || len(tabs) != 2 || tabs[1].Title != "Docs" || tabs[1].Address != "https://example.org/docs/v2" {
+		t.Fatalf("after targetInfoChanged, NextTabs = %+v (%v)", tabs, err)
+	}
+
+	// Once refresh delays elapse with no further target events, traffic stops.
+	time.Sleep(150 * time.Millisecond)
+	stateMu.Lock()
+	idleCount := getTargetsCount
+	stateMu.Unlock()
+	time.Sleep(120 * time.Millisecond)
+	stateMu.Lock()
+	afterIdle := getTargetsCount
+	stateMu.Unlock()
+	if afterIdle != idleCount {
+		t.Errorf("Target.getTargets kept polling while idle (%d -> %d)", idleCount, afterIdle)
+	}
+
+	if err := br.CloseTab(ctx, "t2"); err != nil {
+		t.Fatalf("CloseTab: %v", err)
+	}
+	tabs, err = br.NextTabs(ctx)
+	if err != nil || len(tabs) != 1 || tabs[0].ID != "t1" {
+		t.Fatalf("after CloseTab, NextTabs = %+v (%v)", tabs, err)
+	}
+
+	dialMu.Lock()
+	gotDials := dials
+	dialMu.Unlock()
+	if gotDials != 2 {
+		t.Errorf("OpenBrowser + NewTab + CloseTab dialed %d times, want 2 (/json/version + 1 persistent ws)", gotDials)
+	}
+
+	if err := br.CloseTab(ctx, ""); err == nil {
+		t.Error("CloseTab accepted empty ID")
+	}
+
+	// Close unblocks waiting NextTabs.
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := br.NextTabs(ctx)
+		waitErr <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	br.Close()
+	select {
+	case err := <-waitErr:
+		if err == nil {
+			t.Error("NextTabs returned nil error after Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("NextTabs did not unblock after Close")
+	}
+}
+
+func TestStreamResizeClampsAndUpdatesScreencast(t *testing.T) {
+	b := newFakeBrowser(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := OpenCDP(ctx, b.dial, 9222, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.Resize(1440, 900); err != nil {
+		t.Fatal(err)
+	}
+	m := b.waitCommand("Emulation.setDeviceMetricsOverride")
+	if m.Params["width"] != float64(1440) || m.Params["height"] != float64(900) || m.Params["deviceScaleFactor"] != float64(1) || m.Params["mobile"] != false {
+		t.Errorf("Resize(1440, 900) sent metrics %v", m.Params)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sc, ok := b.command("Page.startScreencast")
+		if ok && sc.Params["maxWidth"] == float64(1440) && sc.Params["maxHeight"] == float64(900) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Resize did not update screencast size: %v", sc.Params)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := s.Resize(50, 5000); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		sc, _ := b.command("Page.startScreencast")
+		if sc.Params["maxWidth"] == float64(MinFrameWidth) && sc.Params["maxHeight"] == float64(MaxFrameHeight) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Resize(50, 5000) did not clamp: %v", sc.Params)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

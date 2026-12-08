@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -79,8 +80,10 @@ type Stream struct {
 	// one after it only once this one is acknowledged.
 	unacked int
 	// behind is whether the browser last said that the Browser Tab is not
-	// to be seen: another stands in front of it in its window.
-	behind atomic.Bool
+	// to be seen: another stands in front of it in its window, and
+	// behindChanged is signalled whenever that changes.
+	behind        atomic.Bool
+	behindChanged chan struct{}
 }
 
 // answer is what the browser says to a command: its result, or why it
@@ -102,11 +105,17 @@ type screencastFrame struct {
 	} `json:"metadata"`
 }
 
-// Size of the frames asked for. The browser scales the page down to fit.
+// Size bounds of the frames asked for. The initial screencast asks for
+// DefaultFrameWidth by DefaultFrameHeight; Resize updates both the page's
+// viewport metrics and the screencast within Min..Max.
 const (
-	MaxFrameWidth  = 1280
-	MaxFrameHeight = 720
-	jpegQuality    = 70
+	DefaultFrameWidth  = 1280
+	DefaultFrameHeight = 720
+	MinFrameWidth      = 320
+	MinFrameHeight     = 240
+	MaxFrameWidth      = 1920
+	MaxFrameHeight     = 1200
+	jpegQuality        = 70
 	// maxPayloadBytes bounds a single websocket frame from the browser:
 	// large enough for a 1 MiB JSON-escaped selection reply and an encoded
 	// screencast frame, small enough to keep a hostile browser from forcing
@@ -169,13 +178,23 @@ func OpenCDP(ctx context.Context, dial Dial, port int, tab string) (*Stream, err
 		return nil, fmt.Errorf("connecting to the Browser Tab: %w", err)
 	}
 	ws.MaxPayloadBytes = maxPayloadBytes
-	s := &Stream{dial: dial, host: host, tab: tabID, conn: conn, ws: ws, frames: make(chan screencastFrame, 4), done: make(chan struct{}), asked: map[int]chan answer{}}
+	s := &Stream{
+		dial:          dial,
+		host:          host,
+		tab:           tabID,
+		conn:          conn,
+		ws:            ws,
+		frames:        make(chan screencastFrame, 4),
+		done:          make(chan struct{}),
+		asked:         map[int]chan answer{},
+		behindChanged: make(chan struct{}, 1),
+	}
 	go s.read()
 	err = s.send("Page.startScreencast", map[string]any{
 		"format":        "jpeg",
 		"quality":       jpegQuality,
-		"maxWidth":      MaxFrameWidth,
-		"maxHeight":     MaxFrameHeight,
+		"maxWidth":      DefaultFrameWidth,
+		"maxHeight":     DefaultFrameHeight,
 		"everyNthFrame": 1,
 	})
 	if err != nil {
@@ -200,6 +219,32 @@ func (s *Stream) Tab() string { return s.tab }
 // another in its window, as the browser last said: it draws nothing
 // there, and the stream gives no frame until it is in front again.
 func (s *Stream) Behind() bool { return s.behind.Load() }
+
+// BehindChanged returns a channel signalled whenever Behind changes.
+func (s *Stream) BehindChanged() <-chan struct{} { return s.behindChanged }
+
+// Resize sets the Browser Tab's layout viewport and screencast bounds to
+// width by height DIPs, clamped to MinFrame..MaxFrame. Closing the stream
+// clears Chromium's per-session device metrics override automatically.
+func (s *Stream) Resize(width, height int) error {
+	w := max(MinFrameWidth, min(MaxFrameWidth, width))
+	h := max(MinFrameHeight, min(MaxFrameHeight, height))
+	if err := s.send("Emulation.setDeviceMetricsOverride", map[string]any{
+		"width":             w,
+		"height":            h,
+		"deviceScaleFactor": 1,
+		"mobile":            false,
+	}); err != nil {
+		return err
+	}
+	return s.send("Page.startScreencast", map[string]any{
+		"format":        "jpeg",
+		"quality":       jpegQuality,
+		"maxWidth":      w,
+		"maxHeight":     h,
+		"everyNthFrame": 1,
+	})
+}
 
 // Front brings the Browser Tab the stream shows to the front of its
 // window, which is from then on the window a Browser Tab that is opened
@@ -284,29 +329,15 @@ func Address(typed string) string {
 	return "https://" + typed
 }
 
-// The size of the window a new Browser Tab is given: the largest frame
-// a stream asks for, so that its frames are the size of its page.
-const (
-	tabWindowWidth  = MaxFrameWidth
-	tabWindowHeight = MaxFrameHeight
-)
-
-// NewTab opens a new Browser Tab at an address in the browser, and
-// returns its ID. The tab has a window of its own, in the background: a
-// browser draws the front tab of each of its windows and no other, so
-// that each tab opened here draws whatever the others do, and it takes
-// the front of no window from the tab that has it. port is the browser's
-// debugging port as the browser itself knows it.
+// NewTab opens a new Browser Tab at an address in the browser's single
+// window, and returns its ID. port is the browser's debugging port as
+// the browser itself knows it.
 func NewTab(ctx context.Context, dial Dial, port int, address string) (string, error) {
 	var opened struct {
 		TargetID string `json:"targetId"`
 	}
 	err := commandBrowser(ctx, dial, browserHost(port), "Target.createTarget", map[string]any{
-		"url":        address,
-		"newWindow":  true,
-		"background": true,
-		"width":      tabWindowWidth,
-		"height":     tabWindowHeight,
+		"url": address,
 	}, &opened)
 	if err != nil {
 		return "", err
@@ -317,42 +348,440 @@ func NewTab(ctx context.Context, dial Dial, port int, address string) (string, e
 	return opened.TargetID, nil
 }
 
+// titleRefreshDelays schedules short follow-up Target.getTargets calls on the
+// already-open browser websocket after a page targetCreated or
+// targetInfoChanged event: Chromium emits targetInfoChanged on navigation
+// commit with the URL as an interim title and does not emit another event when
+// <title> finishes parsing. Once the schedule finishes without new target
+// events, no traffic is sent while idle.
+var titleRefreshDelays = []time.Duration{
+	150 * time.Millisecond,
+	600 * time.Millisecond,
+	2 * time.Second,
+}
+
+// Browser is a persistent connection to a browser's own DevTools Protocol
+// websocket: it receives Browser Tab changes via Target.setDiscoverTargets
+// events (with event-triggered Target.getTargets title refreshes on the same
+// connection) and opens or closes Browser Tabs without polling or spawning new
+// connections.
+type Browser struct {
+	conn      io.ReadWriteCloser
+	ws        *websocket.Conn
+	closeOnce sync.Once
+	closeErr  error
+	done      chan struct{}
+	err       error
+
+	mu     sync.Mutex // guards writes and nextID
+	nextID int
+	asking sync.Mutex
+	asked  map[int]chan answer
+
+	tabsMu  sync.Mutex
+	tabs    []BrowserTab
+	changed chan struct{}
+	refresh chan struct{}
+}
+
+// OpenBrowser opens a persistent Browser connection on port and enables
+// Target.setDiscoverTargets so initial and subsequent Browser Tab changes
+// are delivered by NextTabs.
+func OpenBrowser(ctx context.Context, dial Dial, port int) (*Browser, error) {
+	conn, ws, err := openBrowserSocket(ctx, dial, browserHost(port))
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	delays := slices.Clone(titleRefreshDelays)
+	b := &Browser{
+		conn:    conn,
+		ws:      ws,
+		done:    make(chan struct{}),
+		asked:   map[int]chan answer{},
+		changed: make(chan struct{}, 1),
+		refresh: make(chan struct{}, 1),
+	}
+	go b.read()
+	var ignored json.RawMessage
+	if err := b.ask(ctx, "Target.setDiscoverTargets", map[string]any{"discover": true}, &ignored); err != nil {
+		stop()
+		b.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if !stop() {
+		b.Close()
+		return nil, ctx.Err()
+	}
+	go b.refreshTitles(delays)
+	b.triggerRefresh()
+	b.signalChanged()
+	return b, nil
+}
+
+func (b *Browser) triggerRefresh() {
+	select {
+	case b.refresh <- struct{}{}:
+	default:
+	}
+}
+
+func (b *Browser) signalChanged() {
+	select {
+	case b.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (b *Browser) snapshot() []BrowserTab {
+	b.tabsMu.Lock()
+	defer b.tabsMu.Unlock()
+	return slices.Clone(b.tabs)
+}
+
+// NextTabs waits for the initial Browser Tab list or a subsequent change,
+// or until the browser connection ends or ctx is done.
+func (b *Browser) NextTabs(ctx context.Context) ([]BrowserTab, error) {
+	select {
+	case <-b.changed:
+		return b.snapshot(), nil
+	case <-b.done:
+		return nil, b.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// NewTab opens a new Browser Tab at address in the browser's single window
+// and returns its ID.
+func (b *Browser) NewTab(ctx context.Context, address string) (string, error) {
+	var opened struct {
+		TargetID string `json:"targetId"`
+	}
+	if err := b.ask(ctx, "Target.createTarget", map[string]any{"url": address}, &opened); err != nil {
+		return "", err
+	}
+	if opened.TargetID == "" {
+		return "", errors.New("the browser returned no Browser Tab")
+	}
+	return opened.TargetID, nil
+}
+
+// CloseTab closes the Browser Tab with tabID.
+func (b *Browser) CloseTab(ctx context.Context, tabID string) error {
+	if tabID == "" || len(tabID) > maxTabIDBytes {
+		return errors.New("invalid Browser Tab ID")
+	}
+	var closed struct {
+		Success bool `json:"success"`
+	}
+	return b.ask(ctx, "Target.closeTarget", map[string]any{"targetId": tabID}, &closed)
+}
+
+// Close ends the browser connection immediately without waiting behind a
+// blocked write.
+func (b *Browser) Close() error {
+	b.closeOnce.Do(func() {
+		if b.conn != nil {
+			b.closeErr = b.conn.Close()
+		} else if b.ws != nil {
+			b.closeErr = b.ws.Close()
+		}
+	})
+	return b.closeErr
+}
+
+func (b *Browser) post(method string, params any, to chan answer) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nextID++
+	if to != nil {
+		b.asking.Lock()
+		b.asked[b.nextID] = to
+		b.asking.Unlock()
+	}
+	return b.nextID, websocket.JSON.Send(b.ws, map[string]any{"id": b.nextID, "method": method, "params": params})
+}
+
+func (b *Browser) ask(ctx context.Context, method string, params, result any) error {
+	to := make(chan answer, 1)
+	id, err := b.post(method, params, to)
+	defer func() {
+		b.asking.Lock()
+		delete(b.asked, id)
+		b.asking.Unlock()
+	}()
+	if err != nil {
+		return err
+	}
+	select {
+	case a := <-to:
+		if a.Error != nil {
+			return fmt.Errorf("%s: %s", method, shortError(a.Error.Message))
+		}
+		if result == nil || len(a.Result) == 0 {
+			return nil
+		}
+		return json.Unmarshal(a.Result, result)
+	case <-b.done:
+		return fmt.Errorf("the browser connection ended: %w", b.err)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type targetInfo struct {
+	TargetID string `json:"targetId"`
+	Type     string `json:"type"`
+	Title    string `json:"title"`
+	URL      string `json:"url"`
+}
+
+type targetInfoEvent struct {
+	TargetInfo targetInfo `json:"targetInfo"`
+}
+
+func (b *Browser) refreshTitles(delays []time.Duration) {
+	if len(delays) == 0 {
+		return
+	}
+	for {
+		select {
+		case <-b.refresh:
+		case <-b.done:
+			return
+		}
+		for i := 0; i < len(delays); {
+			timer := time.NewTimer(delays[i])
+			select {
+			case <-timer.C:
+				b.syncTargets()
+				i++
+			case <-b.refresh:
+				timer.Stop()
+				i = 0
+			case <-b.done:
+				timer.Stop()
+				return
+			}
+		}
+	}
+}
+
+func (b *Browser) syncTargets() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var res struct {
+		TargetInfos []targetInfo `json:"targetInfos"`
+	}
+	if err := b.ask(ctx, "Target.getTargets", map[string]any{}, &res); err != nil {
+		return
+	}
+	present := make(map[string]BrowserTab, len(res.TargetInfos))
+	var order []string
+	for _, info := range res.TargetInfos {
+		if info.Type != "page" || info.TargetID == "" || len(info.TargetID) > maxTabIDBytes {
+			continue
+		}
+		if _, dup := present[info.TargetID]; !dup {
+			order = append(order, info.TargetID)
+		}
+		present[info.TargetID] = BrowserTab{
+			ID:      info.TargetID,
+			Title:   cleanTitle(truncateUTF8(info.Title, maxTabTitleBytes)),
+			Address: truncateUTF8(info.URL, maxTabAddressBytes),
+		}
+	}
+	b.tabsMu.Lock()
+	next := make([]BrowserTab, 0, len(present))
+	for _, existing := range b.tabs {
+		if updated, ok := present[existing.ID]; ok {
+			next = append(next, updated)
+			delete(present, existing.ID)
+		}
+	}
+	for _, id := range order {
+		if added, ok := present[id]; ok && len(next) < maxTabs {
+			next = append(next, added)
+		}
+	}
+	changed := !slices.Equal(b.tabs, next)
+	if changed {
+		b.tabs = next
+	}
+	b.tabsMu.Unlock()
+	if changed {
+		b.signalChanged()
+	}
+}
+
+func (b *Browser) read() {
+	defer close(b.done)
+	for {
+		var msg struct {
+			ID     int             `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+			answer
+		}
+		if err := websocket.JSON.Receive(b.ws, &msg); err != nil {
+			b.err = err
+			return
+		}
+		if msg.ID != 0 {
+			b.asking.Lock()
+			to := b.asked[msg.ID]
+			delete(b.asked, msg.ID)
+			b.asking.Unlock()
+			if to != nil {
+				select {
+				case to <- msg.answer:
+				default:
+				}
+			}
+			continue
+		}
+		switch msg.Method {
+		case "Target.targetCreated", "Target.targetInfoChanged":
+			var ev targetInfoEvent
+			if json.Unmarshal(msg.Params, &ev) != nil {
+				continue
+			}
+			info := ev.TargetInfo
+			if info.TargetID == "" || len(info.TargetID) > maxTabIDBytes {
+				continue
+			}
+			b.upsertTarget(info.TargetID, info.Type, info.Title, info.URL)
+			if info.Type == "page" {
+				b.triggerRefresh()
+			}
+		case "Target.targetDestroyed":
+			var ev struct {
+				TargetID string `json:"targetId"`
+			}
+			if json.Unmarshal(msg.Params, &ev) != nil || ev.TargetID == "" {
+				continue
+			}
+			b.removeTarget(ev.TargetID)
+		}
+	}
+}
+
+func (b *Browser) upsertTarget(id, typ, title, addr string) {
+	b.tabsMu.Lock()
+	idx := slices.IndexFunc(b.tabs, func(t BrowserTab) bool { return t.ID == id })
+	changed := false
+	if typ != "page" {
+		if idx >= 0 {
+			b.tabs = slices.Delete(b.tabs, idx, idx+1)
+			changed = true
+		}
+	} else {
+		tab := BrowserTab{
+			ID:      id,
+			Title:   cleanTitle(truncateUTF8(title, maxTabTitleBytes)),
+			Address: truncateUTF8(addr, maxTabAddressBytes),
+		}
+		if idx >= 0 {
+			if b.tabs[idx] != tab {
+				b.tabs[idx] = tab
+				changed = true
+			}
+		} else if len(b.tabs) < maxTabs {
+			b.tabs = append(b.tabs, tab)
+			changed = true
+		}
+	}
+	b.tabsMu.Unlock()
+	if changed {
+		b.signalChanged()
+	}
+}
+
+func (b *Browser) removeTarget(id string) {
+	b.tabsMu.Lock()
+	idx := slices.IndexFunc(b.tabs, func(t BrowserTab) bool { return t.ID == id })
+	changed := false
+	if idx >= 0 {
+		b.tabs = slices.Delete(b.tabs, idx, idx+1)
+		changed = true
+	}
+	b.tabsMu.Unlock()
+	if changed {
+		b.signalChanged()
+	}
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.ToValidUTF8(s[:cut], "")
+}
+
 // browserSocket is the path under which a browser's own websocket is
 // reached, which is no Browser Tab's: what the browser says of itself names it.
 const browserSocket = "/devtools/browser/"
 
-// commandBrowser has the browser itself do one command, which is no
-// Browser Tab's to do, on a connection of its own, and reads the browser's
-// answer into result. It waits for the answer as long as ctx lasts.
-func commandBrowser(ctx context.Context, dial Dial, host, method string, params, result any) error {
+func openBrowserSocket(ctx context.Context, dial Dial, host string) (io.ReadWriteCloser, *websocket.Conn, error) {
 	var version struct {
 		Socket string `json:"webSocketDebuggerUrl"`
 	}
 	if err := askBrowser(ctx, dial, host, http.MethodGet, "/json/version", &version); err != nil {
-		return err
+		return nil, nil, err
 	}
 	// The browser's word goes into a path: it is its own websocket's, or
 	// nothing is asked there.
 	at, err := url.Parse(version.Socket)
 	if err != nil || !strings.HasPrefix(at.Path, browserSocket) || strings.Contains(at.Path, "..") || at.RawQuery != "" {
-		return errors.New("the browser did not say where it takes commands")
+		return nil, nil, errors.New("the browser did not say where it takes commands")
 	}
 	conn, err := dial(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	config, err := websocket.NewConfig("ws://"+host+at.Path, "http://"+host)
+	if err != nil {
+		stop()
+		conn.Close()
+		return nil, nil, err
+	}
+	ws, err := websocket.NewClient(config, conn)
+	if err != nil {
+		stop()
+		conn.Close()
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, fmt.Errorf("connecting to the browser: %w", err)
+	}
+	if !stop() {
+		conn.Close()
+		return nil, nil, ctx.Err()
+	}
+	ws.MaxPayloadBytes = maxPayloadBytes
+	return conn, ws, nil
+}
+
+// commandBrowser has the browser itself do one command, which is no
+// Browser Tab's to do, on a connection of its own, and reads the browser's
+// answer into result. It waits for the answer as long as ctx lasts.
+func commandBrowser(ctx context.Context, dial Dial, host, method string, params, result any) error {
+	conn, ws, err := openBrowserSocket(ctx, dial, host)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	config, err := websocket.NewConfig("ws://"+host+at.Path, "http://"+host)
-	if err != nil {
-		return err
-	}
-	ws, err := websocket.NewClient(config, conn)
-	if err != nil {
-		return fmt.Errorf("connecting to the browser: %w", err)
-	}
-	ws.MaxPayloadBytes = maxPayloadBytes
 	const id = 1
 	if err := websocket.JSON.Send(ws, map[string]any{"id": id, "method": method, "params": params}); err != nil {
 		return err
@@ -562,7 +991,13 @@ func (s *Stream) read() {
 				Visible bool `json:"visible"`
 			}
 			if json.Unmarshal(msg.Params, &said) == nil {
-				s.behind.Store(!said.Visible)
+				now := !said.Visible
+				if s.behind.Swap(now) != now {
+					select {
+					case s.behindChanged <- struct{}{}:
+					default:
+					}
+				}
 			}
 			continue
 		}

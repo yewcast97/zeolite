@@ -409,12 +409,15 @@ func TestSharedFolderMounted(t *testing.T) {
 // the session's ID: the command names that ID and no program. And a
 // sandbox that does not run has no workstation to open one in.
 func TestSessionCommand(t *testing.T) {
-	if got := strings.Join(sessionCommand("abc"), " "); got != "/usr/local/bin/supervisor shell abc" {
+	if got := strings.Join(sessionCommand("abc", ""), " "); got != "/usr/local/bin/supervisor shell abc" {
 		t.Errorf("a session runs %q", got)
+	}
+	if got := strings.Join(sessionCommand("abc", "def"), " "); got != "/usr/local/bin/supervisor shell abc def" {
+		t.Errorf("a forked session runs %q", got)
 	}
 	o := &Orchestrator{running: map[string]*pod{"starting": {}}}
 	for _, id := range []string{"starting", "gone"} {
-		if _, err := o.OpenTerminalSession(context.Background(), id); err == nil || !strings.Contains(err.Error(), "not running") {
+		if _, err := o.OpenTerminalSession(context.Background(), id, ""); err == nil || !strings.Contains(err.Error(), "not running") {
 			t.Errorf("a Terminal Session in the sandbox %s: %v", id, err)
 		}
 	}
@@ -431,11 +434,43 @@ func TestHasSession(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	session, err := o.OpenTerminalSession(ctx, "s1")
+	session, err := o.OpenTerminalSession(ctx, "s1", "forged")
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := session.ID()
+	f.mu.Lock()
+	firstCmd := slices.Clone(f.execs[0].Cmd)
+	f.mu.Unlock()
+	if !slices.Equal(firstCmd, []string{"/usr/local/bin/supervisor", "shell", id}) {
+		t.Errorf("unknown fromSessionID was passed to exec: %q", firstCmd)
+	}
+	forked, err := o.OpenTerminalSession(ctx, "s1", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkedID := forked.ID()
+	f.mu.Lock()
+	forkedCmd := slices.Clone(f.execs[1].Cmd)
+	f.mu.Unlock()
+	if !slices.Equal(forkedCmd, []string{"/usr/local/bin/supervisor", "shell", forkedID, id}) {
+		t.Errorf("forked session ran %q, want supervisor shell %s %s", forkedCmd, forkedID, id)
+	}
+	if err := forked.Close(); err != nil {
+		t.Fatalf("forked.Close: %v", err)
+	}
+	// Another sandbox cannot reference s1's session ID.
+	otherSession, err := o.OpenTerminalSession(ctx, "s2", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	crossCmd := slices.Clone(f.execs[len(f.execs)-1].Cmd)
+	f.mu.Unlock()
+	if !slices.Equal(crossCmd, []string{"/usr/local/bin/supervisor", "shell", otherSession.ID()}) {
+		t.Errorf("cross-sandbox fromSessionID was passed to exec: %q", crossCmd)
+	}
+	_ = otherSession.Close()
 	for _, c := range []struct {
 		sandbox, session string
 		want             bool

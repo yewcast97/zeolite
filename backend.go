@@ -42,7 +42,7 @@ type vmOrchestrator interface {
 	SharedFolderMounted(path string) bool
 	RemoveHome(ctx context.Context, sandboxID string) error
 	Close(ctx context.Context)
-	OpenTerminalSession(ctx context.Context, sandboxID string) (*orchestrator.TerminalSession, error)
+	OpenTerminalSession(ctx context.Context, sandboxID, fromSessionID string) (*orchestrator.TerminalSession, error)
 	DialWorkstation(ctx context.Context, sandboxID string, port int) (io.ReadWriteCloser, error)
 }
 
@@ -705,21 +705,40 @@ func (b *backend) close() {
 	}
 }
 
-// OpenTerminalSession starts a login shell in a sandbox's workstation.
+// OpenTerminalSession starts a login shell in a sandbox's workstation,
+// optionally inheriting the working directory of fromSessionID.
 // The app installs no agent there, and starts none in a session: its
 // user does both, in that shell.
-func (b *backend) OpenTerminalSession(sandboxID string) (dashboard.TerminalConn, error) {
+func (b *backend) OpenTerminalSession(sandboxID, fromSessionID string) (dashboard.TerminalConn, error) {
 	orch, err := b.orchestrator()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	sess, err := orch.OpenTerminalSession(ctx, sandboxID)
+	sess, err := orch.OpenTerminalSession(ctx, sandboxID, fromSessionID)
 	if err != nil {
 		return nil, err
 	}
 	return sess, nil
+}
+
+func (b *backend) OpenBrowser(sandboxID string, p pack.Manifest) (dashboard.BrowserConn, error) {
+	orch, err := b.orchestrator()
+	if err != nil {
+		return nil, err
+	}
+	port := p.ViewportStream.Port
+	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		return orch.DialWorkstation(ctx, sandboxID, port)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	browser, err := viewport.OpenBrowser(ctx, dial, port)
+	if err != nil {
+		return nil, err
+	}
+	return browser, nil
 }
 
 func (b *backend) OpenViewport(sandboxID string, p pack.Manifest, tab string) (dashboard.ViewportStream, error) {
@@ -738,32 +757,4 @@ func (b *backend) OpenViewport(sandboxID string, p pack.Manifest, tab string) (d
 		return nil, err
 	}
 	return stream, nil
-}
-
-func (b *backend) OpenBrowserTab(sandboxID string, p pack.Manifest, address string) (string, error) {
-	orch, err := b.orchestrator()
-	if err != nil {
-		return "", err
-	}
-	port := p.ViewportStream.Port
-	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
-		return orch.DialWorkstation(ctx, sandboxID, port)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return viewport.NewTab(ctx, dial, port, address)
-}
-
-func (b *backend) BrowserTabs(sandboxID string, p pack.Manifest) ([]viewport.BrowserTab, error) {
-	orch, err := b.orchestrator()
-	if err != nil {
-		return nil, err
-	}
-	port := p.ViewportStream.Port
-	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
-		return orch.DialWorkstation(ctx, sandboxID, port)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return viewport.Tabs(ctx, dial, port)
 }

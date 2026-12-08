@@ -52,21 +52,19 @@ type Backend interface {
 	// ShowSharedFolder shows a Shared Folder in the Finder.
 	ShowSharedFolder(name string)
 	// OpenTerminalSession starts a Terminal Session in a sandbox's
-	// workstation: a login shell. What runs in it from there, its user
-	// types: the app installs no agent, and starts none in a session.
-	OpenTerminalSession(sandboxID string) (TerminalConn, error)
+	// workstation: a login shell. When fromSessionID names an open session
+	// of that sandbox, the shell starts in its working directory. What runs
+	// in it from there, its user types: the app installs no agent, and
+	// starts none in a session.
+	OpenTerminalSession(sandboxID, fromSessionID string) (TerminalConn, error)
+	// OpenBrowser opens a persistent connection to the browser of a pack in
+	// a sandbox, delivering Browser Tab updates via CDP target discovery
+	// and opening or closing Browser Tabs on that same connection.
+	OpenBrowser(sandboxID string, p pack.Manifest) (BrowserConn, error)
 	// OpenViewport opens the Viewport Stream of a pack in a sandbox, on
 	// the Browser Tab of an ID, or on the browser's first where the ID
 	// is empty. It brings no Browser Tab to the front.
 	OpenViewport(sandboxID string, p pack.Manifest, tab string) (ViewportStream, error)
-	// OpenBrowserTab opens a new Browser Tab at an address in the
-	// browser of a pack in a sandbox, in a window of its own, so that it
-	// draws whatever the browser's other tabs do, and returns its ID.
-	OpenBrowserTab(sandboxID string, p pack.Manifest, address string) (string, error)
-	// BrowserTabs lists the Browser Tabs of the browser of a pack in a
-	// sandbox as they are now, in the browser's order: the one last used
-	// first.
-	BrowserTabs(sandboxID string, p pack.Manifest) ([]viewport.BrowserTab, error)
 	// ACPBridgeCommand is the command line by which an ACP client on
 	// this Mac has an agent, named by its Agent Executable, started in a
 	// sandbox by the sandbox's ACP Bridge: what the Setup copies.
@@ -108,11 +106,21 @@ type TerminalConn interface {
 	ID() string
 }
 
+// BrowserConn is an open persistent connection to a pack's browser.
+type BrowserConn interface {
+	NextTabs(ctx context.Context) ([]viewport.BrowserTab, error)
+	NewTab(ctx context.Context, address string) (string, error)
+	CloseTab(ctx context.Context, tabID string) error
+	Close() error
+}
+
 // ViewportStream is an open Viewport Stream.
 type ViewportStream interface {
 	// Next returns the next frame, and says by being called that the
 	// one before was shown.
 	Next(ctx context.Context) (viewport.Frame, error)
+	// Resize updates the page's layout viewport and screencast dimensions.
+	Resize(width, height int) error
 	Pointer(event viewport.PointerEvent, x, y float64, button, clicks int, mods viewport.Modifiers) error
 	Scroll(x, y, dx, dy float64, mods viewport.Modifiers) error
 	Text(text string) error
@@ -126,10 +134,12 @@ type ViewportStream interface {
 	Selection(ctx context.Context) (string, error)
 	// Tab is the ID of the Browser Tab the stream shows. Behind is
 	// whether that tab stands behind another in its window, where it
-	// draws nothing and the stream gives no frame, and Front brings it
-	// to the front of that window.
+	// draws nothing and the stream gives no frame, BehindChanged signals
+	// transitions of Behind, and Front brings it to the front of that
+	// window.
 	Tab() string
 	Behind() bool
+	BehindChanged() <-chan struct{}
 	Front() error
 	// Navigate sends the Browser Tab the stream shows to an address,
 	// Back to the one before where it is in its own history, and
@@ -137,8 +147,5 @@ type ViewportStream interface {
 	Navigate(address string) error
 	Back(ctx context.Context) error
 	Forward(ctx context.Context) error
-	// CloseTab closes the Browser Tab the stream shows, which ends the
-	// stream.
-	CloseTab(ctx context.Context) error
 	Close() error
 }

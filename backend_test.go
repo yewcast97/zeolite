@@ -123,7 +123,7 @@ func (f *fakeOrchestrator) Close(context.Context) {
 	f.closed = true
 }
 
-func (f *fakeOrchestrator) OpenTerminalSession(context.Context, string) (*orchestrator.TerminalSession, error) {
+func (f *fakeOrchestrator) OpenTerminalSession(context.Context, string, string) (*orchestrator.TerminalSession, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return nil, f.terminalErr
@@ -441,12 +441,20 @@ func TestBackendReturnsTrueNilInterfacesOnError(t *testing.T) {
 	}
 	b.vmReady = true
 
-	conn, err := b.OpenTerminalSession("s0a1b2c3d4e")
+	conn, err := b.OpenTerminalSession("s0a1b2c3d4e", "")
 	if err == nil {
 		t.Fatal("OpenTerminalSession unexpectedly succeeded")
 	}
 	if conn != nil {
 		t.Errorf("OpenTerminalSession returned non-nil interface %T on error", conn)
+	}
+
+	br, err := b.OpenBrowser("s0a1b2c3d4e", pack.Manifest{ViewportStream: pack.ViewportStream{Port: 9222}})
+	if err == nil {
+		t.Fatal("OpenBrowser unexpectedly succeeded")
+	}
+	if br != nil {
+		t.Errorf("OpenBrowser returned non-nil interface %T on error", br)
 	}
 
 	vp, err := b.OpenViewport("s0a1b2c3d4e", pack.Manifest{ViewportStream: pack.ViewportStream{Port: 9222}}, "")

@@ -9,7 +9,6 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -49,16 +48,14 @@ type session struct {
 func (s *session) asks() bool { return s.attention || s.agentEnded }
 
 // pane is one Pane of a running sandbox's page: a place that shows one
-// Terminal Session, or a Viewport in its place, and never both.
+// Terminal Session.
 type pane struct {
 	// key tells the Pane from the others of its sandbox for as long as
 	// it is there, wherever it stands among them.
 	key int
 	// session is the Terminal Session the Pane shows, nil while its shell
-	// is being started, after its shell ended, and while it shows a
-	// Viewport: viewport, which is nil while it shows none.
-	session  *session
-	viewport *viewportView
+	// is being started or after its shell ended.
+	session *session
 	// opening is whether a shell is being started for the Pane, and note
 	// what the Pane says while it shows no session: that its shell
 	// ended, or why none was started.
@@ -126,23 +123,29 @@ func (v *sandboxView) openFirstPane() {
 	p := v.newPane()
 	v.root = &part{pane: p}
 	v.arrange()
-	v.openShell(p)
+	v.openShell(p, "")
 }
 
 // addPane halves a Pane and gives the other half, right of it or,
 // stacked, under it, to a new Pane with a login shell in it, where the
-// Pane can be divided so.
+// Pane can be divided so. When the source Pane holds a running session,
+// the new shell inherits its working directory.
 func (v *sandboxView) addPane(p *pane, stacked bool) {
+	from := ""
+	if p.session != nil && !p.session.over {
+		from = p.session.id
+	}
 	if added := v.divide(p, stacked); added != nil {
-		v.openShell(added)
+		v.openShell(added, from)
 	}
 }
 
 // openShell starts a login shell in the sandbox's workstation, off the
 // main thread, and shows it in a Pane: the backend starts the shell and
-// connects it. What runs in it from there, its user types.
-func (v *sandboxView) openShell(p *pane) {
-	if p.opening || p.session != nil || p.viewport != nil {
+// connects it. When from is non-empty, the shell starts in that
+// session's working directory. What runs in it from there, its user types.
+func (v *sandboxView) openShell(p *pane, from string) {
+	if p.opening || p.session != nil {
 		return
 	}
 	d, id := v.d, v.id
@@ -150,7 +153,7 @@ func (v *sandboxView) openShell(p *pane) {
 	p.opening, p.note, p.failed = true, "", false
 	v.d.touch()
 	go func() {
-		conn, err := d.backend.OpenTerminalSession(id)
+		conn, err := d.backend.OpenTerminalSession(id, from)
 		d.update(func() {
 			p.opening = false
 			if err != nil {
@@ -158,9 +161,9 @@ func (v *sandboxView) openShell(p *pane) {
 				return
 			}
 			// The sandbox stopped meanwhile, the Pane was closed, or a
-			// session or a Viewport was shown in it: the shell that was
-			// started for it is hung up.
-			if v.lived != lived || !slices.Contains(v.panes, p) || p.session != nil || p.viewport != nil {
+			// session was shown in it: the shell that was started for it
+			// is hung up.
+			if v.lived != lived || !slices.Contains(v.panes, p) || p.session != nil {
 				conn.Close()
 				return
 			}
@@ -310,24 +313,21 @@ func (v *sandboxView) hide(p *pane) {
 		return
 	}
 	p.session = nil
-	v.openShell(p)
+	v.openShell(p, "")
 }
 
 // show shows a session in a Pane. One that another Pane shows changes
-// places with what this one shows, a session or a Viewport. One that is
-// Hidden takes the Pane, and what was there loses it: a Viewport is
-// closed, and its Browser Tab stays in the browser.
+// places with what this one shows. One that is Hidden takes the Pane,
+// and what was there loses it.
 func (v *sandboxView) show(s *session, target *pane) {
 	if !slices.Contains(v.sessions, s) || !slices.Contains(v.panes, target) || target.session == s {
 		return
 	}
 	if from := v.paneOf(s); from != nil {
 		from.session, target.session = target.session, s
-		from.viewport, target.viewport = target.viewport, nil
 	} else {
 		was := target.session
 		target.session = s
-		target.leaveViewport()
 		v.lose(was)
 	}
 	target.note, target.failed = "", false
@@ -336,21 +336,16 @@ func (v *sandboxView) show(s *session, target *pane) {
 	v.giveKeyboard(target)
 }
 
-// giveKeyboard has a Pane's terminal take the keyboard, or the frames of
-// its Viewport, once the Panes are built as they now stand: a session
-// that just came into a Pane has its terminal's view there only once
-// mounted.
+// giveKeyboard has a Pane's terminal take the keyboard once the Panes
+// are built as they now stand: a session that just came into a Pane has
+// its terminal's view there only once mounted.
 func (v *sandboxView) giveKeyboard(p *pane) {
 	p.wantFocus = true
 	v.d.update(func() {
 		if !p.wantFocus || !slices.Contains(v.panes, p) {
 			return
 		}
-		switch {
-		case p.viewport != nil && p.viewport.frames.Valid():
-			p.wantFocus = false
-			p.viewport.frames.Focus()
-		case p.viewport == nil && p.focus.Valid():
+		if p.focus.Valid() {
 			p.wantFocus = false
 			p.focus.Focus()
 		}
@@ -381,10 +376,8 @@ func (v *sandboxView) choose(s *session) {
 }
 
 // newSession starts a login shell in a Pane that shows none, or whose
-// session's shell ended, or that shows a Viewport, which is closed: its
-// Browser Tab stays in the browser.
+// session's shell ended.
 func (v *sandboxView) newSession(p *pane) {
-	p.leaveViewport()
 	if s := p.session; s != nil {
 		if !s.over {
 			return
@@ -392,7 +385,7 @@ func (v *sandboxView) newSession(p *pane) {
 		p.session = nil
 		v.drop(s)
 	}
-	v.openShell(p)
+	v.openShell(p, "")
 }
 
 // drop ends a session and forgets it, where it is held.
@@ -406,12 +399,10 @@ func (v *sandboxView) drop(s *session) {
 }
 
 // closePane takes a Pane away, where it is not the last: its session
-// loses it, a Viewport it shows is closed, with its Browser Tab left in
-// the browser, and the part it shared its room with takes all of it.
+// loses it, and the part it shared its room with takes all of it.
 func (v *sandboxView) closePane(p *pane) {
 	if v.remove(p) {
 		v.lose(p.session)
-		p.leaveViewport()
 		v.d.touch()
 	}
 }
@@ -467,18 +458,16 @@ func (v *sandboxView) panesView() {
 func paneName(i int) string { return fmt.Sprintf("Pane %d", i+1) }
 
 type paneBodyKey struct {
-	vpKey   int
 	sessID  string
 	opening bool
 	failed  bool
 }
 
 // paneView is one Pane: a strip that names it, says which agent runs in
-// its session, or which browser it shows, and holds its controls, over
-// the terminal of its session or its Viewport. A Pane whose shell ended
-// says so, and its strip offers another. A glyph dragged from the Header
-// is dropped on a Pane, which shows a wash of the accent color while one
-// is over it.
+// its session, and holds its controls, over the terminal of its session.
+// A Pane whose shell ended says so, and its strip offers another. A
+// glyph dragged from the Header is dropped on a Pane, which shows a wash
+// of the accent color while one is over it.
 func (v *sandboxView) paneView(p *pane) {
 	c := ui.Current()
 	t := c.Theme()
@@ -529,15 +518,11 @@ func (v *sandboxView) paneView(p *pane) {
 			// The strip's words give way where its Pane is narrow: they are
 			// cut on their one line, and its controls keep their size.
 			ui.Text(name).Style(s.MaxLines(1), s.TextColor(t.TextMuted), s.Shrink(1), s.MinWidth(0))
-			// The agent that runs in the Pane's session, or the browser
-			// the Pane shows, in the app's own words: its name as the app
-			// knows it.
+			// The agent that runs in the Pane's session, in the app's own words:
+			// its name as the app knows it.
 			subtitle := func() string {
 				d.rev.Get()
-				switch sess := p.session; {
-				case p.viewport != nil:
-					return p.viewport.pack.Title
-				case sess != nil && agentTitle(sess.agent) != "":
+				if sess := p.session; sess != nil && agentTitle(sess.agent) != "" {
 					return agentTitle(sess.agent)
 				}
 				return ""
@@ -571,53 +556,13 @@ func (v *sandboxView) paneView(p *pane) {
 					return v.cannotDivide(p, true)
 				},
 			).OnClick(func() { v.addPane(p, true) })
-			// A browser of the sandbox's, in this Pane, in the place of what
-			// it shows.
-			ui.For(
-				func() []string {
-					d.rev.Get()
-					var names []string
-					for _, m := range v.streamPacks() {
-						if p.viewport != nil && p.viewport.pack.Name == m.Name {
-							continue
-						}
-						names = append(names, m.Name)
-					}
-					return names
-				},
-				func(packName string) string { return packName },
-				func(packName string) {
-					var manifest pack.Manifest
-					for _, m := range v.streamPacks() {
-						if m.Name == packName {
-							manifest = m
-							break
-						}
-					}
-					dimmable("show-"+manifest.Name+"-"+n, glyphViewport, showLabel(manifest)+" in "+name,
-						func() string { d.rev.Get(); return showSays(p, manifest) },
-						func() string {
-							d.rev.Get()
-							c.Size().Get()
-							d.sidebarWidth.Get()
-							return v.cannotShow(p, manifest)
-						},
-					).OnClick(func() { v.showViewport(p, manifest) })
-				},
-			)
-			// A terminal, in a Pane that shows none: in the browser's place,
-			// or where the shell ended.
+			// A terminal, in a Pane that shows none or where the shell ended.
 			ui.Show(func() bool {
 				d.rev.Get()
-				return p.viewport != nil || (p.session == nil && !p.opening) || (p.session != nil && p.session.over)
+				return (p.session == nil && !p.opening) || (p.session != nil && p.session.over)
 			}, func() {
-				glyphButtonIn("new-session-"+n, glyphTerminal, newSessionLabel+" in "+name, func() string {
-					d.rev.Get()
-					if p.viewport != nil {
-						return newSessionLabel + " — replace Viewport with a login shell (keeps Browser Tabs open)"
-					}
-					return newSessionLabel
-				}, t.Text).OnClick(func() { v.newSession(p) })
+				glyphButtonIn("new-session-"+n, glyphTerminal, newSessionLabel+" in "+name, newSessionLabel, t.Text).
+					OnClick(func() { v.newSession(p) })
 			})
 			ui.Show(func() bool {
 				d.rev.Get()
@@ -635,19 +580,12 @@ func (v *sandboxView) paneView(p *pane) {
 		ui.DynamicOn(func() paneBodyKey {
 			d.rev.Get()
 			k := paneBodyKey{opening: p.opening, failed: p.failed}
-			if p.viewport != nil {
-				k.vpKey = p.viewport.key
-			} else if p.session != nil {
+			if p.session != nil {
 				k.sessID = p.session.id
 			}
 			return k
 		}, func(_ paneBodyKey) {
 			switch {
-			case p.viewport != nil:
-				vp := p.viewport
-				ui.Column().Key(fmt.Sprintf("viewport-%d", vp.key)).Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
-					vp.view(name)
-				})
 			case p.session != nil:
 				termEl := terminal.View(p.session.term).Key("session-" + p.session.id).
 					Style(s.Grow(1), s.Width(s.Fill)).Ref(&p.focus)

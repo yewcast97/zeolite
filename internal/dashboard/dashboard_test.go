@@ -64,18 +64,22 @@ type fakeBackend struct {
 	conns   []*fakeConn
 	openErr error
 	streams []*fakeStream
-	// browserTabs are the Browser Tabs the packs' browser lists, and
-	// links the addresses a new one was opened at, in order; tabErr is
-	// what opening one answers. listed counts the times the browser was
-	// asked for its Browser Tabs, and behind are the Browser Tabs that
-	// stand behind another, by their IDs.
+	// browserTabs are the default Browser Tabs when sandboxTabs has no entry
+	// for a sandbox; browsers are the persistent BrowserConn instances opened;
+	// links are "sandboxID address" for each NewTab call; closedTabs are tab
+	// IDs passed to CloseTab. listed counts NextTabs deliveries. behind are
+	// the Browser Tabs that stand behind another, by their IDs.
 	browserTabs  []viewport.BrowserTab
+	sandboxTabs  map[string][]viewport.BrowserTab
+	browsers     []*fakeBrowserConn
 	links        []string
+	closedTabs   []string
 	tabErr       error
 	tabsErr      error
 	openTabPause func()
 	listed       int
 	behind       map[string]bool
+	ignoreFront  int
 	// applications are what Applications() reports; appsPause, if set,
 	// runs inside Applications() to verify it executes off the UI thread.
 	appsPause func()
@@ -207,15 +211,15 @@ func (b *fakeBackend) done(n int) []string {
 
 // OpenTerminalSession starts a Terminal Session whose shell is the
 // test: the connection is one of the fake's, which names the sandbox it
-// was opened in and has an ID of its own.
-func (b *fakeBackend) OpenTerminalSession(sandboxID string) (TerminalConn, error) {
+// was opened in, its source session (when forked), and has an ID of its own.
+func (b *fakeBackend) OpenTerminalSession(sandboxID, fromSessionID string) (TerminalConn, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.openErr != nil {
 		return nil, b.openErr
 	}
 	c := newFakeConn()
-	c.sandbox, c.id = sandboxID, "session-"+strconv.Itoa(len(b.conns)+1)
+	c.sandbox, c.from, c.id = sandboxID, fromSessionID, "session-"+strconv.Itoa(len(b.conns)+1)
 	b.conns = append(b.conns, c)
 	return c, nil
 }
@@ -227,56 +231,94 @@ func (b *fakeBackend) opened() []*fakeConn {
 	return append([]*fakeConn(nil), b.conns...)
 }
 
-func (b *fakeBackend) OpenViewport(_ string, _ pack.Manifest, tab string) (ViewportStream, error) {
+func (b *fakeBackend) tabsForLocked(sandboxID string) []viewport.BrowserTab {
+	if b.sandboxTabs != nil {
+		if tabs, ok := b.sandboxTabs[sandboxID]; ok {
+			return append([]viewport.BrowserTab(nil), tabs...)
+		}
+	}
+	return append([]viewport.BrowserTab(nil), b.browserTabs...)
+}
+
+func (b *fakeBackend) setTabsForLocked(sandboxID string, tabs []viewport.BrowserTab) {
+	if b.sandboxTabs != nil {
+		if _, ok := b.sandboxTabs[sandboxID]; ok {
+			b.sandboxTabs[sandboxID] = tabs
+			return
+		}
+	}
+	b.browserTabs = tabs
+}
+
+func (b *fakeBackend) notifyBrowsersLocked(sandboxID string) {
+	for _, c := range b.browsers {
+		if sandboxID == "" || c.sandboxID == sandboxID {
+			select {
+			case c.notify <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (b *fakeBackend) OpenBrowser(sandboxID string, p pack.Manifest) (BrowserConn, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if tab == "" && len(b.browserTabs) > 0 {
-		tab = b.browserTabs[0].ID
+	if b.tabsErr != nil {
+		return nil, b.tabsErr
 	}
-	s := &fakeStream{closed: make(chan struct{}), tab: tab, backend: b}
+	c := &fakeBrowserConn{
+		sandboxID: sandboxID,
+		pack:      p,
+		backend:   b,
+		notify:    make(chan struct{}, 1),
+		closed:    make(chan struct{}),
+	}
+	c.notify <- struct{}{}
+	b.browsers = append(b.browsers, c)
+	return c, nil
+}
+
+func (b *fakeBackend) openedBrowsers() []*fakeBrowserConn {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]*fakeBrowserConn(nil), b.browsers...)
+}
+
+func (b *fakeBackend) OpenViewport(sandboxID string, _ pack.Manifest, tab string) (ViewportStream, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tabs := b.tabsForLocked(sandboxID)
+	if tab == "" && len(tabs) > 0 {
+		tab = tabs[0].ID
+	}
+	s := &fakeStream{
+		sandboxID: sandboxID,
+		closed:    make(chan struct{}),
+		behindCh:  make(chan struct{}, 1),
+		tab:       tab,
+		backend:   b,
+	}
 	b.streams = append(b.streams, s)
 	return s, nil
 }
 
-// OpenBrowserTab opens a Browser Tab in the fake browser, which lists
-// it from then on, the one last opened first.
-func (b *fakeBackend) OpenBrowserTab(sandboxID string, _ pack.Manifest, address string) (string, error) {
-	b.mu.Lock()
-	b.links = append(b.links, sandboxID+" "+address)
-	if b.tabErr != nil {
-		err := b.tabErr
-		b.mu.Unlock()
-		return "", err
-	}
-	tab := viewport.BrowserTab{ID: "link" + strconv.Itoa(len(b.links)), Title: "Sign in", Address: address}
-	b.browserTabs = append([]viewport.BrowserTab{tab}, b.browserTabs...)
-	pause := b.openTabPause
-	b.mu.Unlock()
-	if pause != nil {
-		pause()
-	}
-	return tab.ID, nil
-}
-
-// BrowserTabs lists the fake browser's Browser Tabs, and counts.
-func (b *fakeBackend) BrowserTabs(string, pack.Manifest) ([]viewport.BrowserTab, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.listed++
-	if b.tabsErr != nil {
-		return nil, b.tabsErr
-	}
-	return append([]viewport.BrowserTab(nil), b.browserTabs...), nil
-}
-
-// timesListed is how often the browser was asked for its Browser Tabs.
+// timesListed is how often NextTabs delivered a Browser Tab snapshot.
 func (b *fakeBackend) timesListed() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.listed
 }
 
-// putBehind says whether a Browser Tab stands behind another.
+// closedTabIDs returns the Browser Tab IDs requested to close, in order.
+func (b *fakeBackend) closedTabIDs() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.closedTabs...)
+}
+
+// putBehind says whether a Browser Tab stands behind another and signals
+// open streams showing that tab.
 func (b *fakeBackend) putBehind(tab string, behind bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -284,6 +326,14 @@ func (b *fakeBackend) putBehind(tab string, behind bool) {
 		b.behind = map[string]bool{}
 	}
 	b.behind[tab] = behind
+	for _, s := range b.streams {
+		if s.tab == tab && s.behindCh != nil {
+			select {
+			case s.behindCh <- struct{}{}:
+			default:
+			}
+		}
+	}
 }
 
 // linksOpened are the sandboxes and addresses a Browser Tab was opened
@@ -301,11 +351,98 @@ func (b *fakeBackend) opens() []*fakeStream {
 	return append([]*fakeStream(nil), b.streams...)
 }
 
-// browse sets the Browser Tabs the browser lists.
+// browse sets the default Browser Tabs and pushes an update to open browsers.
 func (b *fakeBackend) browse(tabs ...viewport.BrowserTab) {
 	b.mu.Lock()
 	b.browserTabs = tabs
+	b.notifyBrowsersLocked("")
 	b.mu.Unlock()
+}
+
+// browseFor sets the Browser Tabs of one sandbox and notifies its open browsers.
+func (b *fakeBackend) browseFor(sandboxID string, tabs ...viewport.BrowserTab) {
+	b.mu.Lock()
+	if b.sandboxTabs == nil {
+		b.sandboxTabs = map[string][]viewport.BrowserTab{}
+	}
+	b.sandboxTabs[sandboxID] = tabs
+	b.notifyBrowsersLocked(sandboxID)
+	b.mu.Unlock()
+}
+
+type fakeBrowserConn struct {
+	sandboxID string
+	pack      pack.Manifest
+	backend   *fakeBackend
+	notify    chan struct{}
+	closed    chan struct{}
+	once      sync.Once
+}
+
+func (c *fakeBrowserConn) NextTabs(ctx context.Context) ([]viewport.BrowserTab, error) {
+	select {
+	case <-c.notify:
+	case <-c.closed:
+		return nil, errors.New("closed")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	c.backend.mu.Lock()
+	defer c.backend.mu.Unlock()
+	if c.backend.tabsErr != nil {
+		return nil, c.backend.tabsErr
+	}
+	c.backend.listed++
+	return c.backend.tabsForLocked(c.sandboxID), nil
+}
+
+func (c *fakeBrowserConn) NewTab(_ context.Context, address string) (string, error) {
+	b := c.backend
+	b.mu.Lock()
+	b.links = append(b.links, c.sandboxID+" "+address)
+	if b.tabErr != nil {
+		err := b.tabErr
+		b.mu.Unlock()
+		return "", err
+	}
+	tab := viewport.BrowserTab{ID: "link" + strconv.Itoa(len(b.links)), Title: "Sign in", Address: address}
+	tabs := append([]viewport.BrowserTab{tab}, b.tabsForLocked(c.sandboxID)...)
+	b.setTabsForLocked(c.sandboxID, tabs)
+	b.notifyBrowsersLocked(c.sandboxID)
+	pause := b.openTabPause
+	b.mu.Unlock()
+	if pause != nil {
+		pause()
+	}
+	return tab.ID, nil
+}
+
+func (c *fakeBrowserConn) CloseTab(_ context.Context, tabID string) error {
+	b := c.backend
+	b.mu.Lock()
+	b.closedTabs = append(b.closedTabs, tabID)
+	err := b.closeErr
+	var toClose []*fakeStream
+	if err == nil {
+		tabs := slices.DeleteFunc(b.tabsForLocked(c.sandboxID), func(t viewport.BrowserTab) bool { return t.ID == tabID })
+		b.setTabsForLocked(c.sandboxID, tabs)
+		b.notifyBrowsersLocked(c.sandboxID)
+		for _, s := range b.streams {
+			if s.sandboxID == c.sandboxID && s.tab == tabID {
+				toClose = append(toClose, s)
+			}
+		}
+	}
+	b.mu.Unlock()
+	for _, s := range toClose {
+		s.Close()
+	}
+	return err
+}
+
+func (c *fakeBrowserConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
 }
 
 func (b *fakeBackend) Runtime() Runtime { return b.runtime }
@@ -331,9 +468,9 @@ func (b *fakeBackend) lastSaved() []sandbox.Config {
 
 // fakeConn is a Terminal Session whose shell is the test.
 type fakeConn struct {
-	// sandbox is the sandbox the session was opened in, and id its ID
-	// there.
-	sandbox, id string
+	// sandbox is the sandbox the session was opened in, from the session ID
+	// it forked from (if any), and id its ID there.
+	sandbox, from, id string
 	fromShell   *io.PipeReader
 	shell       *io.PipeWriter
 	mu          sync.Mutex
@@ -375,11 +512,14 @@ func (c *fakeConn) state() (typed string, closed bool) {
 // fakeStream gives a frame each time one is asked for, and counts. A
 // stream whose Browser Tab stands behind another gives none.
 type fakeStream struct {
-	mu     sync.Mutex
-	asked  int
-	inputs []string
-	closed chan struct{}
-	once   sync.Once
+	mu        sync.Mutex
+	asked     int
+	inputs    []string
+	resizes   [][2]int
+	sandboxID string
+	closed    chan struct{}
+	behindCh  chan struct{}
+	once      sync.Once
 	// tab is the Browser Tab it shows, of the backend's browser.
 	tab     string
 	backend *fakeBackend
@@ -395,9 +535,32 @@ func (s *fakeStream) Behind() bool {
 	return s.backend.behind[s.tab]
 }
 
+func (s *fakeStream) BehindChanged() <-chan struct{} { return s.behindCh }
+
 func (s *fakeStream) Front() error {
-	s.backend.putBehind(s.tab, false)
+	s.backend.mu.Lock()
+	skip := s.backend.ignoreFront > 0
+	if skip {
+		s.backend.ignoreFront--
+	}
+	s.backend.mu.Unlock()
+	if !skip {
+		s.backend.putBehind(s.tab, false)
+	}
 	return s.record("front")
+}
+
+func (s *fakeStream) Resize(width, height int) error {
+	s.mu.Lock()
+	s.resizes = append(s.resizes, [2]int{width, height})
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *fakeStream) resizeCalls() [][2]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][2]int(nil), s.resizes...)
 }
 
 func (s *fakeStream) Navigate(address string) error { return s.record("navigate " + address) }
@@ -411,22 +574,6 @@ func (s *fakeStream) Selection(context.Context) (string, error) {
 	s.backend.mu.Lock()
 	defer s.backend.mu.Unlock()
 	return s.backend.selected, nil
-}
-
-// CloseTab closes the stream's Browser Tab in the fake browser, which
-// lists it no more, and ends the stream; or answers closeErr.
-func (s *fakeStream) CloseTab(context.Context) error {
-	s.record("close tab")
-	s.backend.mu.Lock()
-	err := s.backend.closeErr
-	if err == nil {
-		s.backend.browserTabs = slices.DeleteFunc(s.backend.browserTabs, func(t viewport.BrowserTab) bool { return t.ID == s.tab })
-	}
-	s.backend.mu.Unlock()
-	if err == nil {
-		s.Close()
-	}
-	return err
 }
 func (s *fakeStream) Back(context.Context) error    { return s.record("back") }
 func (s *fakeStream) Forward(context.Context) error { return s.record("forward") }
@@ -503,12 +650,52 @@ func (s *fakeStream) sawInput(what string) bool {
 	return false
 }
 
+type fakeViewportWindow struct {
+	h        *harness
+	title    string
+	focused  int
+	done     chan struct{}
+	once     sync.Once
+	onClosed func()
+}
+
+func (w *fakeViewportWindow) Update(fn func()) {
+	select {
+	case w.h.queue <- fn:
+	case <-w.done:
+	}
+}
+
+func (w *fakeViewportWindow) SetTitle(title string) { w.title = title }
+func (w *fakeViewportWindow) Focus()                { w.focused++ }
+
+func (w *fakeViewportWindow) Close() {
+	closedNow := false
+	w.once.Do(func() {
+		closedNow = true
+		close(w.done)
+	})
+	if !closedNow {
+		return
+	}
+	if w.h.vpWin == w {
+		w.h.vpWin = nil
+		w.h.vpTT = nil
+	}
+	if w.onClosed != nil {
+		w.onClosed()
+	}
+}
+
 // harness runs a dashboard without a window.
 type harness struct {
 	t       *testing.T
 	backend *fakeBackend
 	d       *Dashboard
 	tt      *ui.Tester
+	vpWin   *fakeViewportWindow
+	vpTT    *ui.Tester
+	vpOpens int
 	queue   chan func()
 	// minimums are the sizes the window was told to be no smaller than,
 	// in order.
@@ -519,11 +706,29 @@ func newHarness(t *testing.T, configs []sandbox.Config, packs ...pack.Manifest) 
 	h := &harness{t: t, backend: &fakeBackend{
 		packs:   packs,
 		runtime: Runtime{SharedFolderRoot: "/Users/Shared/zeolite/shared.noindex"},
-	}, queue: make(chan func(), 256)}
+	}, queue: make(chan func(), 512)}
 	// What goroutines send to the main thread waits here until the test,
 	// which is the main thread, takes it.
 	h.d = New(h.backend, configs, func(fn func()) { h.queue <- fn }, func(width, height int) {
 		h.minimums = append(h.minimums, [2]int{width, height})
+	})
+	h.d.SetViewportOpener(func(title string, view func(), onClosed func()) ViewportWindow {
+		h.vpOpens++
+		fw := &fakeViewportWindow{h: h, title: title, done: make(chan struct{}), onClosed: onClosed}
+		h.vpWin = fw
+		// Defer mounting the second ui.Tester so opening from an event handler
+		// never nests inside h.tt's turn.
+		h.queue <- func() {
+			select {
+			case <-fw.done:
+				return
+			default:
+			}
+			if h.vpWin == fw {
+				h.vpTT = ui.NewTester(view, DefaultViewportWidth, DefaultViewportHeight)
+			}
+		}
+		return fw
 	})
 	// Tall enough for the whole Setup: a tester clicks only
 	// what is in view.
@@ -547,12 +752,19 @@ func (h *harness) settle(what string, ok func() bool) {
 			}
 		}
 		h.tt.Frame()
+		if h.vpTT != nil {
+			h.vpTT.Frame()
+		}
 		h.rules()
 		if ok() {
 			return
 		}
 		if time.Now().After(deadline) {
-			h.t.Fatalf("timed out waiting for %s; the window shows %q", what, h.tt.Texts())
+			var vpTexts []string
+			if h.vpTT != nil {
+				vpTexts = h.vpTT.Texts()
+			}
+			h.t.Fatalf("timed out waiting for %s; main=%q viewport=%q", what, h.tt.Texts(), vpTexts)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -601,6 +813,17 @@ func (h *harness) rules() {
 	if got := h.tt.StaticEffects(); len(got) > 0 {
 		h.t.Fatalf("static effects/watches reading no signals: %v", got)
 	}
+	if h.vpTT != nil {
+		if got := h.vpTT.Untracked(); len(got) > 0 {
+			h.t.Fatalf("viewport untracked signal reads: %v", got)
+		}
+		if got := h.vpTT.OwnedWrites(); len(got) > 0 {
+			h.t.Fatalf("viewport signal writes in owned scopes: %v", got)
+		}
+		if got := h.vpTT.StaticEffects(); len(got) > 0 {
+			h.t.Fatalf("viewport static effects/watches reading no signals: %v", got)
+		}
+	}
 	for id, v := range h.d.views {
 		if !running(v.status.State) {
 			if len(v.panes) != 0 || len(v.sessions) != 0 || v.root != nil {
@@ -614,23 +837,6 @@ func (h *harness) rules() {
 		}
 		if !slices.Equal(v.panes, v.root.panes(nil)) {
 			h.t.Fatalf("the Panes of %s are not listed in the order they stand", id)
-		}
-		// A Pane shows a session or a Viewport, never both, and no two
-		// Viewports show one Browser Tab.
-		tabs := map[string]bool{}
-		for i, p := range v.panes {
-			if p.viewport == nil {
-				continue
-			}
-			if p.session != nil {
-				h.t.Fatalf("%s of %s shows a session and a Viewport", paneName(i), id)
-			}
-			if tab := p.viewport.b.pack.Name + " " + p.viewport.tab; p.viewport.tab != "" {
-				if tabs[tab] {
-					h.t.Fatalf("two Panes of %s show the Browser Tab %s", id, tab)
-				}
-				tabs[tab] = true
-			}
 		}
 		shown := map[*session]int{}
 		for _, p := range v.panes {
@@ -755,25 +961,58 @@ func (h *harness) ready(id string, m pack.Manifest) {
 	h.settle("a frame", func() bool { return true })
 }
 
-// showBrowser clicks the control that has a Pane of the sandbox shown
-// show the test's browser, and returns the Viewport the Pane shows then.
-func (h *harness) showBrowser(pane int) *viewportView {
+// showBrowser clicks the Header's browser control and waits for the standalone
+// Viewport window to mount.
+func (h *harness) showBrowser() *viewportWindow {
 	h.t.Helper()
-	v := h.d.views[h.d.selected.Peek()]
-	h.click("Show Web Test Browser in " + paneName(pane))
-	h.settle("the Pane's Viewport", func() bool { return pane < len(v.panes) && v.panes[pane].viewport != nil })
-	return v.panes[pane].viewport
+	h.click(showBrowserLabel)
+	h.settle("the standalone Viewport window", func() bool { return h.d.viewport != nil && h.vpTT != nil })
+	return h.d.viewport
 }
 
-// What the controls of the Viewport that Pane 1 shows are labelled.
+func (h *harness) vpClick(label string) {
+	h.t.Helper()
+	if h.vpTT == nil {
+		h.t.Fatalf("clicking %q: Viewport window is not open", label)
+	}
+	if err := h.vpTT.Click(label); err != nil {
+		h.t.Fatalf("clicking %q in Viewport window: %v; shows %q", label, err, h.vpTT.Texts())
+	}
+	h.vpTT.Frame()
+}
+
+func (h *harness) vpReplace(label, text string) {
+	h.t.Helper()
+	h.vpClick(label)
+	h.vpTT.Key(ui.Cmd, ui.KeyA)
+	if text == "" {
+		h.vpTT.Key(0, ui.KeyBackspace)
+	} else {
+		h.vpTT.Type(text)
+	}
+	h.vpTT.Frame()
+}
+
+func (h *harness) vpTypeKey(mods ui.Modifiers, key ui.Key, text string) {
+	h.vpTT.KeyPress(mods, key)
+	h.vpTT.Type(text)
+	h.vpTT.KeyRelease(mods, key)
+}
+
+func (h *harness) vpClose() {
+	h.t.Helper()
+	if h.vpWin != nil {
+		h.vpWin.Close()
+	}
+}
+
+// Labels of the Header's browser control and the standalone Viewport window's
+// controls.
 const (
-	viewport1 = "Viewport of Pane 1"
-	address1  = "Address of Pane 1"
-	tabs1     = "Browser Tabs of Pane 1"
-	back1     = backLabel + " in Pane 1"
-	forward1  = forwardLabel + " in Pane 1"
-	newTab1   = newTabLabel + " in Pane 1"
-	closeTab1 = closeTabLabel + " in Pane 1"
+	showBrowserLabel = "Show Web Test Browser"
+	viewportLabel    = "Viewport"
+	addressLabel     = "Address"
+	tabsLabel        = "Browser Tabs"
 )
 
 // connOf is the connection of the session a Pane of a sandbox shows.
@@ -1576,66 +1815,73 @@ func TestViewportIsPacedByTheView(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.Packs = []string{browser.Name}
 	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h.backend.browse(viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"})
 	h.d.view("s1").running = cfg
 	h.runs("s1")
-	// A running sandbox shows its Panes and no browser, and asks its
-	// browser nothing, until a Pane is made to show it.
+	// A running sandbox shows its Panes and opens no browser connection until
+	// the user opens the standalone Viewport window.
 	h.ready("s1", browser)
 	for range 5 {
 		h.settle("a frame", func() bool { return true })
 	}
-	if _, shown := h.tt.Find(viewport1); shown || len(h.backend.opens()) != 0 || h.backend.timesListed() != 0 {
-		t.Fatalf("with no Pane showing it, the browser was opened %d times and listed %d times: %q", len(h.backend.opens()), h.backend.timesListed(), h.tt.Texts())
+	if h.d.viewport != nil || len(h.backend.opens()) != 0 || len(h.backend.openedBrowsers()) != 0 {
+		t.Fatalf("before opening Viewport, opened %d streams and %d browsers", len(h.backend.opens()), len(h.backend.openedBrowsers()))
 	}
 
-	vp := h.showBrowser(0)
-	h.settle("the first frame", func() bool { return vp.bitmap.Peek() != nil })
+	vw := h.showBrowser()
+	h.settle("the first frame", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil })
 	stream := h.backend.opens()[0]
-	h.settle("more frames while the view is built", func() bool { return stream.timesAsked() >= 5 })
+	revBefore := h.d.rev.Peek()
+	askedBefore := stream.timesAsked()
+	h.settle("more frames while the Viewport window paints", func() bool { return stream.timesAsked() >= askedBefore+5 })
+	if got := h.d.rev.Peek(); got != revBefore {
+		t.Errorf("steady-state Viewport frames bumped main dashboard rev from %d to %d", revBefore, got)
+	}
 
 	// Input goes to the stream, at the page's coordinates: the frame is
 	// 640 wide for a page of 1280.
-	box, ok := h.tt.Find(viewport1)
+	box, ok := h.vpTT.Find(viewportLabel)
 	if !ok {
-		t.Fatalf("no viewport in the window: %q", h.tt.Texts())
+		t.Fatalf("no viewport in the Viewport window: %q", h.vpTT.Texts())
 	}
-	h.tt.ClickAt(ui.Point{X: box.X+box.W/2, Y: box.Y+box.H/2})
+	h.vpTT.ClickAt(ui.Point{X: box.X + box.W/2, Y: box.Y + box.H/2})
 	h.settle("the click to reach the stream", func() bool {
 		return stream.sawInput("mousePressed 640 360") && stream.sawInput("mouseReleased 640 360")
 	})
-	h.tt.Type("你好")
+	h.vpTT.Type("你好")
 	h.settle("the text to reach the stream", func() bool { return stream.sawInput("text 你好") })
-	h.tt.Key(0, ui.KeyEnter)
+	h.vpTT.Key(0, ui.KeyEnter)
 	h.settle("the key to reach the stream", func() bool { return stream.sawInput("key Enter") })
 
-	// With the viewport out of sight nothing more is asked of the stream.
-	h.click("Setup")
-	h.settle("the Setup", func() bool { return h.tt.HasText("Interfaces") })
-	time.Sleep(50 * time.Millisecond)
+	// Opening Setup in the main window does not disturb the standalone Viewport window,
+	// whereas when the Viewport window stops painting nothing more is asked of the stream.
 	asked := stream.timesAsked()
-	for i := 0; i < 20; i++ {
-		h.settle("a frame", func() bool { return true })
-		time.Sleep(5 * time.Millisecond)
-	}
+	time.Sleep(50 * time.Millisecond)
 	if after := stream.timesAsked(); after > asked+1 {
-		t.Errorf("a hidden viewport asked for %d more frames", after-asked)
+		t.Errorf("an unpainted Viewport asked for %d more frames", after-asked)
 	}
+	h.settle("frames again when painted", func() bool { return stream.timesAsked() >= asked+3 })
 
-	// And it resumes when it shows again: Setup gives the page back.
-	h.click("Setup")
-	h.settle("frames again", func() bool { return stream.timesAsked() >= asked+3 })
-
-	// A sandbox that stops closes its stream.
+	// A sandbox that stops closes the standalone Viewport window, its browser
+	// connection, and its stream.
+	bc := h.backend.openedBrowsers()[0]
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateStopped}})
+	if h.d.viewport != nil {
+		t.Error("Viewport window stayed open after its running sandbox stopped")
+	}
 	select {
 	case <-stream.closed:
 	case <-time.After(2 * time.Second):
 		t.Error("the stream outlived its sandbox")
 	}
+	select {
+	case <-bc.closed:
+	case <-time.After(2 * time.Second):
+		t.Error("the browser connection outlived its sandbox")
+	}
 }
 
-// A pack that has no Viewport Stream gives a Pane's strip no control to
-// show it by.
+// A pack that has no Viewport Stream gives the Header no browser control.
 func TestAPackWithoutAStreamHasNoControl(t *testing.T) {
 	plain, err := pack.Parse([]byte("name: linter\ntitle: Linter\nmcpBridge: {name: lint, command: [x]}\n"))
 	if err != nil {
@@ -1651,11 +1897,9 @@ func TestAPackWithoutAStreamHasNoControl(t *testing.T) {
 	}
 }
 
-// A running sandbox shows its Sandbox Terminal, which fills its page
-// beside the sidebar: its Panes, right under the Header, and nothing
-// over them. Where a pack has a Viewport Stream, each Pane's strip has a
-// control that shows it there, and a sandbox without such a pack has
-// none.
+// A running sandbox shows its Sandbox Terminal, which fills its page beside
+// the sidebar. Where a pack has a Viewport Stream, one control sits in the
+// Header (and none in any Pane strip).
 func TestARunningSandboxShowsItsTerminal(t *testing.T) {
 	browser := browserPack(t)
 	plain, with := gated("s1", "Research"), gated("s2", "Scraper")
@@ -1664,8 +1908,6 @@ func TestARunningSandboxShowsItsTerminal(t *testing.T) {
 	h.tt.Resize(1280, 900)
 	h.d.view("s2").running = with
 	h.runs("s1", "s2")
-	// Under the Header and nothing else, beside the sidebar, and as wide
-	// and as high as the page.
 	whole := func(name string) {
 		t.Helper()
 		strip, ok := h.tt.Find("Pane 1")
@@ -1682,28 +1924,28 @@ func TestARunningSandboxShowsItsTerminal(t *testing.T) {
 		}
 	}
 	whole("Research")
-	if _, ok := h.tt.Find("Show Web Test Browser in Pane 1"); ok {
+	if _, ok := h.tt.Find(showBrowserLabel); ok {
 		t.Errorf("a sandbox without a Viewport Stream offers one: %q", h.tt.Texts())
 	}
 
 	h.click("Scraper")
 	whole("Scraper")
-	show, ok := h.tt.Find("Show Web Test Browser in Pane 1")
-	strip, ok2 := h.tt.Find("Pane 1 of Scraper")
-	if !ok || !ok2 || show.Y < strip.Y || show.Y+show.H > strip.Y+stripHeight {
-		t.Fatalf("the control that shows the browser is at %+v, not in the strip of its Pane at %+v: %q", show, strip, h.tt.Texts())
+	show, ok := h.tt.Find(showBrowserLabel)
+	stop, ok2 := h.tt.Find("Stop")
+	if !ok || !ok2 || show.Y+show.H > headerHeight+1 || show.X >= stop.X {
+		t.Fatalf("the Header browser control is at %+v (Stop at %+v), want inside Header before Stop: %q", show, stop, h.tt.Texts())
 	}
-	if _, shown := h.tt.Find(viewport1); shown || h.tt.HasText(browserWaits) {
-		t.Errorf("a browser shows though no Pane was made to show it: %q", h.tt.Texts())
+	if _, inPane := h.tt.Find("Show Web Test Browser in Pane 1"); inPane {
+		t.Errorf("a Pane strip still offers a browser control: %q", h.tt.Texts())
+	}
+	if h.d.viewport != nil || h.tt.HasText(browserWaits) {
+		t.Errorf("a browser shows before the Header control was clicked")
 	}
 }
 
-// Where more than one of a sandbox's packs has a Viewport Stream, a
-// Pane's strip has a control for each, named by its pack's title, and a
-// Pane shows the one whose control was clicked: another Pane shows the
-// other at the same time, and a click on the other's control in a Pane
-// that shows the first shows the other there.
-func TestAStripOffersEveryViewport(t *testing.T) {
+// Even when multiple browser packs are enabled, the Header offers a single
+// standalone browser control for the sandbox's first CDP stream pack.
+func TestHeaderOffersOneBrowserControl(t *testing.T) {
 	browser := browserPack(t)
 	second, err := pack.Parse([]byte("name: second-browser\ntitle: Second Browser\ndescription: Headless Chromium.\ndaemonProcess: {command: [chromium], readinessPort: 9333}\nviewportStream: {type: cdp_screencast, port: 9333}\n"))
 	if err != nil {
@@ -1719,31 +1961,17 @@ func TestAStripOffersEveryViewport(t *testing.T) {
 	h.backend.browse(viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"})
 	status := sandbox.WorkstationStatus{Daemons: []sandbox.DaemonState{{Pack: browser.Name, Ready: true}, {Pack: second.Name, Ready: true}}}
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &status})
-	h.click(beside(0))
-	h.settle("a second Pane", func() bool { return len(v.panes) == 2 && v.panes[1].session != nil })
+	h.settle("ready", func() bool { return true })
 
-	one, ok := h.tt.Find("Show Web Test Browser in Pane 1")
-	two, ok2 := h.tt.Find("Show Second Browser in Pane 1")
-	if !ok || !ok2 || one.X >= two.X {
-		t.Fatalf("the controls of the two browsers are at %+v and %+v: %q", one, two, h.tt.Texts())
+	if _, ok := h.tt.Find(showBrowserLabel); !ok {
+		t.Fatalf("Header missing %q: %q", showBrowserLabel, h.tt.Texts())
 	}
-	h.click("Show Web Test Browser in Pane 1")
-	h.click("Show Second Browser in Pane 2")
-	h.settle("both Panes to show their browsers", func() bool {
-		a, b := v.panes[0].viewport, v.panes[1].viewport
-		return a != nil && b != nil && a.pack.Name == browser.Name && b.pack.Name == second.Name && a.bitmap.Peek() != nil && b.bitmap.Peek() != nil
-	})
-	// Each strip names the browser its Pane shows, and offers the other.
-	if _, ok := h.tt.Find("Show Web Test Browser in Pane 1"); ok {
-		t.Errorf("a Pane that shows a browser offers to show it: %q", h.tt.Texts())
+	if _, ok := h.tt.Find("Show Second Browser"); ok {
+		t.Fatalf("Header offered a second browser button: %q", h.tt.Texts())
 	}
-	if !h.tt.HasText("Web Test Browser") || !h.tt.HasText("Second Browser") {
-		t.Errorf("the strips do not name the browsers their Panes show: %q", h.tt.Texts())
-	}
-	h.click("Show Second Browser in Pane 1")
-	h.settle("the first Pane to show the second browser", func() bool {
-		a := v.panes[0].viewport
-		return a != nil && a.pack.Name == second.Name
+	vw := h.showBrowser()
+	h.settle("Viewport opens first pack", func() bool {
+		return vw.pack.Name == browser.Name && vw.bitmap.Peek() != nil
 	})
 }
 
@@ -4316,56 +4544,60 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	}
 	thisMac()
 
-	// With Command: no Pane shows the browser, so one is added beside
-	// the Pane that was clicked in, and shows the link's Browser Tab. The
-	// keyboard stays where it was: in the terminal.
+	// With Command: opens in the standalone Viewport window without dividing
+	// Terminal Panes. The keyboard in the main window stays in the terminal.
 	click(ui.Super, 0)
-	h.settle("the link to open in a Pane beside", func() bool {
-		return len(v.panes) == 2 && v.panes[1].viewport != nil && v.panes[1].viewport.address.Peek() == link && v.panes[1].viewport.bitmap.Peek() != nil
+	h.settle("the link to open in the standalone Viewport window", func() bool {
+		return h.d.viewport != nil && h.vpTT != nil && h.d.viewport.address.Peek() == link && h.d.viewport.bitmap.Peek() != nil
 	})
-	vp := v.panes[1].viewport
+	vw := h.d.viewport
+	if len(v.panes) != 1 || v.panes[0].session == nil {
+		t.Fatalf("opening a link divided Terminal Panes: panes=%d", len(v.panes))
+	}
 	if got := h.backend.linksOpened(); len(got) != 1 || got[0] != "s1 "+link {
 		t.Fatalf("the browser was asked for %q, want the link as it was printed, once", got)
 	}
-	if opens := h.backend.opens(); len(opens) != 1 || opens[0].tab != "link1" || vp.tab != "link1" {
-		t.Fatalf("the Pane shows the Browser Tab %q by %d streams, want the link's", vp.tab, len(opens))
-	}
-	one, ok := h.tt.Find("Pane 1 of Research")
-	two, ok2 := h.tt.Find("Pane 2 of Research")
-	if !ok || !ok2 || two.X < one.X+one.W || two.Y != one.Y || two.W < viewportMinWidth || two.H < viewportMinHeight || v.panes[0].session == nil {
-		t.Fatalf("the Pane of the link's Browser Tab is at %+v, and the Pane that was clicked in at %+v", two, one)
+	if opens := h.backend.opens(); len(opens) != 1 || opens[0].tab != "link1" || vw.tab != "link1" {
+		t.Fatalf("the Viewport shows the Browser Tab %q by %d streams, want the link's", vw.tab, len(opens))
 	}
 	thisMac()
 	if h.tt.Clipboard() != "" {
 		t.Errorf("a link that opened in the browser was copied too: %q", h.tt.Clipboard())
 	}
 	typed(0, "still here")
-	// The address is the Address Bar's, and nowhere else in the window.
-	nowhereElse("accounts.example.com", link)
+	// The address appears nowhere in the main window, and only in the Address
+	// Bar of the Viewport window.
+	nowhereElse("accounts.example.com", "")
+	for _, text := range h.vpTT.Texts() {
+		if strings.Contains(text, "accounts.example.com") && text != link {
+			t.Errorf("the Viewport window says %q", text)
+		}
+	}
 
-	// The next link opens in the Pane that shows the browser: no Pane is
-	// added for it.
+	// The next link focuses the existing Viewport window and opens a new Browser
+	// Tab there; no second window and no Pane split.
+	prevFocused := h.vpWin.focused
 	next := "https://accounts.example.com/next"
 	prints(0, next)
 	click(ui.Super, 0)
-	h.settle("the next link to open in the Pane that shows the browser", func() bool {
-		return len(h.backend.linksOpened()) == 2 && vp.tab == "link2" && vp.address.Peek() == next
+	h.settle("the next link to open in the Viewport window", func() bool {
+		return len(h.backend.linksOpened()) == 2 && vw.tab == "link2" && vw.address.Peek() == next
 	})
-	if len(v.panes) != 2 || v.panes[1].viewport != vp {
-		t.Fatalf("a second link made %d Panes", len(v.panes))
+	if len(v.panes) != 1 || h.d.viewport != vw || h.vpOpens != 1 || h.vpWin.focused <= prevFocused {
+		t.Fatalf("second link: panes=%d vpOpens=%d focused=%d (was %d)", len(v.panes), h.vpOpens, h.vpWin.focused, prevFocused)
 	}
 	thisMac()
 
-	// A browser that opens nothing: that is said, where its frames are,
+	// A browser that opens nothing: that is said in the Viewport window,
 	// and trying again shows the browser as it was.
 	h.backend.mu.Lock()
 	h.backend.tabErr = errors.New("the browser does not answer")
 	h.backend.mu.Unlock()
 	prints(0, link)
 	click(ui.Super, 0)
-	h.settle("the failure to be said", func() bool { return h.tt.HasText("Could not open Browser Tab: the browser does not answer") })
-	h.click("Try Again")
-	h.settle("the browser again", func() bool { _, ok := h.tt.Find("Viewport of Pane 2"); return ok })
+	h.settle("the failure to be said", func() bool { return h.vpTT.HasText("Could not open Browser Tab: the browser does not answer") })
+	h.vpClick("Try Again")
+	h.settle("the browser again", func() bool { _, ok := h.vpTT.Find(viewportLabel); return ok })
 	h.backend.mu.Lock()
 	h.backend.tabErr = nil
 	h.backend.mu.Unlock()
@@ -4398,41 +4630,24 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	thisMac()
 	h.settle("the strip to say no more of it", func() bool { return !h.tt.HasText(copiedSays) })
 
-	// With the browser's Pane closed, the Pane that was clicked in is
-	// half as wide: a Viewport has no room beside it, and has below it.
-	h.click("Close Pane 2")
-	h.settle("the Pane to close", func() bool { return len(v.panes) == 1 })
+	// Even with tight Terminal Panes (after closing the Viewport window),
+	// Command-clicking a web link still opens the standalone Viewport window
+	// without touching the Panes.
+	h.vpClose()
+	h.settle("Viewport window closed", func() bool { return h.d.viewport == nil })
 	h.click(beside(0))
 	h.settle("a second Pane", func() bool { return len(v.panes) == 2 && v.panes[1].session != nil })
-	prints(0, link)
-	click(ui.Super, 0)
-	h.settle("the link to open in a Pane below", func() bool {
-		return len(v.panes) == 3 && v.panes[1].viewport != nil && v.panes[1].viewport.address.Peek() == link
-	})
-	one, _ = h.tt.Find("Pane 1 of Research")
-	under, _ := h.tt.Find("Pane 2 of Research")
-	if under.Y < one.Y+one.H || under.X != one.X || under.W != one.W || under.W < viewportMinWidth || under.H < viewportMinHeight {
-		t.Fatalf("the Pane of the link's Browser Tab is at %+v, and the Pane that was clicked in at %+v", under, one)
-	}
-	thisMac()
-
-	// With that one closed and the Pane halved again, no Viewport has
-	// room beside it or below it: the web address goes to the clipboard,
-	// and the browser is asked nothing.
-	h.click("Close Pane 2")
-	h.settle("the Pane to close", func() bool { return len(v.panes) == 2 })
 	h.click(below(0))
 	h.settle("a third Pane", func() bool { return len(v.panes) == 3 && v.panes[1].session != nil })
-	asked = len(h.backend.linksOpened())
-	h.tt.SetClipboard("")
-	h.terminalAt(0)
 	prints(0, link)
 	click(ui.Super, 0)
-	h.settle("the link no Pane can show to be copied", func() bool { return h.tt.Clipboard() == link })
-	if got := h.backend.linksOpened(); len(got) != asked || len(v.panes) != 3 || !h.tt.HasText(copiedSays) {
-		t.Errorf("a web address no Pane has room to show was opened as %q, in %d Panes: %q", got[asked:], len(v.panes), h.tt.Texts())
+	h.settle("the link to reopen standalone Viewport window", func() bool {
+		return h.d.viewport != nil && h.vpTT != nil && len(h.backend.linksOpened()) == asked+1 && h.d.viewport.address.Peek() == link
+	})
+	if len(v.panes) != 3 {
+		t.Fatalf("opening link changed pane count to %d, want 3", len(v.panes))
 	}
-	nowhereElse("accounts.example.com", "")
+	asked = len(h.backend.linksOpened())
 	thisMac()
 
 	// A sandbox without a browser: its link goes to the clipboard too.
@@ -4725,7 +4940,7 @@ func TestTheWindowAtItsSmallest(t *testing.T) {
 	// The Header holds every control it has.
 	for _, what := range []string{
 		attentionLabel, "GATE LOCKED [Exit Address Mismatch]", "GATE OPEN [203.0.113.7]", "New Sandbox",
-		"A sandbox with quite a long name", mcpCallsLabel, "Stop", "Setup", "Clone", "Destroy",
+		"A sandbox with quite a long name", mcpCallsLabel, showBrowserLabel, "Stop", "Setup", "Clone", "Destroy",
 	} {
 		inside(what)
 	}
@@ -4745,7 +4960,7 @@ func TestTheWindowAtItsSmallest(t *testing.T) {
 		if math.Abs(float64(at.W-lead.W)) > 1 || math.Abs(float64(at.H-lead.H)) > 1 {
 			t.Errorf("at %dx%d %s is at %+v and Pane 1 at %+v, want sixteen of one size", width, height, name, at, lead)
 		}
-		for _, control := range []string{beside(i), below(i), "Show Web Test Browser in " + name, "Close " + name} {
+		for _, control := range []string{beside(i), below(i), "Close " + name} {
 			box := inside(control)
 			if box.W != glyphButtonSize || box.H != glyphButtonSize || box.X < at.X || box.X+box.W > at.X+at.W || box.Y < at.Y || box.Y+box.H > at.Y+stripHeight {
 				t.Errorf("at %dx%d %q is at %+v, not whole in the strip of its Pane at %+v", width, height, control, box, at)
@@ -4846,11 +5061,10 @@ func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
 	h.d.view("s1").running = cfg
 	h.runs("s1")
 	h.ready("s1", browser)
-	vp := h.showBrowser(0)
-	h.settle("the first frame", func() bool { return vp.bitmap.Peek() != nil && vp.stream != nil })
+	vw := h.showBrowser()
+	h.settle("the first frame", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil })
 	stream := h.backend.opens()[0]
-	// since waits until the stream got n inputs after its first from,
-	// and gives them.
+	h.settle("initial front", func() bool { return stream.sawInput("front") })
 	since := func(what string, from, n int) []string {
 		t.Helper()
 		h.settle(what, func() bool { return len(stream.inputsSince(from)) >= n })
@@ -4858,27 +5072,28 @@ func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
 	}
 	count := func() int { return len(stream.inputsSince(0)) }
 
-	box, ok := h.tt.Find(viewport1)
+	box, ok := h.vpTT.Find(viewportLabel)
 	if !ok {
-		t.Fatalf("no viewport in the window: %q", h.tt.Texts())
+		t.Fatalf("no viewport in the Viewport window: %q", h.vpTT.Texts())
 	}
 	x, y := box.X+box.W/3, box.Y+box.H/4
-	h.tt.ClickAt(ui.Point{X: x, Y: y})
-	h.settle("the click to reach the stream", func() bool { return count() >= 2 })
-	if active, _ := h.tt.TextInputActive(); !active {
+	from := count()
+	h.vpTT.ClickAt(ui.Point{X: x, Y: y})
+	h.settle("the click to reach the stream", func() bool { return count() >= from+2 })
+	if active, _ := h.vpTT.TextInputActive(); !active {
 		t.Fatal("with the keyboard, the frames take no text: the window types none into them")
 	}
-	if caret, composes := h.tt.TextCaret(); !composes || math.Abs(float64(caret.X-x)) > 1 || math.Abs(float64(caret.Y-y)) > 1 {
+	if caret, composes := h.vpTT.TextCaret(); !composes || math.Abs(float64(caret.X-x)) > 1 || math.Abs(float64(caret.Y-y)) > 1 {
 		t.Errorf("an input method composes at %+v (%v), and the pointer was pressed at %v, %v", caret, composes, x, y)
 	}
 
 	// Keys that type: each comes as its key, which the stream has no
 	// name for, and then as its text. All of it arrives, in order.
-	from := count()
+	from = count()
 	typed := "the quick brown fox jumps over the lazy dog, " + strings.Repeat("again and ", 20)
 	var want []string
 	for _, r := range typed {
-		h.typeKey(0, ui.KeyA, string(r))
+		h.vpTypeKey(0, ui.KeyA, string(r))
 		want = append(want, "text "+string(r))
 	}
 	if got := since("what was typed to reach the stream", from, len(want)); !slices.Equal(got, want) {
@@ -4887,71 +5102,67 @@ func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
 
 	// What an input method composes, its end, and what it commits.
 	from = count()
-	h.tt.Compose("ni", 2)
-	h.tt.Compose("ni hao", 6)
-	h.tt.Compose("", 0)
-	h.tt.Type("你好")
+	h.vpTT.Compose("ni", 2)
+	h.vpTT.Compose("ni hao", 6)
+	h.vpTT.Compose("", 0)
+	h.vpTT.Type("你好")
 	want = []string{"compose ni 2", "compose ni hao 6", "compose  0", "text 你好"}
 	if got := since("the composition to reach the stream", from, len(want)); !slices.Equal(got, want) {
 		t.Fatalf("a composition reached the stream as %q, want %q", got, want)
 	}
 
 	// Back and Forward stand before the Address Bar, in its row.
-	back, ok1 := h.tt.Find(back1)
-	forward, ok2 := h.tt.Find(forward1)
-	field, ok3 := h.tt.Find(address1)
+	back, ok1 := h.vpTT.Find(backLabel)
+	forward, ok2 := h.vpTT.Find(forwardLabel)
+	field, ok3 := h.vpTT.Find(addressLabel)
 	if !ok1 || !ok2 || !ok3 || back.X >= forward.X || forward.X+forward.W > field.X || back.Y < field.Y-field.H || back.Y+back.H > box.Y+1 {
 		t.Fatalf("Back is at %+v, Forward at %+v, the Address Bar at %+v and the frames at %+v", back, forward, field, box)
 	}
 	from = count()
-	h.click(back1)
-	h.click(forward1)
+	h.vpClick(backLabel)
+	h.vpClick(forwardLabel)
 	want = []string{"back", "forward"}
 	if got := since("Back and Forward to reach the stream", from, len(want)); !slices.Equal(got, want) {
 		t.Fatalf("Back and Forward reached the stream as %q", got)
 	}
 
-	// The keys: a mouse's side buttons and a swipe come as Back and
-	// Forward, and Command with a bracket is the keyboard's. Each goes
-	// once, on its press. A bracket alone types.
-	h.tt.ClickAt(ui.Point{X: x, Y: y})
-	h.settle("the click to reach the stream", func() bool { return count() >= from+4 })
+	// The keys: mouse side buttons / swipe and Cmd+[ / Cmd+].
 	from = count()
-	h.tt.Key(0, ui.KeyBack)
-	h.tt.Key(0, ui.KeyForward)
-	h.tt.Key(ui.Super, ui.KeyBracketLeft)
-	h.tt.Key(ui.Super, ui.KeyBracketRight)
-	h.typeKey(0, ui.KeyBracketLeft, "[")
+	h.vpTT.ClickAt(ui.Point{X: x, Y: y})
+	h.settle("the click to reach the stream", func() bool { return count() >= from+2 })
+	from = count()
+	h.vpTT.Key(0, ui.KeyBack)
+	h.vpTT.Key(0, ui.KeyForward)
+	h.vpTT.Key(ui.Super, ui.KeyBracketLeft)
+	h.vpTT.Key(ui.Super, ui.KeyBracketRight)
+	h.vpTypeKey(0, ui.KeyBracketLeft, "[")
 	want = []string{"back", "forward", "back", "forward", "text ["}
 	if got := since("the keys of a history to reach the stream", from, len(want)); !slices.Equal(got, want) {
 		t.Fatalf("the keys of a history reached the stream as %q, want %q", got, want)
 	}
 
-	// An address the Browser Tab was sent to is not what the Address
-	// Bar holds once the tab goes back: it holds what the browser lists.
-	h.replace(address1, "example.org/docs")
-	h.tt.Key(0, ui.KeyEnter)
+	// An address the Browser Tab was sent to is cleared once going back.
+	h.vpReplace(addressLabel, "example.org/docs")
+	h.vpTT.Key(0, ui.KeyEnter)
 	h.settle("the address to reach the stream", func() bool { return stream.sawInput("navigate https://example.org/docs") })
-	if vp.address.Peek() != "https://example.org/docs" {
-		t.Fatalf("once sent, the Address Bar holds %q", vp.address.Peek())
+	if vw.address.Peek() != "https://example.org/docs" {
+		t.Fatalf("once sent, the Address Bar holds %q", vw.address.Peek())
 	}
-	h.click(back1)
-	h.settle("the Address Bar to hold what the browser lists", func() bool { return vp.address.Peek() == home.Address })
+	h.vpClick(backLabel)
+	h.backend.browse(home)
+	h.settle("the Address Bar to hold what the browser lists", func() bool { return vw.address.Peek() == home.Address })
 
 	// With the keyboard in the Address Bar, what is typed is the bar's.
 	from = count()
-	h.replace(address1, "example.net")
+	h.vpReplace(addressLabel, "example.net")
 	if got := stream.inputsSince(from); len(got) != 0 {
 		t.Errorf("what was typed into the Address Bar reached the page: %q", got)
 	}
 }
 
-// The Edit menu's commands are the page's while the frames have the
-// keyboard: Select All, Undo and Redo are done there; Copy and Cut put
-// what the page says is selected on this Mac's clipboard, and leave it
-// alone where nothing is; Paste types what the clipboard holds. Close
-// Browser Tab, after the Address Bar, closes the one shown: another is
-// shown then, and the browser's last gives way to a blank one.
+// The Edit menu's commands are the page's while the frames have focus, using
+// the Viewport window's own clipboard. Close Browser Tab closes the one shown
+// on the persistent BrowserConn, opening a blank tab first if it is the last.
 func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	browser := browserPack(t)
 	cfg := gated("s1", "Research")
@@ -4963,16 +5174,15 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	h.d.view("s1").running = cfg
 	h.runs("s1")
 	h.ready("s1", browser)
-	vp := h.showBrowser(0)
-	h.settle("the first frame", func() bool { return vp.bitmap.Peek() != nil && vp.stream != nil && vp.address.Peek() == home.Address })
+	vw := h.showBrowser()
+	h.settle("the first frame", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil && vw.address.Peek() == home.Address })
 	stream := h.backend.opens()[0]
+	h.settle("initial front", func() bool { return stream.sawInput("front") })
 	count := func() int { return len(stream.inputsSince(0)) }
-	// does performs a command of the Edit menu and gives what reached
-	// the stream for it, which is n inputs.
 	does := func(command string, n int) []string {
 		t.Helper()
 		from := count()
-		h.tt.Command(command)
+		h.vpTT.Command(command)
 		h.settle("the stream to get what "+command+" sends", func() bool { return count() >= from+n })
 		h.settle("a frame", func() bool { return true })
 		return stream.inputsSince(from)
@@ -4982,12 +5192,13 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 		h.backend.selected = text
 		h.backend.mu.Unlock()
 	}
-	box, ok := h.tt.Find(viewport1)
+	box, ok := h.vpTT.Find(viewportLabel)
 	if !ok {
-		t.Fatalf("no viewport in the window: %q", h.tt.Texts())
+		t.Fatalf("no viewport in the Viewport window: %q", h.vpTT.Texts())
 	}
-	h.tt.ClickAt(ui.Point{X: box.X+box.W/2, Y: box.Y+box.H/2})
-	h.settle("the click to reach the stream", func() bool { return count() >= 2 })
+	from := count()
+	h.vpTT.ClickAt(ui.Point{X: box.X + box.W/2, Y: box.Y + box.H/2})
+	h.settle("the click to reach the stream", func() bool { return count() >= from+2 })
 
 	for command, want := range map[string]string{"selectAll": "edit selectAll", "undo": "edit undo", "redo": "edit redo"} {
 		if got := does(command, 1); !slices.Equal(got, []string{want}) {
@@ -4995,66 +5206,61 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 		}
 	}
 
-	// Copy: what the page says is selected, on this Mac's clipboard.
-	h.tt.SetClipboard("what was there")
+	// Copy: writes to the Viewport window's own clipboard without touching main rev.
+	h.vpTT.SetClipboard("what was there")
 	selects("你好, page")
 	if got := does("copy", 1); !slices.Equal(got, []string{"selection"}) {
 		t.Errorf("Copy reached the stream as %q", got)
 	}
-	h.settle("the selection to be on the clipboard", func() bool { return h.tt.Clipboard() == "你好, page" })
-	// Nothing selected: the clipboard keeps what it held, and nothing
-	// is cut.
+	h.settle("the selection to be on the clipboard", func() bool { return h.vpTT.Clipboard() == "你好, page" })
+	// Nothing selected: the clipboard keeps what it held, and nothing is cut.
 	selects("")
 	if got := does("cut", 1); !slices.Equal(got, []string{"selection"}) {
 		t.Errorf("Cut with nothing selected reached the stream as %q", got)
 	}
-	if h.tt.Clipboard() != "你好, page" {
-		t.Errorf("with nothing selected, the clipboard holds %q", h.tt.Clipboard())
+	if h.vpTT.Clipboard() != "你好, page" {
+		t.Errorf("with nothing selected, the clipboard holds %q", h.vpTT.Clipboard())
 	}
 	// Cut: on the clipboard, and then cut in the page.
 	selects("cut words")
 	if got := does("cut", 2); !slices.Equal(got, []string{"selection", "edit cut"}) {
 		t.Errorf("Cut reached the stream as %q", got)
 	}
-	h.settle("what was cut to be on the clipboard", func() bool { return h.tt.Clipboard() == "cut words" })
+	h.settle("what was cut to be on the clipboard", func() bool { return h.vpTT.Clipboard() == "cut words" })
 
-	// Paste types what the clipboard holds, and nothing where it holds
-	// nothing.
-	h.tt.SetClipboard("a pass phrase, pasted")
+	// Paste types what the Viewport window's clipboard holds, and nothing when empty.
+	h.vpTT.SetClipboard("a pass phrase, pasted")
 	if got := does("paste", 1); !slices.Equal(got, []string{"text a pass phrase, pasted"}) {
 		t.Errorf("Paste reached the stream as %q", got)
 	}
-	h.tt.SetClipboard("")
-	from := count()
-	h.tt.Command("paste")
+	h.vpTT.SetClipboard("")
+	from = count()
+	h.vpTT.Command("paste")
 	h.settle("a frame", func() bool { return true })
 	if got := stream.inputsSince(from); len(got) != 0 {
 		t.Errorf("Paste of an empty clipboard reached the stream as %q", got)
 	}
 
 	// With the keyboard in the Address Bar, the commands are the bar's.
-	h.tt.SetClipboard("example.net")
-	h.replace(address1, "")
+	h.vpTT.SetClipboard("example.net")
+	h.vpReplace(addressLabel, "")
 	from = count()
-	h.tt.Command("paste")
-	h.settle("the Address Bar to take what was pasted", func() bool { return vp.address.Peek() == "example.net" })
+	h.vpTT.Command("paste")
+	h.settle("the Address Bar to take what was pasted", func() bool { return vw.address.Peek() == "example.net" })
 	if got := stream.inputsSince(from); len(got) != 0 {
 		t.Errorf("what was pasted into the Address Bar reached the page: %q", got)
 	}
-	h.tt.ClickAt(ui.Point{X: box.X+box.W/2, Y: box.Y+box.H/2})
+	h.vpTT.ClickAt(ui.Point{X: box.X + box.W/2, Y: box.Y + box.H/2})
 
-	// Close Browser Tab stands after the Address Bar, in its row, with
-	// one Browser Tab too.
-	closer, ok1 := h.tt.Find(closeTab1)
-	field, ok2 := h.tt.Find(address1)
+	// Close Browser Tab stands after the Address Bar, in its row.
+	closer, ok1 := h.vpTT.Find(closeTabLabel)
+	field, ok2 := h.vpTT.Find(addressLabel)
 	if !ok1 || !ok2 || closer.X < field.X+field.W || closer.Y < field.Y-field.H || closer.Y > field.Y+field.H {
-		t.Fatalf("Close Browser Tab is at %+v and the Address Bar at %+v: %q", closer, field, h.tt.Texts())
+		t.Fatalf("Close Browser Tab is at %+v and the Address Bar at %+v: %q", closer, field, h.vpTT.Texts())
 	}
-	// With two, a browser that does not close the one shown: that is
-	// said.
 	docs := viewport.BrowserTab{ID: "t2", Title: "Docs", Address: "https://example.org/docs"}
 	h.backend.browse(docs, home)
-	h.settle("the strip of the Browser Tabs", func() bool { return h.tt.HasText("Docs") })
+	h.settle("the strip of the Browser Tabs", func() bool { return h.vpTT.HasText("Docs") })
 	fails := func(what *error, is bool) {
 		h.backend.mu.Lock()
 		defer h.backend.mu.Unlock()
@@ -5064,64 +5270,58 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 		}
 	}
 	fails(&h.backend.closeErr, true)
-	h.click(closeTab1)
+	h.vpClick(closeTabLabel)
 	h.settle("the failure to be said", func() bool {
-		return h.tt.HasText("Could not close Browser Tab: the browser does not answer")
+		return h.vpTT.HasText("Could not close Browser Tab: the browser does not answer")
 	})
-	h.click("Try Again")
+	h.vpClick("Try Again")
 	fails(&h.backend.closeErr, false)
-	h.settle("the browser again", func() bool { _, ok := h.tt.Find(closeTab1); return ok })
+	h.settle("the browser again", func() bool { _, ok := h.vpTT.Find(closeTabLabel); return ok })
 
-	// Closed: the other Browser Tab is shown, and nothing is said of an
-	// error.
-	h.click(closeTab1)
+	// Closed: the other Browser Tab is shown, and nothing is said of an error.
+	h.vpClick(closeTabLabel)
 	h.settle("the Browser Tab that is left to be shown", func() bool {
 		opens := h.backend.opens()
-		return len(opens) == 2 && opens[1].tab == "t2" && vp.address.Peek() == docs.Address
+		return len(opens) == 2 && opens[1].tab == "t2" && vw.address.Peek() == docs.Address
 	})
-	if !stream.sawInput("close tab") {
-		t.Errorf("the stream of the Browser Tab shown was not asked to close it: %q", stream.inputsSince(0))
+	if !slices.Contains(h.backend.closedTabIDs(), "t1") {
+		t.Errorf("BrowserConn was not asked to close t1: %q", h.backend.closedTabIDs())
 	}
-	h.settle("the strip to go", func() bool { return !h.tt.HasText("Example Domain") })
-	if h.tt.HasText("Try Again") {
-		t.Errorf("with one Browser Tab left the viewport shows %q", h.tt.Texts())
+	h.settle("the strip to go", func() bool { return !h.vpTT.HasText("Example Domain") })
+	if h.vpTT.HasText("Try Again") {
+		t.Errorf("with one Browser Tab left the viewport shows %q", h.vpTT.Texts())
 	}
 
-	// The browser's last Browser Tab gives way to a blank one, which is
-	// opened first. A browser that opens none keeps the last: that is
-	// said, and nothing is closed.
-	last := h.backend.opens()[1]
+	// The browser's last Browser Tab gives way to a blank one opened first.
+	closedBefore := len(h.backend.closedTabIDs())
 	fails(&h.backend.tabErr, true)
-	h.click(closeTab1)
+	h.vpClick(closeTabLabel)
 	h.settle("the failure to be said", func() bool {
-		return h.tt.HasText("Could not open Browser Tab: the browser does not answer")
+		return h.vpTT.HasText("Could not open Browser Tab: the browser does not answer")
 	})
-	if last.sawInput("close tab") {
+	if len(h.backend.closedTabIDs()) != closedBefore {
 		t.Error("the browser's last Browser Tab was closed though the browser opened no other")
 	}
-	h.click("Try Again")
+	h.vpClick("Try Again")
 	fails(&h.backend.tabErr, false)
-	h.settle("the browser again", func() bool { _, ok := h.tt.Find(closeTab1); return ok })
+	h.settle("the browser again", func() bool { _, ok := h.vpTT.Find(closeTabLabel); return ok })
 
-	// The blank one is shown, with the keyboard in the Address Bar,
-	// emptied, as a new Browser Tab's is; and the last one is closed,
-	// once: the browser lists the blank one alone.
-	h.click(closeTab1)
+	h.vpClick(closeTabLabel)
 	h.settle("the blank Browser Tab to be shown in the last one's place", func() bool {
 		opens := h.backend.opens()
-		return len(opens) == 3 && opens[2].tab == "link2" && last.sawInput("close tab") && !h.tt.HasText("Docs")
+		return len(opens) == 3 && opens[2].tab == "link2" && slices.Contains(h.backend.closedTabIDs(), "t2") && !h.vpTT.HasText("Docs")
 	})
 	if got := h.backend.linksOpened(); !slices.Equal(got, []string{"s1 " + blankAddress, "s1 " + blankAddress}) {
 		t.Errorf("the browser was asked for %q", got)
 	}
-	h.settle("the Address Bar to have the keyboard", func() bool { return !vp.toBar && vp.closing == nil })
+	h.settle("the Address Bar to have the keyboard", func() bool { return !vw.toBar && vw.closingTab == "" })
 	h.settle("a frame", func() bool { return true })
-	if active, _ := h.tt.TextInputActive(); !active || vp.address.Peek() != "" {
-		t.Errorf("in the last Browser Tab's place the Address Bar holds %q, and the window takes text: %v", vp.address.Peek(), active)
+	if active, _ := h.vpTT.TextInputActive(); !active || vw.address.Peek() != "" {
+		t.Errorf("in the last Browser Tab's place the Address Bar holds %q, and the window takes text: %v", vw.address.Peek(), active)
 	}
 	closes := 0
-	for _, input := range last.inputsSince(0) {
-		if input == "close tab" {
+	for _, id := range h.backend.closedTabIDs() {
+		if id == "t2" {
 			closes++
 		}
 	}
@@ -5131,15 +5331,13 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 	if closes != 1 || len(left) != 1 || left[0].ID != "link2" {
 		t.Errorf("the last Browser Tab was asked to close %d times, and the browser lists %+v", closes, left)
 	}
-	if _, ok := h.tt.Find(closeTab1); !ok || h.tt.HasText("Try Again") {
-		t.Errorf("with a blank Browser Tab in the last one's place the viewport shows %q", h.tt.Texts())
+	if _, ok := h.vpTT.Find(closeTabLabel); !ok || h.vpTT.HasText("Try Again") {
+		t.Errorf("with a blank Browser Tab in the last one's place the viewport shows %q", h.vpTT.Texts())
 	}
 }
 
-// New Browser Tab, after the Address Bar, opens a blank Browser Tab,
-// which is shown, with the keyboard in the Address Bar, emptied: what is
-// typed next is where the tab goes. The bar keeps the keyboard though
-// the strip of the Browser Tabs comes to stand over it.
+// New Browser Tab, after the Address Bar, opens a blank Browser Tab on the
+// persistent BrowserConn, with keyboard focus in the emptied Address Bar.
 func TestANewBrowserTabIsBlankAndAsksWhereToGo(t *testing.T) {
 	browser := browserPack(t)
 	cfg := gated("s1", "Research")
@@ -5151,53 +5349,49 @@ func TestANewBrowserTabIsBlankAndAsksWhereToGo(t *testing.T) {
 	h.d.view("s1").running = cfg
 	h.runs("s1")
 	h.ready("s1", browser)
-	vp := h.showBrowser(0)
-	h.settle("the first frame", func() bool { return vp.bitmap.Peek() != nil && vp.stream != nil && vp.address.Peek() == home.Address })
+	vw := h.showBrowser()
+	h.settle("the first frame", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil && vw.address.Peek() == home.Address })
 
-	// It stands after the Address Bar, in its row, with one Browser Tab
-	// too.
-	adder, ok1 := h.tt.Find(newTab1)
-	field, ok2 := h.tt.Find(address1)
+	adder, ok1 := h.vpTT.Find(newTabLabel)
+	field, ok2 := h.vpTT.Find(addressLabel)
 	if !ok1 || !ok2 || adder.X < field.X+field.W || adder.Y < field.Y-field.H || adder.Y > field.Y+field.H {
-		t.Fatalf("New Browser Tab is at %+v and the Address Bar at %+v: %q", adder, field, h.tt.Texts())
+		t.Fatalf("New Browser Tab is at %+v and the Address Bar at %+v: %q", adder, field, h.vpTT.Texts())
 	}
-	h.click(newTab1)
+	h.vpClick(newTabLabel)
 	h.settle("the blank Browser Tab to be shown", func() bool {
 		opens := h.backend.opens()
-		return len(opens) == 2 && opens[1].tab == "link1" && h.tt.HasText("Sign in")
+		return len(opens) == 2 && opens[1].tab == "link1" && h.vpTT.HasText("Sign in")
 	})
 	if got := h.backend.linksOpened(); !slices.Equal(got, []string{"s1 " + blankAddress}) {
 		t.Fatalf("the browser was asked for %q", got)
 	}
-	// What is typed now is the Address Bar's, in the place of what it
-	// held, and the new Browser Tab's stream is sent there.
-	h.settle("the Address Bar to have the keyboard", func() bool { return !vp.toBar })
+	h.settle("the Address Bar to have the keyboard", func() bool { return !vw.toBar })
 	h.settle("a frame", func() bool { return true })
-	if active, _ := h.tt.TextInputActive(); !active || vp.address.Peek() != "" {
-		t.Fatalf("with a new Browser Tab the Address Bar holds %q, and the window takes text: %v", vp.address.Peek(), active)
+	if active, _ := h.vpTT.TextInputActive(); !active || vw.address.Peek() != "" {
+		t.Fatalf("with a new Browser Tab the Address Bar holds %q, and the window takes text: %v", vw.address.Peek(), active)
 	}
-	h.tt.Type("example.org/docs")
-	h.tt.Key(0, ui.KeyEnter)
+	h.vpTT.Type("example.org/docs")
+	h.vpTT.Key(0, ui.KeyEnter)
 	blank := h.backend.opens()[1]
 	h.settle("the new Browser Tab to be sent where was typed", func() bool { return blank.sawInput("navigate https://example.org/docs") })
 	if first := h.backend.opens()[0]; first.sawInput("navigate https://example.org/docs") || first.sawInput("text example.org/docs") {
 		t.Errorf("the Browser Tab that was shown before got %q", first.inputsSince(0))
 	}
-	// Both are in the strip now, and the new one can be closed.
-	if _, ok := h.tt.Find(closeTab1); !ok {
-		t.Errorf("with two Browser Tabs the viewport shows %q", h.tt.Texts())
+	if _, ok := h.vpTT.Find(closeTabLabel); !ok {
+		t.Errorf("with two Browser Tabs the viewport shows %q", h.vpTT.Texts())
 	}
 }
 
-// The tests do not wait a second between two listings of the Browser
-// Tabs.
-func init() { tabsEvery, copiedFor = 5*time.Millisecond, 150*time.Millisecond }
+func init() {
+	activeFrameInterval = 0
+	inactiveFrameInterval = 0
+	resizeDebounce = 5 * time.Millisecond
+	copiedFor = 150 * time.Millisecond
+}
 
-// Over a browser's viewport stands the Address Bar, which holds the
-// address of the Browser Tab shown and sends that tab to what is typed
-// there; and over it, once the browser has more than one Browser Tab,
-// the strip that chooses which is shown. Each Browser Tab keeps its
-// place in the strip, and one that is closed gives way to another.
+// Over the standalone Viewport stands the Address Bar and, once the browser
+// has more than one Browser Tab, the event-driven tab strip. Each tab keeps
+// its place in the strip, and one that closes gives way to another.
 func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	browser := browserPack(t)
 	cfg := gated("s1", "Research")
@@ -5209,68 +5403,66 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 	h.d.view("s1").running = cfg
 	h.runs("s1")
 	h.ready("s1", browser)
-	vp := h.showBrowser(0)
-	const bar = address1
-	h.settle("the Address Bar to hold the address of the Browser Tab shown", func() bool { return vp.address.Peek() == home.Address })
-	field, ok1 := h.tt.Find(bar)
-	frames, ok2 := h.tt.Find(viewport1)
+	vw := h.showBrowser()
+	h.settle("the Address Bar to hold the address of the Browser Tab shown", func() bool { return vw.address.Peek() == home.Address && vw.bitmap.Peek() != nil })
+	field, ok1 := h.vpTT.Find(addressLabel)
+	frames, ok2 := h.vpTT.Find(viewportLabel)
 	if !ok1 || !ok2 || field.Y >= frames.Y || field.Y+field.H > frames.Y+1 {
-		t.Fatalf("the Address Bar is at %+v and the frames at %+v: %q", field, frames, h.tt.Texts())
+		t.Fatalf("the Address Bar is at %+v and the frames at %+v: %q", field, frames, h.vpTT.Texts())
 	}
-	// One Browser Tab needs no strip.
-	if h.tt.HasText("Example Domain") {
-		t.Errorf("with one Browser Tab the viewport shows a strip: %q", h.tt.Texts())
+	// One Browser Tab needs no strip, and no polling occurs while tabs are idle.
+	if h.vpTT.HasText("Example Domain") {
+		t.Errorf("with one Browser Tab the viewport shows a strip: %q", h.vpTT.Texts())
+	}
+	if len(h.backend.openedBrowsers()) != 1 || h.backend.timesListed() != 1 {
+		t.Fatalf("browsers=%d listed=%d, want 1 and 1 (event-driven, no polling)", len(h.backend.openedBrowsers()), h.backend.timesListed())
 	}
 	first := h.backend.opens()[0]
 	if first.tab != "t1" {
 		t.Fatalf("the first stream shows the Browser Tab %q", first.tab)
 	}
 
-	// An address typed there is sent to the Browser Tab shown, with its
-	// scheme; what is typed stays while it is typed, whatever the
-	// browser lists; and the keyboard is the frames' again afterwards.
-	h.replace(bar, "example.org/docs")
+	// Typing in the Address Bar is preserved across incoming Browser Tab updates.
+	h.vpReplace(addressLabel, "example.org/docs")
 	listed := h.backend.timesListed()
-	h.settle("the Browser Tabs to be listed while an address is typed", func() bool { return h.backend.timesListed() >= listed+2 })
-	if vp.address.Peek() != "example.org/docs" {
-		t.Fatalf("while it was typed the Address Bar came to hold %q", vp.address.Peek())
+	h.backend.browse(home)
+	h.settle("the Browser Tab update while typing", func() bool { return h.backend.timesListed() >= listed+1 })
+	if vw.address.Peek() != "example.org/docs" {
+		t.Fatalf("while it was typed the Address Bar came to hold %q", vw.address.Peek())
 	}
-	h.tt.Key(0, ui.KeyEnter)
+	h.vpTT.Key(0, ui.KeyEnter)
 	h.settle("the address to reach the stream", func() bool { return first.sawInput("navigate https://example.org/docs") })
-	h.tt.Type("typed in the page")
+	h.vpTT.Type("typed in the page")
 	h.settle("what is typed after an address was sent to reach the page", func() bool { return first.sawInput("text typed in the page") })
-	if vp.address.Peek() != "https://example.org/docs" {
-		t.Errorf("once sent, the Address Bar holds %q", vp.address.Peek())
+	if vw.address.Peek() != "https://example.org/docs" {
+		t.Errorf("once sent, the Address Bar holds %q", vw.address.Peek())
 	}
 
-	// The browser has two: the strip shows both, each by its own title,
-	// a long one cut, and the one shown is the one it was.
+	// Two tabs: strip shows both, truncating long titles, preserving slot order.
 	long := strings.Repeat("A very long title ", 4)
 	docs := viewport.BrowserTab{ID: "t2", Title: long, Address: "https://example.org/reference"}
 	home.Title, home.Address = "Docs", "https://example.org/docs"
-	// The browser lists the one last used first.
 	h.backend.browse(docs, home)
 	cut := string([]rune(long)[:tabTitle]) + "…"
-	h.settle("the strip of the Browser Tabs", func() bool { return h.tt.HasText("Docs") && h.tt.HasText(cut) })
-	if h.tt.HasText(long) {
-		t.Errorf("a long title is shown whole: %q", h.tt.Texts())
+	h.settle("the strip of the Browser Tabs", func() bool { return h.vpTT.HasText("Docs") && h.vpTT.HasText(cut) })
+	if h.vpTT.HasText(long) {
+		t.Errorf("a long title is shown whole: %q", h.vpTT.Texts())
 	}
-	one, _ := h.tt.Find("Docs")
-	two, _ := h.tt.Find(cut)
-	field, _ = h.tt.Find(bar)
+	one, _ := h.vpTT.Find("Docs")
+	two, _ := h.vpTT.Find(cut)
+	field, _ = h.vpTT.Find(addressLabel)
 	if one.X >= two.X || one.Y >= field.Y {
 		t.Errorf("the Browser Tab that was there first is at %+v, the new one at %+v and the Address Bar at %+v", one, two, field)
 	}
-	if len(h.backend.opens()) != 1 || vp.address.Peek() != "https://example.org/docs" {
-		t.Fatalf("a second Browser Tab in the browser opened %d streams, and the Address Bar holds %q", len(h.backend.opens()), vp.address.Peek())
+	if len(h.backend.opens()) != 1 || vw.address.Peek() != "https://example.org/docs" {
+		t.Fatalf("a second Browser Tab opened %d streams, and the Address Bar holds %q", len(h.backend.opens()), vw.address.Peek())
 	}
 
-	// The other is chosen: its stream is opened, the first one's closed,
-	// and the Address Bar holds its address.
-	h.click(cut)
+	// Choosing the second tab closes the first stream and fronts the second.
+	h.vpClick(cut)
 	h.settle("the stream of the Browser Tab that was chosen", func() bool {
 		opens := h.backend.opens()
-		return len(opens) == 2 && opens[1].tab == "t2" && vp.address.Peek() == docs.Address
+		return len(opens) == 2 && opens[1].tab == "t2" && vw.address.Peek() == docs.Address
 	})
 	select {
 	case <-first.closed:
@@ -5278,50 +5470,36 @@ func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
 		t.Error("the stream of the Browser Tab that is no longer shown stays open")
 	}
 	second := h.backend.opens()[1]
-	h.settle("frames of the Browser Tab that was chosen", func() bool { return second.timesAsked() >= 3 })
-	// The places in the strip are as they were, whatever the browser
-	// lists first.
-	h.backend.browse(home, docs)
+	h.settle("second tab fronted and streaming", func() bool { return second.sawInput("front") && second.timesAsked() >= 3 })
+	// Places in the strip stay stable even when the browser reorders them.
 	listed = h.backend.timesListed()
-	h.settle("the Browser Tabs to be listed again", func() bool { return h.backend.timesListed() >= listed+2 })
-	one, _ = h.tt.Find("Docs")
-	two, _ = h.tt.Find(cut)
+	h.backend.browse(home, docs)
+	h.settle("reordered snapshot delivered", func() bool { return h.backend.timesListed() >= listed+1 })
+	one, _ = h.vpTT.Find("Docs")
+	two, _ = h.vpTT.Find(cut)
 	if one.X >= two.X {
 		t.Errorf("the Browser Tabs changed places: %+v and %+v", one, two)
 	}
-
-	// Out of sight, nothing is listed.
-	h.click("Setup")
-	h.settle("the Setup", func() bool { return h.tt.HasText("Interfaces") })
-	time.Sleep(50 * time.Millisecond)
-	listed = h.backend.timesListed()
-	for i := 0; i < 20; i++ {
-		h.settle("a frame", func() bool { return true })
-		time.Sleep(5 * time.Millisecond)
+	// Still the exact same single persistent BrowserConn!
+	if len(h.backend.openedBrowsers()) != 1 {
+		t.Errorf("expected 1 persistent browser connection, got %d", len(h.backend.openedBrowsers()))
 	}
-	if after := h.backend.timesListed(); after > listed+1 {
-		t.Errorf("a hidden viewport listed its Browser Tabs %d more times", after-listed)
-	}
-	h.click("Setup")
-	h.settle("the Browser Tabs to be listed once the viewport shows again", func() bool { return h.backend.timesListed() >= listed+3 })
 
-	// The Browser Tab shown is closed in the browser, and its stream
-	// ends: the other is shown, and nothing is said of an error.
+	// Active tab closes in browser: falls back to remaining tab with no error.
 	h.backend.browse(home)
 	second.Close()
 	h.settle("the stream of the Browser Tab that is left", func() bool {
 		opens := h.backend.opens()
-		return len(opens) == 3 && opens[2].tab == "t1" && vp.address.Peek() == home.Address
+		return len(opens) == 3 && opens[2].tab == "t1" && vw.address.Peek() == home.Address
 	})
-	if h.tt.HasText("Try Again") || h.tt.HasText(cut) || h.tt.HasText("Docs") {
-		t.Errorf("with one Browser Tab left the viewport shows %q", h.tt.Texts())
+	if h.vpTT.HasText("Try Again") || h.vpTT.HasText(cut) || h.vpTT.HasText("Docs") {
+		t.Errorf("with one Browser Tab left the viewport shows %q", h.vpTT.Texts())
 	}
 
-	// The last one's stream ends too: that is said, and trying again
-	// opens the browser's first.
+	// Last tab's stream ends: reports error, Try Again reopens the browser's first tab.
 	h.backend.opens()[2].Close()
-	h.settle("the end of the stream to be said", func() bool { return h.tt.HasText("Try Again") && h.tt.HasText("Viewport Stream ended: closed") })
-	h.click("Try Again")
+	h.settle("the end of the stream to be said", func() bool { return h.vpTT.HasText("Try Again") && h.vpTT.HasText("Viewport Stream ended: closed") })
+	h.vpClick("Try Again")
 	h.settle("a stream of the browser's first Browser Tab", func() bool {
 		opens := h.backend.opens()
 		return len(opens) == 4 && opens[3].tab == "t1"

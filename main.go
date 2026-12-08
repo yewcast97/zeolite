@@ -168,8 +168,8 @@ func (q *updateQueue) flush() {
 	}
 }
 
-// windowOptions are the options of the app's one window. Its look is the
-// dashboard's: dark, with the window's controls set in the header the
+// windowOptions are the options of the app's main dashboard window. Its look
+// is the dashboard's: dark, with the window's controls set in the header the
 // dashboard draws, and the palette's background until the first frame.
 func windowOptions(content mygo.Content) mygo.WindowOptions {
 	return mygo.WindowOptions{
@@ -179,6 +179,23 @@ func windowOptions(content mygo.Content) mygo.WindowOptions {
 		MinWidth:        dashboard.MinWindowWidth,
 		MinHeight:       dashboard.MinWindowHeight,
 		StateKey:        "dashboard",
+		TitleBarStyle:   mygo.TitleBarHiddenInset,
+		BackgroundColor: palette.Background,
+		Content:         content,
+	}
+}
+
+// viewportWindowOptions are the options of the app's single standalone
+// Viewport window. Closing it destroys the window and stops its streams
+// while leaving the sandbox's Browser Tabs open.
+func viewportWindowOptions(title string, content mygo.Content) mygo.WindowOptions {
+	return mygo.WindowOptions{
+		Title:           title,
+		Width:           dashboard.DefaultViewportWidth,
+		Height:          dashboard.DefaultViewportHeight,
+		MinWidth:        dashboard.MinViewportWidth,
+		MinHeight:       dashboard.MinViewportHeight,
+		StateKey:        "browser",
 		TitleBarStyle:   mygo.TitleBarHiddenInset,
 		BackgroundColor: palette.Background,
 		Content:         content,
@@ -337,8 +354,13 @@ func main() {
 		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { closer.quitting = true })
 		mygo.App.OnQuitCanceled(func() { closer.quitting = false })
 		w.OnClose(closer.closing)
+		board.SetViewportOpener(func(title string, view func(), onClosed func()) dashboard.ViewportWindow {
+			vw := mygo.NewWindow(viewportWindowOptions(title, ui.View(view)))
+			vw.OnClosed(onClosed)
+			return vw
+		})
 		mygo.App.OnActivate(func(hasVisibleWindows bool) {
-			if !hasVisibleWindows {
+			if !hasVisibleWindows || !w.IsVisible() {
 				w.Show()
 			}
 		})

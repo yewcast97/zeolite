@@ -4,6 +4,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -45,22 +46,18 @@ type sandboxView struct {
 	errs  []sandbox.FieldError
 	saved bool
 
-	// The Sandbox Terminal: the Panes. browsers are the browsers of the
-	// sandbox's packs that a Pane showed since the sandbox started, by
-	// their packs' names.
-	browsers map[string]*browser
+	// The Sandbox Terminal: the Panes.
 	// sessions are the sandbox's Terminal Sessions, in the order they
 	// were opened. root is the page's one part while the sandbox runs: a
 	// Pane, or what a Pane was divided into. panes are its Panes in the
 	// order they stand, listed again whenever the parts change: one while
 	// the sandbox runs, and up to sixteen. paneSeq numbers the Panes as
 	// they are made, and partSeq the parts that are divided.
-	sessions    []*session
-	root        *part
-	panes       []*pane
-	paneSeq     int
-	partSeq     int
-	viewportSeq int
+	sessions []*session
+	root     *part
+	panes    []*pane
+	paneSeq  int
+	partSeq  int
 	// keyboard is the Pane the keyboard was in when the Panes were last
 	// built, nil where it was in none.
 	keyboard *pane
@@ -85,7 +82,6 @@ func newSandboxView(d *Dashboard, cfg sandbox.Config) *sandboxView {
 		running:   cfg,
 		seenExits: map[string][]string{},
 		draft:     newDraft(cfg, d.backend.Packs()),
-		browsers:  map[string]*browser{},
 		treeRev:   ui.NewSignal[uint64](0),
 	}
 }
@@ -176,17 +172,24 @@ func (v *sandboxView) see() bool {
 	return changed
 }
 
+// streamPack returns the sandbox's first enabled pack with a CDP Viewport
+// Stream, if any.
+func (v *sandboxView) streamPack() (pack.Manifest, bool) {
+	for _, m := range v.streamPacks() {
+		if m.ViewportStream.Type == pack.StreamCDP {
+			return m, true
+		}
+	}
+	return pack.Manifest{}, false
+}
+
 // closeLive ends what the sandbox's workstation was showing, as when it
-// stops: its Viewport Streams and its Terminal Sessions, with their
-// Panes.
+// stops: its Terminal Sessions with their Panes, and the standalone
+// Viewport window when it was running this sandbox's browser.
 func (v *sandboxView) closeLive() {
-	for _, p := range v.panes {
-		p.leaveViewport()
+	if v.d.viewport != nil && v.d.viewport.sandboxID == v.id && v.d.viewport.wasRunning {
+		v.d.closeViewportWindow()
 	}
-	for _, b := range v.browsers {
-		b.close()
-	}
-	v.browsers = map[string]*browser{}
 	v.closeSessions()
 	v.showCalls = false
 	v.ended = false
@@ -235,6 +238,37 @@ func (v *sandboxView) view() {
 					v.showCalls = !v.showCalls
 					d.touch()
 				})
+			})
+			// The standalone Viewport control: one per running sandbox with a
+			// browser pack, in the Header.
+			ui.DynamicOn(func() string {
+				d.rev.Get()
+				if !running(v.status.State) {
+					return ""
+				}
+				if m, ok := v.streamPack(); ok {
+					return m.Name
+				}
+				return ""
+			}, func(packName string) {
+				if packName == "" {
+					return
+				}
+				m, ok := v.streamPack()
+				if !ok || m.Name != packName {
+					return
+				}
+				dimmableToggle("show-"+m.Name, glyphViewport, showLabel(m),
+					func() string { return showLabel(m) },
+					func() string {
+						d.rev.Get()
+						return v.cannotShowBrowser(m)
+					},
+					func() bool {
+						d.rev.Get()
+						return d.viewportShowing(v.id)
+					},
+				).OnClick(func() { d.openViewport(v.id, "") })
 			})
 			ui.Show(func() bool { d.rev.Get(); return !v.live() },
 				func() {
@@ -296,6 +330,44 @@ func toggle(key string, g glyph, label string, on func() bool) ui.Element {
 			return s.Attr{}
 		}),
 	).Label(label).Tooltip(label)
+	b.Draw(func(p *ui.Painter, r ui.Rect) {
+		color := t.Text
+		if active {
+			color = t.Accent
+		}
+		g.paint(color, glyphCell)(p, r)
+	})
+	ui.Watch(on, func(now, _ bool) {
+		active = now
+		b.Repaint()
+	})
+	return b
+}
+
+// dimmableToggle is a Header control that highlights in the accent color
+// while active (such as the open Viewport window) and explains in its
+// tooltip when disabled.
+func dimmableToggle(key string, g glyph, label string, tip, why func() string, on func() bool) ui.Element {
+	t := ui.Current().Theme()
+	active := false
+	b := ui.ButtonBase().Key(key).Style(
+		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
+		s.Radius(t.Radius),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+		s.Disabled(s.Background(s.Transparent)),
+		s.Dynamic(func() s.Attr {
+			if on() {
+				return s.Background(t.SurfacePressed)
+			}
+			return s.Attr{}
+		}),
+	).Label(label).Tooltip(func() string {
+		if w := why(); w != "" {
+			return w
+		}
+		return tip()
+	}).Disabled(func() bool { return why() != "" })
 	b.Draw(func(p *ui.Painter, r ui.Rect) {
 		color := t.Text
 		if active {

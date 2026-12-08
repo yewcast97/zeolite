@@ -130,16 +130,56 @@ func registerSession(id string, pid int) (file string, hungUp bool, err error) {
 // user types there.
 var shellArgv = []string{"-bash"}
 
+// enterSessionDir changes the working directory to the live leader shell's
+// current directory when from names an open recorded session. Missing,
+// invalid, or PID-reused sessions leave the current directory unchanged.
+func enterSessionDir(from string) bool {
+	if from == "" {
+		return false
+	}
+	file, err := sessionFile(from)
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return false
+	}
+	rec, ok := parseSessionRecord(data)
+	if !ok || leaderReused(rec) {
+		return false
+	}
+	return os.Chdir(filepath.Join(procDir, strconv.Itoa(rec.pid), "cwd")) == nil
+}
+
+// withoutEnv returns a copy of env with entries named key removed.
+func withoutEnv(env []string, key string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, prefix) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 // shell records this process as the session's and becomes its login
-// shell, keeping its process ID. With a TTY exec that process leads a
-// session of its own, which is how hangup finds everything started from
-// it.
-func shell(id string) error {
+// shell, keeping its process ID. When from names an open session, the
+// shell starts in that session's working directory (or stays in its
+// initial directory if unavailable). With a TTY exec that process leads
+// a session of its own, which is how hangup finds everything started
+// from it.
+func shell(id, from string) error {
 	file, hungUp, err := registerSession(id, os.Getpid())
 	if err != nil || hungUp {
 		return err
 	}
-	err = syscall.Exec("/bin/bash", shellArgv, os.Environ())
+	env := os.Environ()
+	if enterSessionDir(from) {
+		env = withoutEnv(env, "PWD")
+	}
+	err = syscall.Exec("/bin/bash", shellArgv, env)
 	os.Remove(file)
 	return err
 }

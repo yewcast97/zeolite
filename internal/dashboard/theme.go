@@ -47,24 +47,26 @@ const (
 	windowControlsSpan = 54
 )
 
-// The least the window is, and the least a Pane is.
+// The least the windows are, and the least a Pane is.
 const (
-	// MinWindowWidth and MinWindowHeight are the smallest the window is
-	// made, whatever its page shows.
+	// MinWindowWidth and MinWindowHeight are the smallest the dashboard
+	// window is made, whatever its page shows.
 	MinWindowWidth  = 900
 	MinWindowHeight = 600
-	// viewportMinWidth and viewportMinHeight are the least a Pane that
-	// shows a Viewport takes, its strip included: no divider is dragged,
-	// and the window is not made smaller, so as to leave it less. paneMin
-	// is the least any other Pane takes, either way: what a divider
+	// DefaultViewportWidth and DefaultViewportHeight are the initial size
+	// of the standalone Viewport window, and MinViewportWidth and
+	// MinViewportHeight its smallest.
+	DefaultViewportWidth  = 1280
+	DefaultViewportHeight = 800
+	MinViewportWidth      = 640
+	MinViewportHeight     = 480
+	// paneMin is the least a Pane takes, either way: what a divider
 	// leaves either side of itself.
-	viewportMinWidth  = 480
-	viewportMinHeight = 340
-	paneMin           = 40
+	paneMin = 40
 )
 
 // memoryFull is how many hundredths of its memory a sandbox has in use
-// when no Pane of it is made to show a browser any more.
+// when its browser's Viewport is not opened any more.
 const memoryFull = 85
 
 // The measures of glyphs.

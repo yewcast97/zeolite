@@ -25,6 +25,28 @@ func TestWindowHidesItsTitleBar(t *testing.T) {
 	}
 }
 
+func TestViewportWindowOptions(t *testing.T) {
+	opts := viewportWindowOptions("Research — Web Test Browser", nil)
+	if opts.Title != "Research — Web Test Browser" {
+		t.Errorf("title = %q, want %q", opts.Title, "Research — Web Test Browser")
+	}
+	if opts.Width != dashboard.DefaultViewportWidth || opts.Height != dashboard.DefaultViewportHeight {
+		t.Errorf("size = %d × %d, want %d × %d", opts.Width, opts.Height, dashboard.DefaultViewportWidth, dashboard.DefaultViewportHeight)
+	}
+	if opts.MinWidth != dashboard.MinViewportWidth || opts.MinHeight != dashboard.MinViewportHeight {
+		t.Errorf("min size = %d × %d, want %d × %d", opts.MinWidth, opts.MinHeight, dashboard.MinViewportWidth, dashboard.MinViewportHeight)
+	}
+	if opts.StateKey != "browser" {
+		t.Errorf("state key = %q, want %q", opts.StateKey, "browser")
+	}
+	if opts.TitleBarStyle != mygo.TitleBarHiddenInset {
+		t.Errorf("title bar style = %q, want hidden inset", opts.TitleBarStyle)
+	}
+	if opts.BackgroundColor != palette.Background {
+		t.Errorf("background = %q, want %q", opts.BackgroundColor, palette.Background)
+	}
+}
+
 // fakeWindow is a window of a size, which records what it is told.
 type fakeWindow struct {
 	width, height       int
