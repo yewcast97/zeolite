@@ -70,10 +70,14 @@ func hostToolWords(notice sandbox.HostToolsNotice) string {
 			fmt.Sprintf("%d where you do not say, %d at most.", sandbox.HostToolDefaultSeconds, sandbox.HostToolMaxSeconds),
 		fmt.Sprintf("It answers with the start of what the program printed, %d KiB of each stream. Send long output to a file.", sandbox.HostToolMaxOutput>>10),
 		"Of your files the program sees " + shared + " and nothing else. The Mac has that folder under another path, which is where the program starts: " +
-			"name files from there, put there what the program needs, and find there what it made. It has a home and a temporary folder of its own, which you do not see.",
+			"name files from there, put there what the program needs, and find there what it made. " +
+			"On the Mac it also has its own `$HOME`, `$TMPDIR` and `$XDG_CACHE_HOME`, which you do not see directly: " +
+			"they persist across `run` calls, and programs and libraries can be written and run there too. " +
+			"Keep macOS-only environments (such as a macOS Python `venv`) under `$HOME` so they stay separate from " + shared + ", " +
+			"and copy data or presets a macOS program looks for under `~/Library` from " + shared + " into `$HOME/Library`.",
 		"It reads what is installed on the Mac: Homebrew under /opt/homebrew, the system's tools and its compilers, " + hostToolApplications(notice.Applications) + " " +
 			"It has no network, no other file of the Mac and no window: have a program write pictures, and look at those.",
-		"What is not installed on the Mac, fetch yourself, built for macOS, into " + shared + ": a program runs from there. It cannot fetch anything itself.",
+		"What is not installed on the Mac, fetch yourself, built for macOS, into " + shared + ": a program runs from there, or after copying it into `$HOME`. It cannot fetch anything itself.",
 		gpu,
 		name,
 	}, "\n\n")

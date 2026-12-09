@@ -368,6 +368,7 @@ func TestTheServerTellsAnAgentOfHostTools(t *testing.T) {
 		"Run a program on a Mac, in a restricted macOS environment", `["bash", "-c", "..."]`, "named from /workspace/shared",
 		"600 where you do not say, 3600 at most", "256 KiB of each stream", "It has no network",
 		"Of your files the program sees /workspace/shared and nothing else", "no other file of the Mac",
+		"its own `$HOME`, `$TMPDIR` and `$XDG_CACHE_HOME`", "persist across `run` calls", "into `$HOME/Library`",
 		"fetch yourself, built for macOS, into /workspace/shared",
 		"The Mac's GPU is not given", "The Mac's name is not given",
 		"Homebrew under /opt/homebrew, the system's tools and its compilers, and nothing of /Applications: ask your user for an application you need.",
