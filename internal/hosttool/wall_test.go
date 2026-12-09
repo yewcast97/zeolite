@@ -3,12 +3,15 @@ package hosttool
 import (
 	"context"
 	"fmt"
+	"image/color"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 
@@ -58,14 +61,31 @@ func TestTheWallAsItIsWritten(t *testing.T) {
 		t.Errorf("the Wall begins %q, %q", base[0], base[1])
 	}
 	all := append(append(append([]string{}, base...), gpu...), name...)
+	const scratchUnixSocketRule = `(allow network-bind network-outbound (subpath (param "SCRATCH")))`
+	scratchUnixRules := 0
 	for _, rule := range all {
 		if !strings.HasPrefix(rule, "(allow ") {
 			continue
 		}
-		for _, never := range []string{"(allow default", "network", "trustd", "opendirectoryd", "notification_center", "pasteboard", "windowserver", "coreservicesd", "securityd", "launchservicesd", "appleevent", "nvram", "system-socket", "(subpath \"/\")", "(subpath \"/Users\")", "(subpath \"/Volumes\")", "(subpath \"/private\")", "(subpath \"/Applications\")", "ipc-sysv", "necp"} {
+		if strings.Contains(rule, "network") {
+			if rule == scratchUnixSocketRule {
+				scratchUnixRules++
+			} else {
+				t.Errorf("the Wall allows network beyond Scratch Unix sockets: %s", rule)
+			}
+		}
+		for _, never := range []string{"(allow default", "trustd", "opendirectoryd", "notification_center", "pasteboard", "windowserver", "coreservicesd", "securityd", "launchservicesd", "appleevent", "nvram", "system-socket", "(subpath \"/\")", "(subpath \"/Users\")", "(subpath \"/Volumes\")", "(subpath \"/private\")", "(subpath \"/Applications\")", "ipc-sysv", "necp"} {
 			if strings.Contains(rule, never) {
 				t.Errorf("the Wall allows %s: %s", never, rule)
 			}
+		}
+	}
+	if scratchUnixRules != 1 {
+		t.Errorf("%d rules allow Scratch Unix sockets, want 1", scratchUnixRules)
+	}
+	for _, rule := range append(append([]string{}, gpu...), name...) {
+		if strings.HasPrefix(rule, "(allow ") && strings.Contains(rule, "network") {
+			t.Errorf("gpu/macname adds a network rule: %s", rule)
 		}
 	}
 
@@ -412,6 +432,223 @@ func TestAHostToolComputesOnTheGPU(t *testing.T) {
 	}
 	if result := probe(gpu, "--include", filepath.Join(w.shared, "mine.h")); !strings.Contains(result.Stdout, "MINE") {
 		t.Errorf("the compiler, asked to include a file of the Shared Folder: %+v", result)
+	}
+	if result := probe(gpu, "--layer"); result.ExitCode != 0 || !strings.Contains(result.Stdout, "LAYER OK") {
+		t.Errorf("detached CAMetalLayer render under the Wall: %+v", result)
+	}
+}
+
+// Xcode's xcodebuild (when Xcode.app is an Allowed Application with MacName)
+// and the official .NET SDK under /usr/local/share/dotnet run under the Wall
+// when installed on this Mac.
+func TestXcodebuildAndDotnetUnderTheWall(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs installed toolchains")
+	}
+	w := newWalled(t)
+	checked := false
+	if _, err := os.Stat("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"); err == nil {
+		checked = true
+		xcode := w.settings
+		xcode.MacName = true
+		xcode.Applications = []string{"Xcode.app"}
+		if got := w.run(xcode, sandbox.HostToolRequest{Argv: []string{"xcodebuild", "-version"}, Seconds: 60}); got.ExitCode != 0 || !strings.Contains(got.Stdout, "Xcode") {
+			t.Errorf("xcodebuild -version under the Wall: %+v", got)
+		}
+		if got := w.run(xcode, sandbox.HostToolRequest{Argv: []string{"xcodebuild", "-showsdks"}, Seconds: 60}); got.ExitCode != 0 || !strings.Contains(got.Stdout, "iphoneos") {
+			t.Errorf("xcodebuild -showsdks under the Wall: %+v", got)
+		}
+		// Without Xcode.app in Allowed Applications, xcodebuild cannot run.
+		noXcode := w.settings
+		noXcode.MacName = true
+		if got := w.run(noXcode, sandbox.HostToolRequest{Argv: []string{"/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild", "-version"}, Seconds: 60}); got.ExitCode == 0 {
+			t.Errorf("xcodebuild ran without Xcode.app as an Allowed Application: %+v", got)
+		}
+	}
+	if _, err := os.Stat("/usr/local/share/dotnet/dotnet"); err == nil {
+		checked = true
+		if got := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/usr/local/share/dotnet/dotnet", "--version"}, Seconds: 60}); got.ExitCode != 0 || strings.TrimSpace(got.Stdout) == "" {
+			t.Errorf("dotnet --version under the Wall: %+v", got)
+		}
+	}
+	if !checked {
+		t.Skip("neither Xcode.app nor /usr/local/share/dotnet is installed on this Mac")
+	}
+}
+
+// A binary signed with Hardened Runtime drops DYLD_INSERT_LIBRARIES so it
+// lacks the GPU Shim and cannot use Metal binary archives under the Wall.
+// Re-signing a copy locally ad-hoc inside the Wall removes Hardened Runtime
+// so the GPU Shim loads and binary archives succeed.
+func TestLocalAdHocCodesignEnablesTheGPUShim(t *testing.T) {
+	w := newWalled(t)
+	w.metalProbe()
+	gpu := w.settings
+	gpu.GPU = true
+	if res := w.run(gpu, sandbox.HostToolRequest{Argv: []string{"./metalprobe"}, Seconds: 120}); strings.Contains(res.Stdout, "NO DEVICE") {
+		t.Skip("this Mac has no Metal device")
+	}
+	src, err := os.ReadFile(filepath.Join(w.shared, "metalprobe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hardened := filepath.Join(w.shared, "hardened")
+	if err := os.WriteFile(hardened, src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("/usr/bin/codesign", "--force", "--sign", "-", "--options", "runtime", "--timestamp=none", hardened).CombinedOutput(); err != nil {
+		t.Fatalf("signing hardened control binary: %v\n%s", err, out)
+	}
+	before := w.run(gpu, sandbox.HostToolRequest{Argv: []string{"./hardened", "--archive"}, Seconds: 120})
+	if before.ExitCode == 0 && strings.Contains(before.Stdout, "archive filled") {
+		t.Fatalf("expected Hardened Runtime binary to drop the GPU Shim and fail binary archive creation: %+v", before)
+	}
+	resign := w.run(gpu, sandbox.HostToolRequest{Argv: []string{"/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", "hardened"}, Seconds: 60})
+	if resign.ExitCode != 0 {
+		t.Fatalf("ad-hoc codesign inside the Wall: %+v", resign)
+	}
+	archive := filepath.Join(w.shared, "resigned.archive")
+	after := w.run(gpu, sandbox.HostToolRequest{Argv: []string{"./hardened", "--archive", "--save", archive}, Seconds: 120})
+	if after.ExitCode != 0 || !strings.Contains(after.Stdout, "archive filled") || !strings.Contains(after.Stdout, "GPU OK") || !strings.Contains(after.Stdout, "archive saved") {
+		t.Errorf("re-signed binary archive with the GPU: %+v", after)
+	}
+}
+
+// GodotHeadlessGPU.app renders a 3D Forward+ scene offscreen on Apple
+// Silicon's native Metal GPU under the Host Tool Wall without WindowServer,
+// caches compiled shaders in Host Tool Scratch via the GPU Shim, and falls
+// back gracefully to the dummy renderer when the GPU switch is off.
+func TestGodotHeadlessMetalRendersOnTheGPU(t *testing.T) {
+	if testing.Short() {
+		t.Skip("renders a Godot 3D scene on Metal")
+	}
+	const godotBin = "/Applications/GodotHeadlessGPU.app/Contents/MacOS/Godot"
+	if _, err := os.Stat(godotBin); err != nil {
+		t.Skip("this Mac has no /Applications/GodotHeadlessGPU.app")
+	}
+	w := newWalled(t)
+	files := map[string]string{
+		"project.godot": `config_version=5
+
+[application]
+
+config/name="WallMetalProbe"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.7", "Forward Plus")
+
+[display]
+
+window/size/viewport_width=320
+window/size/viewport_height=240
+`,
+		"main.tscn": `[gd_scene load_steps=4 format=3]
+
+[sub_resource type="Environment" id="Environment_1"]
+background_mode = 1
+background_color = Color(0.05, 0.1, 0.25, 1)
+ambient_light_source = 2
+ambient_light_color = Color(1, 1, 1, 1)
+ambient_light_energy = 0.6
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_1"]
+albedo_color = Color(0.95, 0.35, 0.1, 1)
+
+[sub_resource type="BoxMesh" id="BoxMesh_1"]
+material = SubResource("StandardMaterial3D_1")
+size = Vector3(1.8, 1.8, 1.8)
+
+[node name="Main" type="Node3D"]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_1")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.866025, -0.25, 0.433013, 0, 0.866025, 0.5, -0.5, -0.433013, 0.75, 0, 3, 3)
+light_energy = 1.5
+
+[node name="Camera3D" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 3)
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="."]
+mesh = SubResource("BoxMesh_1")
+`,
+		"probe.gd": `extends SceneTree
+
+func _init():
+	var main_rd = RenderingServer.get_rendering_device()
+	print("RD_MAIN:" + (main_rd.get_device_name() if main_rd else "NONE"))
+	var local_rd = RenderingServer.create_local_rendering_device()
+	print("RD_LOCAL:" + (local_rd.get_device_name() if local_rd else "NONE"))
+	if local_rd:
+		local_rd.free()
+	quit()
+`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(w.shared, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Without GPU: graceful fallback to dummy, no Metal device exposed.
+	noGPU := w.settings
+	noGPU.MacName = true
+	noGPU.Applications = []string{"GodotHeadlessGPU.app"}
+	if got := w.run(noGPU, sandbox.HostToolRequest{
+		Argv:    []string{godotBin, "--headless", "--path", ".", "--script", "probe.gd"},
+		Seconds: 120,
+	}); got.ExitCode != 0 || !strings.Contains(got.Stdout, "RD_MAIN:NONE") || !strings.Contains(got.Stdout, "RD_LOCAL:NONE") {
+		t.Errorf("GodotHeadlessGPU without GPU: %+v", got)
+	}
+
+	// With GPU: main and local RenderingDevice use Apple Silicon Metal.
+	withGPU := noGPU
+	withGPU.GPU = true
+	if got := w.run(withGPU, sandbox.HostToolRequest{
+		Argv:    []string{godotBin, "--headless", "--rendering-driver", "metal", "--path", ".", "--script", "probe.gd"},
+		Seconds: 120,
+	}); got.ExitCode != 0 || !strings.Contains(got.Stdout, "RD_MAIN:Apple") || !strings.Contains(got.Stdout, "RD_LOCAL:Apple") {
+		t.Fatalf("GodotHeadlessGPU device probe with GPU: %+v", got)
+	}
+
+	// Render 6 frames (> 3 drawable pool size) via --write-movie without WindowServer.
+	render := w.run(withGPU, sandbox.HostToolRequest{
+		Argv:    []string{godotBin, "--headless", "--rendering-driver", "metal", "--resolution", "320x240", "--path", ".", "--write-movie", "render.png", "--fixed-fps", "10", "--quit-after", "6"},
+		Seconds: 300,
+	})
+	if render.ExitCode != 0 {
+		t.Fatalf("GodotHeadlessGPU --write-movie under the Wall: %+v", render)
+	}
+	frames, err := filepath.Glob(filepath.Join(w.shared, "render*.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(frames)
+	if len(frames) < 5 {
+		t.Fatalf("expected at least 5 rendered PNG frames, got %v (stdout=%q stderr=%q)", frames, render.Stdout, render.Stderr)
+	}
+	f, err := os.Open(frames[len(frames)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	img, err := png.Decode(f)
+	if err != nil {
+		t.Fatalf("decoding %s: %v", frames[len(frames)-1], err)
+	}
+	if b := img.Bounds(); b.Dx() != 320 || b.Dy() != 240 {
+		t.Errorf("frame bounds = %v, want 320x240", b)
+	}
+	center := color.NRGBAModel.Convert(img.At(160, 120)).(color.NRGBA)
+	corner := color.NRGBAModel.Convert(img.At(8, 8)).(color.NRGBA)
+	if !(center.R > center.G && center.R > center.B && center.R > 150) {
+		t.Errorf("center pixel (3D orange box) = %+v, want bright warm orange/red", center)
+	}
+	if !(corner.B > corner.R) {
+		t.Errorf("corner pixel (dark blue sky) = %+v, want dark blue (B > R)", corner)
+	}
+	if entries, err := os.ReadDir(w.tools.scratchOf("s1").userCache); err != nil || len(entries) == 0 {
+		t.Errorf("Metal's shader cache is not in Host Tool Scratch: %v, %v", entries, err)
 	}
 }
 

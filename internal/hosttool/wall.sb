@@ -12,6 +12,7 @@
        (subpath "/usr/bin") (subpath "/bin") (subpath "/usr/libexec")
        (subpath "/opt/homebrew/bin") (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/libexec")
        (subpath "/Library/Developer/CommandLineTools")
+       (subpath "/usr/local/share/dotnet")
        (subpath (param "SHARED")) (subpath (param "SCRATCH")))
 (allow signal (target same-sandbox))
 ;; What a process may learn of another is not covered by "deny default":
@@ -27,6 +28,8 @@
        (subpath "/usr/bin") (subpath "/bin") (subpath "/usr/libexec")
        (subpath "/Library/Apple")
        (subpath "/Library/Developer/CommandLineTools")
+       (subpath "/Library/Developer/PrivateFrameworks")
+       (subpath "/usr/local/share/dotnet")
        (subpath "/opt/homebrew/bin") (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/libexec")
        (subpath "/opt/homebrew/lib") (subpath "/opt/homebrew/share") (subpath "/opt/homebrew/include") (subpath "/opt/homebrew/Frameworks")
        (subpath (param "SHARED")) (subpath (param "SCRATCH")))
@@ -36,6 +39,8 @@
        (literal "/private/etc/passwd") (literal "/private/etc/group")
        (literal "/private/etc/protocols") (literal "/private/etc/services")
        (literal "/private/etc/ssl/cert.pem") (literal "/private/etc/ssl/openssl.cnf")
+       (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
+       (subpath "/private/var/db/mds")
        (literal "/private/var/db/xcode_select_link")
        (literal "/private/var/select/sh"))
 ;; The names of the folders that lead to what may be read, and no
@@ -43,8 +48,10 @@
 (allow file-read-metadata file-test-existence
        (literal "/Applications")
        (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private")
-       (literal "/private/etc") (literal "/private/var") (literal "/private/tmp")
-       (literal "/usr") (literal "/Library") (literal "/Library/Developer") (literal "/opt") (literal "/opt/homebrew")
+       (literal "/private/etc") (literal "/private/var") (literal "/private/var/db") (literal "/private/tmp")
+       (literal "/usr") (literal "/usr/local") (literal "/usr/local/share")
+       (literal "/Library") (literal "/Library/Developer") (literal "/Library/Preferences")
+       (literal "/opt") (literal "/opt/homebrew")
        (path-ancestors (param "SHARED")) (path-ancestors (param "SCRATCH")))
 
 ;; --- Writing: the two folders -------------------------------------------
@@ -69,6 +76,10 @@
 ;; are this Mac's, not the tool's own: two tools that agree on a name can
 ;; signal each other through one.
 (allow ipc-posix-sem (ipc-posix-name-regex #"^/?mp-"))
+;; Local Unix domain sockets inside the Scratch, for build daemons and
+;; .NET runtime IPC: a path rule matches AF_UNIX alone, never IP, and
+;; the Scratch belongs to this sandbox alone.
+(allow network-bind network-outbound (subpath (param "SCRATCH")))
 
 ;; --- What the rules above let through, closed by name -------------------
 ;; Under /System are mounted this Mac's other volumes: its data, by

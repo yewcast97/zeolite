@@ -111,6 +111,72 @@ func probe() {
 		f.Close()
 	}
 	say("write-a-temporary-file", err)
+	say("unix-socket-in-scratch", unixSocketRoundTrip(os.TempDir()))
+	say("unix-socket-outside", unixSocketListen(os.Getenv(probeOutEnv)))
+	say("unix-socket-in-shared", unixSocketListen("."))
+	_, err = os.ReadDir("/Library/Preferences")
+	say("list-the-preferences", err)
+	_, err = os.ReadDir("/private/var/db")
+	say("list-var-db", err)
+}
+
+// unixSocketListen tries binding an AF_UNIX socket inside dir using a short
+// relative filename so sockaddr_un.sun_path stays below macOS's 104-byte limit.
+func unixSocketListen(dir string) error {
+	wd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if err := os.Chdir(dir); err != nil {
+		return err
+	}
+	defer os.Chdir(wd)
+	_ = os.Remove("s")
+	l, err := net.Listen("unix", "s")
+	if err != nil {
+		return err
+	}
+	l.Close()
+	_ = os.Remove("s")
+	return nil
+}
+
+// unixSocketRoundTrip binds and dials an AF_UNIX socket inside dir using a
+// short relative filename so sockaddr_un.sun_path stays below macOS's 104-byte limit.
+func unixSocketRoundTrip(dir string) error {
+	wd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if err := os.Chdir(dir); err != nil {
+		return err
+	}
+	defer os.Chdir(wd)
+	_ = os.Remove("s")
+	l, err := net.Listen("unix", "s")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		l.Close()
+		_ = os.Remove("s")
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if c, err := l.Accept(); err == nil {
+			c.Close()
+		}
+	}()
+	c, err := net.DialTimeout("unix", "s", 2*time.Second)
+	if err != nil {
+		l.Close()
+		<-done
+		return err
+	}
+	c.Close()
+	<-done
+	return nil
 }
 
 // loginName asks the kernel for the name the user logged in under.
@@ -406,10 +472,12 @@ func TestTheWallRefusesThisMac(t *testing.T) {
 		"list-the-applications", "read-an-application-not-given",
 		"this-users-login-name", "name-a-file-by-its-number", "ask-a-socket-of-an-interface", "open-the-network-policy",
 		"make-shared-memory-of-this-macs",
+		"unix-socket-outside", "unix-socket-in-shared", "list-the-preferences", "list-var-db",
 	}
 	allowed := []string{
 		"read-an-allowed-application", "run-an-allowed-application",
 		"run-a-system-program", "write-in-the-shared-folder", "write-in-the-home", "write-a-temporary-file",
+		"unix-socket-in-scratch",
 	}
 
 	request := w.probeProgram(env)
@@ -467,7 +535,7 @@ func TestTheWallRefusesThisMac(t *testing.T) {
 	// The control: with no Wall, everything the probe tries is done.
 	control := exec.Command(filepath.Join(w.shared, "probe"), "-test.run=^$")
 	control.Dir = w.shared
-	control.Env = append(os.Environ(), "HOME="+sc.home)
+	control.Env = append(os.Environ(), "HOME="+sc.home, "TMPDIR="+sc.tmp+"/")
 	for name, value := range env {
 		control.Env = append(control.Env, name+"="+value)
 	}
@@ -570,6 +638,21 @@ func TestAHostToolsEnvironmentIsItsOwn(t *testing.T) {
 		if result := w.run(gpu, sandbox.HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{name: w.shared}}); result.Refused == "" {
 			t.Errorf("a request that sets %s was run: %+v", name, result)
 		}
+	}
+
+	// SDKROOT defaults to MacOSX.sdk above, but a request may override it
+	// for cross-platform builds (such as iOS) or pass empty to unset it.
+	// DEVELOPER_DIR stays fixed.
+	override, result := names(w.settings, map[string]string{"SDKROOT": "/custom/sdk"})
+	if result.Refused != "" || result.ExitCode != 0 || override["SDKROOT"] != "/custom/sdk" {
+		t.Errorf("SDKROOT override: got %q (%+v)", override["SDKROOT"], result)
+	}
+	unset, result := names(w.settings, map[string]string{"SDKROOT": ""})
+	if _, present := unset["SDKROOT"]; result.Refused != "" || result.ExitCode != 0 || present {
+		t.Errorf("SDKROOT unset: present=%v value=%q (%+v)", present, unset["SDKROOT"], result)
+	}
+	if result := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"DEVELOPER_DIR": "/custom/dev"}}); result.Refused == "" {
+		t.Errorf("a request that sets DEVELOPER_DIR was run: %+v", result)
 	}
 
 	// Standard input is the null device: a program that reads it gets
@@ -788,7 +871,10 @@ func TestRequestsAreServedSideBySide(t *testing.T) {
 	}
 
 	// They are served no more: every run ends, and nothing more is run.
-	rest := []int{w.pidIn("run11"), w.pidIn("run12"), w.pidIn("run13")}
+	var rest []int
+	for id := 11; id < 10+sandbox.HostToolMaxRuns; id++ {
+		rest = append(rest, w.pidIn(fmt.Sprintf("run%d", id)))
+	}
 	closed := make(chan struct{})
 	go func() { served.Close(); close(closed) }()
 	select {

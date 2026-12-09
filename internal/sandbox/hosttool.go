@@ -29,13 +29,13 @@ const (
 	// for: less than the MCP wait configured for the agents whose
 	// registries take one.
 	HostToolDefaultSeconds = 600
-	HostToolMaxSeconds     = 1500
+	HostToolMaxSeconds     = 3600
 	// HostToolMaxOutput is how much of what a run printed, on each of
 	// its two streams, is sent back: the start of it. A tool that prints
 	// more writes it to a file in the Shared Folder.
 	HostToolMaxOutput = 256 << 10
 	// HostToolMaxRuns is how many of a sandbox's Host Tools run at once.
-	HostToolMaxRuns = 4
+	HostToolMaxRuns = 8
 )
 
 // HostToolRequest asks for one run of a Host Tool. It crosses from a
@@ -77,7 +77,7 @@ type HostToolResult struct {
 // and name the Shell Startup File to bash and to zsh.
 var hostToolFixedEnvironment = map[string]bool{
 	"HOME": true, "TMPDIR": true, "PATH": true, "XDG_CACHE_HOME": true, "TZ": true, "LANG": true,
-	"DEVELOPER_DIR": true, "SDKROOT": true, HostToolCacheEnv: true,
+	"DEVELOPER_DIR": true, HostToolCacheEnv: true,
 	"CYCLES_METAL_DISABLE_BINARY_ARCHIVES": true,
 	"BASH_ENV":                             true, "ZDOTDIR": true,
 }

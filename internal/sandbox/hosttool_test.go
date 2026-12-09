@@ -12,6 +12,8 @@ func TestAHostToolRequestIsChecked(t *testing.T) {
 		{Argv: []string{"ffmpeg", "-i", "in.mov", "out.mp4"}},
 		{Argv: []string{"/Applications/Blender.app/Contents/MacOS/Blender", "-b"}, Dir: "scenes/one", Seconds: HostToolMaxSeconds},
 		{Argv: []string{"go", "build", "./..."}, Env: map[string]string{"GOFLAGS": "-mod=mod", "CGO_ENABLED": "1"}},
+		{Argv: []string{"xcodebuild", "-sdk", "iphoneos"}, Env: map[string]string{"SDKROOT": "/custom/sdk"}},
+		{Argv: []string{"xcodebuild", "-sdk", "iphoneos"}, Env: map[string]string{"SDKROOT": ""}},
 		{Argv: []string{"ls"}, Dir: "a/./b"},
 	}
 	for _, r := range ok {
@@ -45,6 +47,7 @@ func TestAHostToolRequestIsChecked(t *testing.T) {
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"HOME": "/Users/someone"}}, "every run"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"TMPDIR": "/tmp"}}, "every run"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"PATH": "/x"}}, "every run"},
+		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"DEVELOPER_DIR": "/x"}}, "every run"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{HostToolCacheEnv: "/x"}}, "every run"},
 		{HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{"CYCLES_METAL_DISABLE_BINARY_ARCHIVES": "0"}}, "every run"},
 		// Nor is where bash and zsh find the Shell Startup File.

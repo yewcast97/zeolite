@@ -366,7 +366,7 @@ func TestTheServerTellsAnAgentOfHostTools(t *testing.T) {
 	instructions, description := described(sandbox.HostToolsNotice{})
 	for _, want := range []string{
 		"Run a program on a Mac, in a restricted macOS environment", `["bash", "-c", "..."]`, "named from /workspace/shared",
-		"600 where you do not say, 1500 at most", "256 KiB of each stream", "It has no network",
+		"600 where you do not say, 3600 at most", "256 KiB of each stream", "It has no network",
 		"Of your files the program sees /workspace/shared and nothing else", "no other file of the Mac",
 		"fetch yourself, built for macOS, into /workspace/shared",
 		"The Mac's GPU is not given", "The Mac's name is not given",

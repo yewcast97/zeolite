@@ -448,7 +448,7 @@ func (t *Tools) RemoveScratch(sandboxID string) error {
 // environment is what every Host Tool of a sandbox is given, and
 // nothing of the app's own: where its files go, which is its Scratch,
 // and where this Mac's programs are.
-func (t *Tools) environment(s Settings, sc scratch) []string {
+func (t *Tools) environment(s Settings, sc scratch, customSDKRoot bool) []string {
 	env := []string{
 		"PATH=" + t.path(s),
 		"HOME=" + sc.home,
@@ -461,7 +461,7 @@ func (t *Tools) environment(s Settings, sc scratch) []string {
 	if compilers.developerDir != "" {
 		env = append(env, "DEVELOPER_DIR="+compilers.developerDir)
 	}
-	if compilers.sdk != "" {
+	if compilers.sdk != "" && !customSDKRoot {
 		env = append(env, "SDKROOT="+compilers.sdk)
 	}
 	if s.GPU {
@@ -503,13 +503,17 @@ func (t *Tools) command(s Settings, sc scratch, shared string, r sandbox.HostToo
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	_, customSDKRoot := r.Env["SDKROOT"]
 	env := make([]string, 0, len(names)+12)
 	for _, name := range names {
+		if name == "SDKROOT" && r.Env[name] == "" {
+			continue
+		}
 		env = append(env, name+"="+r.Env[name])
 	}
 	// The app's fixed environment comes last so no request entry can
-	// override it.
-	cmd.Env = append(env, t.environment(s, sc)...)
+	// override it. SDKROOT is defaulted only when the request did not set it.
+	cmd.Env = append(env, t.environment(s, sc, customSDKRoot)...)
 	// No standard input: exec gives the null device. A process group of
 	// its own, so that the run's every process ends with it.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

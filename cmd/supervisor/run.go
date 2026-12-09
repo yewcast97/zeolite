@@ -21,7 +21,7 @@ const (
 	// mcpTimeout is how long an agent is told to wait for an MCP server,
 	// where its registry has a place to say so: one call can take
 	// minutes, where an agent would by itself give up after seconds.
-	mcpTimeout = 30 * time.Minute
+	mcpTimeout = 65 * time.Minute
 	// reportInterval is how often the workstation's status is reported.
 	reportInterval = 2 * time.Second
 	// restartDelay is how long a daemon that exited stays down.

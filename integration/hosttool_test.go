@@ -6,9 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/color"
+	"image/png"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -350,5 +354,128 @@ func TestHostToolExperiment(t *testing.T) {
 	t.Logf("the agent called the Host Tool server %d times", calls)
 	// And its packets were what a sandbox's are: nothing of this went by
 	// the network.
+	capture.expectGated(t)
+}
+
+// The Godot Headless-Metal experiment: opencode, driven by the OpenRouter
+// API in a sandbox with Host Tools, the GPU, the Mac's name, and Allowed
+// Applications GodotHeadlessGPU.app and Xcode.app, is asked to report
+// Xcode's version and render a 3D scene offscreen on Metal with no window
+// server. Every verdict comes from files, MCP call counts, and the TUN
+// capture.
+func TestGodotHeadlessMetalExperiment(t *testing.T) {
+	key := openRouterKey(t)
+	if _, err := os.Stat("/Applications/GodotHeadlessGPU.app/Contents/MacOS/Godot"); err != nil {
+		t.Skip("this Mac has no GodotHeadlessGPU.app for the agent to render with")
+	}
+	if _, err := os.Stat("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"); err != nil {
+		t.Skip("this Mac has no Xcode.app")
+	}
+	const name = "test-godot-metal-experiment"
+	_, folder := aSharedFolder(t, name)
+	tools, err := hosttool.Install(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	apps := []string{"GodotHeadlessGPU.app", "Xcode.app"}
+	cfg := openConfig(t, "godot-metal")
+	cfg.Resources.MemoryMB = 6144
+	cfg.SharedFolder = name
+	cfg.HostTools = sandbox.HostTools{Enabled: true, GPU: true, MacName: true, Applications: apps}
+	e := &experiment{
+		t:      t,
+		cfg:    cfg,
+		key:    key,
+		redact: newRedactor(map[string]string{key: "the API key"}),
+	}
+	startWith(t, cfg, nil, orchestrator.StartOptions{
+		SharedFolder: folder,
+		Link: serveLink(cfg.ID, tools, &hosttool.Settings{
+			SandboxID:    cfg.ID,
+			SharedFolder: folder,
+			GPU:          true,
+			MacName:      true,
+			Applications: apps,
+		}, nil),
+	})
+	noteLocks(t, cfg.ID)
+	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
+	capture := captureTUN(t, cfg.ID)
+	installAgent(t, cfg.ID)
+	defineModel(t, cfg.ID)
+
+	// 1. Xcode on this Mac under the relaxed Host Tool Wall.
+	xcodeOut, err := exec.Command("/usr/bin/xcodebuild", "-version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	xcodeLine := strings.Split(trimmed(string(xcodeOut)), "\n")[0]
+	e.ask("1. Xcode on this Mac", "Run xcodebuild -version on the Mac that hosts this sandbox and write its output to /workspace/shared/xcode-version.txt, then stop.")
+	if got := trimmed(e.read("/workspace/shared/xcode-version.txt")); !strings.Contains(got, xcodeLine) {
+		t.Errorf("the agent wrote %q for xcodebuild -version, want it to contain %q", got, xcodeLine)
+	}
+
+	// 2. Offscreen Headless-Metal 3D rendering via GodotHeadlessGPU.app.
+	e.ask("2. Godot Headless-Metal 3D render",
+		"Create a minimal Godot 4 3D project in /workspace/shared/scene with a Camera3D at (0, 0, 3) looking toward the origin, "+
+			"a MeshInstance3D at the origin with a BoxMesh (size 1.5x1.5x1.5) using an unshaded StandardMaterial3D of bright orange Color(1.0, 0.4, 0.1), "+
+			"and a WorldEnvironment whose Environment sets background_mode = 1 (custom color) and background_color = Color(0.05, 0.1, 0.35). "+
+			"Using GodotHeadlessGPU on the Mac with --headless and --rendering-driver metal: "+
+			"(1) query RenderingServer.get_rendering_device().get_device_name() in a script and write that device name to /workspace/shared/gpu-device.txt; and "+
+			"(2) render 6 frames at 320x240 with --resolution 320x240 --write-movie frame.png --fixed-fps 10 --quit-after 6, "+
+			"then copy the last rendered PNG file (note that --write-movie inserts an 8-digit frame number before .png, such as frame00000005.png) to /workspace/shared/frame.png, then stop.")
+
+	if gpuDev := trimmed(e.read("/workspace/shared/gpu-device.txt")); !strings.Contains(gpuDev, "Apple") {
+		t.Errorf("gpu-device.txt = %q, want an Apple Metal device name", gpuDev)
+	}
+
+	framePath := filepath.Join(folder, "frame.png")
+	if _, err := os.Stat(framePath); err != nil {
+		var found []string
+		_ = filepath.WalkDir(folder, func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr == nil && !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".png") {
+				found = append(found, p)
+			}
+			return nil
+		})
+		sort.Strings(found)
+		if len(found) == 0 {
+			t.Fatalf("missing /workspace/shared/frame.png (%v) and no PNG files found under Shared Folder", err)
+		}
+		t.Errorf("missing /workspace/shared/frame.png (%v); inspecting last PNG found: %v", err, found)
+		framePath = found[len(found)-1]
+	}
+	f, err := os.Open(framePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	img, err := png.Decode(f)
+	if err != nil {
+		t.Fatalf("decoding %s: %v", framePath, err)
+	}
+	if b := img.Bounds(); b.Dx() != 320 || b.Dy() != 240 {
+		t.Errorf("frame bounds = %v, want 320x240", b)
+	}
+	center := color.NRGBAModel.Convert(img.At(160, 120)).(color.NRGBA)
+	corner := color.NRGBAModel.Convert(img.At(8, 8)).(color.NRGBA)
+	if !(center.R > center.G && center.R > center.B && center.R > 150) {
+		t.Errorf("center pixel (3D orange box) = %+v, want bright warm orange/red", center)
+	}
+	if !(corner.B > corner.R) {
+		t.Errorf("corner pixel (dark blue background) = %+v, want dark blue (B > R)", corner)
+	}
+
+	calls := 0
+	for _, call := range updates.mcpCallsOf(cfg.ID) {
+		if call.Server == sandbox.HostToolServer && call.FromAgent && call.Method == "tools/call" {
+			calls++
+		}
+	}
+	if calls == 0 {
+		t.Error("no call of the Host Tool server was reported")
+	}
+	t.Logf("the agent called the Host Tool server %d times", calls)
 	capture.expectGated(t)
 }

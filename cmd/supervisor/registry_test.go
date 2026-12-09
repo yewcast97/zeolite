@@ -284,8 +284,8 @@ command = "/usr/local/bin/supervisor"
 	}
 	got := h.read("codex")
 	want := strings.Replace(theirs, "[mcp_servers.stale]\ncommand = \"/usr/local/bin/supervisor\"\nargs = [\"mcp-bridge\", \"stale\"]\ntool_timeout_sec = 1800\n\n", "", 1) +
-		"\n[mcp_servers.browser]\ncommand = \"/usr/local/bin/supervisor\"\nargs = [\"mcp-bridge\", \"browser\"]\ntool_timeout_sec = 1800\n" +
-		"\n[mcp_servers.macos]\ncommand = \"/usr/local/bin/supervisor\"\nargs = [\"mcp-bridge\", \"macos\"]\ntool_timeout_sec = 1800\n"
+		"\n[mcp_servers.browser]\ncommand = \"/usr/local/bin/supervisor\"\nargs = [\"mcp-bridge\", \"browser\"]\ntool_timeout_sec = 3900\n" +
+		"\n[mcp_servers.macos]\ncommand = \"/usr/local/bin/supervisor\"\nargs = [\"mcp-bridge\", \"macos\"]\ntool_timeout_sec = 3900\n"
 	if got != want {
 		t.Errorf("the registry is:\n%s\nwant:\n%s", got, want)
 	}
