@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -43,6 +44,33 @@ func TestBuiltinPacksAreValid(t *testing.T) {
 	}
 	if m.ViewportStream.Type != StreamCDP {
 		t.Errorf("its stream is %q", m.ViewportStream.Type)
+	}
+	audio, ok := named(r, "audio-production")
+	if !ok {
+		t.Fatalf("no audio-production among %d built-in packs", len(r.All()))
+	}
+	if audio.Title != "Audio Production" {
+		t.Errorf("audio-production title = %q, want %q", audio.Title, "Audio Production")
+	}
+	if audio.ViewportStream.Type != StreamNone {
+		t.Errorf("audio-production stream = %q, want %q", audio.ViewportStream.Type, StreamNone)
+	}
+	if audio.DaemonProcess != nil {
+		t.Errorf("audio-production unexpectedly defines a daemonProcess: %+v", audio.DaemonProcess)
+	}
+	if audio.MCPBridge != nil {
+		t.Errorf("audio-production unexpectedly defines an mcpBridge: %+v", audio.MCPBridge)
+	}
+	if got := audio.RuntimeLayer.Env["MPLBACKEND"]; got != "Agg" {
+		t.Errorf("audio-production MPLBACKEND = %q, want %q", got, "Agg")
+	}
+	for _, pkg := range []string{"ffmpeg", "fluidsynth", "fluid-soundfont-gm", "libsox-fmt-all", "lilypond", "python3-scipy", "rubberband-cli", "sox"} {
+		if !slices.Contains(audio.RuntimeLayer.Packages, pkg) {
+			t.Errorf("audio-production packages missing %q", pkg)
+		}
+	}
+	if len(audio.RuntimeLayer.Run) == 0 {
+		t.Error("audio-production has no runtimeLayer.run steps")
 	}
 }
 

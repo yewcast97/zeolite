@@ -1,0 +1,87 @@
+name: audio-production
+title: Audio Production
+description: Offline MIDI and SF2/SFZ synthesis, LilyPond score engraving, and command-line and Python audio processing (FluidSynth, sfizz, FFmpeg, SoX, Rubber Band, SciPy, music21, Pedalboard).
+
+runtimeLayer:
+  packages:
+    - abcmidi
+    - aubio-tools
+    - ffmpeg
+    - flac
+    - fluid-soundfont-gm
+    - fluid-soundfont-gs
+    - fluidsynth
+    - fontconfig
+    - fonts-dejavu-core
+    - fonts-liberation
+    - fonts-noto-cjk
+    - fonts-texgyre
+    - fonts-urw-base35
+    - lame
+    - libsox-fmt-all
+    - lilypond
+    - mediainfo
+    - opus-tools
+    - poppler-utils
+    - python3-matplotlib
+    - python3-mido
+    - python3-mutagen
+    - python3-numpy
+    - python3-pydub
+    - python3-scipy
+    - python3-soundfile
+    - rubberband-cli
+    - sox
+    - vorbis-tools
+  run:
+    # Build only the static offline SFZ renderer with libsndfile enabled so
+    # WAV, FLAC, and OGG samples render directly, then remove build-only packages.
+    - >-
+      set -eu;
+      apt-get update
+      && apt-get install -y --no-install-recommends cmake libsndfile1-dev pkg-config
+      && mkdir -p /tmp/sfizz
+      && curl -fsSL --retry 5 --connect-timeout 30 -o /tmp/sfizz/sfizz.tar.gz
+      https://github.com/sfztools/sfizz/releases/download/1.2.3/sfizz-1.2.3.tar.gz
+      && echo "a9339eac7620d7f0f6b44bdfe860680fab73e66efad4b5f15b21198dd9436822  /tmp/sfizz/sfizz.tar.gz" | sha256sum -c -
+      && tar -xzf /tmp/sfizz/sfizz.tar.gz -C /tmp/sfizz --strip-components=1
+      && cmake -S /tmp/sfizz -B /tmp/sfizz/build
+      -DCMAKE_BUILD_TYPE=Release
+      -DSFIZZ_JACK=OFF
+      -DSFIZZ_RENDER=ON
+      -DSFIZZ_SHARED=OFF
+      -DSFIZZ_TESTS=OFF
+      -DSFIZZ_BENCHMARKS=OFF
+      -DSFIZZ_USE_SNDFILE=ON
+      && cmake --build /tmp/sfizz/build --target sfizz_render -j"$(nproc)"
+      && install -m 0755 "$(find /tmp/sfizz/build -type f -name sfizz_render | head -n 1)" /usr/local/bin/sfizz_render
+      && apt-get purge -y --auto-remove cmake libsndfile1-dev pkg-config
+      && apt-get install -y --no-install-recommends libsndfile1
+      && rm -rf /var/lib/apt/lists/* /tmp/sfizz
+    # Constrain pip to the Debian-packaged NumPy, SciPy, and Matplotlib versions
+    # so pip neither re-downloads them nor breaks compiled extension ABIs.
+    - >-
+      set -eu;
+      python3 -c 'import matplotlib, numpy, scipy; open("/tmp/constraints.txt", "w").write(f"numpy=={numpy.__version__}\nscipy=={scipy.__version__}\nmatplotlib=={matplotlib.__version__}\n")'
+      && pip install --no-cache-dir --break-system-packages --timeout 120 --retries 5 -c /tmp/constraints.txt
+      midiutil music21 pedalboard pretty_midi pyfluidsynth pyloudnorm
+      && rm -f /tmp/constraints.txt
+    # Keep the default GM SoundFont link valid, pre-populate the font cache for
+    # the read-only root, and verify every command and Python import at build time.
+    - >-
+      set -eu;
+      test -r /usr/share/sounds/sf2/FluidR3_GM.sf2;
+      test -e /usr/share/sounds/sf2/default-GM.sf2 || ln -s FluidR3_GM.sf2 /usr/share/sounds/sf2/default-GM.sf2;
+      fc-cache -f;
+      ffmpeg -version >/dev/null;
+      ffprobe -version >/dev/null;
+      fluidsynth --version >/dev/null;
+      sfizz_render --help >/dev/null 2>&1;
+      lilypond --version >/dev/null;
+      command -v abc2midi >/dev/null;
+      sox --version >/dev/null;
+      rubberband --version >/dev/null 2>&1;
+      pdftoppm -v >/dev/null 2>&1;
+      python3 -c 'import fluidsynth, matplotlib, midiutil, mido, music21, mutagen, numpy, pedalboard, pretty_midi, pydub, pyloudnorm, scipy, soundfile'
+  env:
+    MPLBACKEND: Agg
