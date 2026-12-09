@@ -809,6 +809,103 @@ func TestDestroyRunningSandboxClosesViewportWindow(t *testing.T) {
 	})
 }
 
+// Stopping or destroying a running sandbox transitions its status out of the
+// running state immediately when closing live sessions so frames rendered while
+// Backend.Stop blocks keep the Pane invariant, show Setup instead of
+// paneOpening, and ignore stale live status updates until teardown finishes.
+func TestStopAndDestroyTransitionOutOfRunningWhileBackendStops(t *testing.T) {
+	cases := []struct {
+		name   string
+		action func(*Dashboard)
+		done   func(*harness, *sandboxView) bool
+	}{
+		{
+			name:   "stop",
+			action: func(d *Dashboard) { d.stop("s1") },
+			done: func(_ *harness, v *sandboxView) bool {
+				return !v.busy && !v.stopping && v.status.State == sandbox.StateStopped
+			},
+		},
+		{
+			name:   "destroy",
+			action: func(d *Dashboard) { d.destroy("s1") },
+			done: func(h *harness, _ *sandboxView) bool {
+				return h.d.config("s1") == nil && h.d.view("s1") == nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, v, _ := browsing(t, 1280, 900, homeTab)
+			vw := h.showBrowser()
+			h.settle("Viewport running", func() bool { return vw.bitmap.Peek() != nil })
+			bc := h.backend.openedBrowsers()[0]
+			st := h.backend.opens()[0]
+			sessionsBefore := len(h.backend.opened())
+			browsersBefore := len(h.backend.openedBrowsers())
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enterOnce, releaseOnce sync.Once
+			unlock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(unlock)
+
+			h.backend.mu.Lock()
+			h.backend.stopPause = func() {
+				enterOnce.Do(func() { close(entered) })
+				<-release
+			}
+			h.backend.mu.Unlock()
+
+			tc.action(h.d)
+			// Immediate frame before Backend.Stop completes must satisfy all invariants.
+			h.tt.Frame()
+			h.rules()
+
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Backend.Stop was not entered")
+			}
+			h.settle("Viewport closed while Stop blocks", func() bool {
+				return h.d.viewport == nil && chanClosed(bc.closed) && chanClosed(st.closed)
+			})
+			if v.status.State != sandbox.StateStopped {
+				t.Fatalf("status while stopping = %v, want %v", v.status.State, sandbox.StateStopped)
+			}
+			if len(v.panes) != 0 || len(v.sessions) != 0 || v.root != nil {
+				t.Fatalf("live state left while stopping: panes=%d sessions=%d root=%v", len(v.panes), len(v.sessions), v.root)
+			}
+			if h.tt.HasText(paneOpening) {
+				t.Errorf("stopping sandbox rendered %q: %q", paneOpening, h.tt.Texts())
+			}
+			if !h.tt.HasText(sectionNetwork) {
+				t.Errorf("stopping sandbox did not switch to Setup: %q", h.tt.Texts())
+			}
+
+			// Late live status updates arriving mid-teardown must not resurrect Panes or browser connections.
+			for _, state := range []sandbox.State{sandbox.StateGateOpen, sandbox.StateStarting} {
+				h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: state}})
+				h.tt.Frame()
+				h.rules()
+				if v.status.State != sandbox.StateStopped {
+					t.Fatalf("late %v update changed stopping status to %v", state, v.status.State)
+				}
+			}
+			if len(v.panes) != 0 || len(v.sessions) != 0 || h.d.viewport != nil {
+				t.Fatalf("late status update reopened live UI: panes=%d sessions=%d viewport=%v", len(v.panes), len(v.sessions), h.d.viewport)
+			}
+			if len(h.backend.opened()) != sessionsBefore || len(h.backend.openedBrowsers()) != browsersBefore {
+				t.Fatalf("late status update opened connections: sessions %d->%d browsers %d->%d",
+					sessionsBefore, len(h.backend.opened()), browsersBefore, len(h.backend.openedBrowsers()))
+			}
+
+			unlock()
+			h.settle(tc.name+" completed", func() bool { return tc.done(h, v) })
+		})
+	}
+}
+
 // Attention marks raised while the window is hidden or inactive stay until
 // the window is visible and active again.
 func TestAttentionMarkIsNotClearedWhileWindowHiddenOrInactive(t *testing.T) {

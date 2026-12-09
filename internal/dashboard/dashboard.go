@@ -164,6 +164,9 @@ func (d *Dashboard) Apply(u sandbox.Update) {
 	}()
 	switch {
 	case u.Status != nil:
+		if v.stopping && (running(u.Status.State) || u.Status.State == sandbox.StateStarting) {
+			return
+		}
 		was := running(v.status.State)
 		v.status = *u.Status
 		switch {
@@ -411,7 +414,11 @@ func (d *Dashboard) destroy(id string) {
 		return
 	}
 	v.busy = true
+	v.stopping = true
+	v.startSeq++
 	v.closeLive()
+	v.showSetup = false
+	v.status = sandbox.Status{State: sandbox.StateStopped}
 	d.touch()
 	go func() {
 		d.backend.Stop(id)
@@ -422,6 +429,7 @@ func (d *Dashboard) destroy(id string) {
 			err = d.backend.RemoveHostToolScratch(id)
 		}
 		d.update(func() {
+			v.stopping = false
 			v.busy = false
 			if err != nil {
 				v.status = sandbox.Status{State: sandbox.StateError, Error: "Could not destroy sandbox: failed to delete " + what + ": " + err.Error()}
@@ -540,6 +548,8 @@ func (d *Dashboard) stop(id string) {
 	v.stopping = true
 	v.startSeq++
 	v.closeLive()
+	v.showSetup = false
+	v.status = sandbox.Status{State: sandbox.StateStopped}
 	d.touch()
 	go func() {
 		d.backend.Stop(id)

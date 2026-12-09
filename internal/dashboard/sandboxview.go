@@ -21,8 +21,10 @@ type sandboxView struct {
 	showCalls bool
 	// busy is true while a start, a stop or a destroy is under way.
 	// starting and stopping distinguish which operation is in flight so
-	// Stop can cancel an in-flight Start. startSeq invalidates an earlier
-	// Start completion once Stop or another Start supersedes it.
+	// Stop can cancel an in-flight Start and Apply ignores stale live status
+	// updates while a stop or destroy is stopping the sandbox. startSeq
+	// invalidates an earlier Start completion once Stop, Destroy, or another
+	// Start supersedes it.
 	busy     bool
 	starting bool
 	stopping bool

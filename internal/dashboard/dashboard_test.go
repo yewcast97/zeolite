@@ -83,6 +83,9 @@ type fakeBackend struct {
 	// applications are what Applications() reports; appsPause, if set,
 	// runs inside Applications() to verify it executes off the UI thread.
 	appsPause func()
+	// stopPause, if set, runs in Stop() before mutating state or emitting the
+	// stopped update so tests can render frames while a stop is in flight.
+	stopPause func()
 	// selected is what the browser's page says is selected in it, and
 	// closeErr what closing a Browser Tab answers.
 	selected string
@@ -126,6 +129,12 @@ func (b *fakeBackend) Start(cfg sandbox.Config) error {
 }
 
 func (b *fakeBackend) Stop(id string) {
+	b.mu.Lock()
+	pause := b.stopPause
+	b.mu.Unlock()
+	if pause != nil {
+		pause()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.stopped = append(b.stopped, id)
