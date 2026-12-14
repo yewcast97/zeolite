@@ -680,31 +680,31 @@ func (d *Dashboard) splitView() {
 	ui.Watch(func() struct {
 		width  float32
 		window float32
-		left   float32
+		bar    ui.TitleBar
 		sel    string
 		rev    uint64
 	} {
 		return struct {
 			width  float32
 			window float32
-			left   float32
+			bar    ui.TitleBar
 			sel    string
 			rev    uint64
 		}{
 			width:  d.sidebarWidth.Get(),
 			window: c.Size().Get().Width,
-			left:   c.TitleBar().Get().Left,
+			bar:    c.TitleBar().Get(),
 			sel:    d.selected.Get(),
 			rev:    d.rev.Get(),
 		}
 	}, func(st, _ struct {
 		width  float32
 		window float32
-		left   float32
+		bar    ui.TitleBar
 		sel    string
 		rev    uint64
 	}) {
-		least := sidebarLeast(st.left)
+		least := sidebarLeast(st.bar)
 		page, _ := d.panesNeed()
 		firstMax := max(min(st.window*sidebarShare, st.window-1-page), least)
 		if st.window > 0 {
@@ -849,7 +849,7 @@ func (d *Dashboard) selectSomething(folders []string) {
 }
 
 func (d *Dashboard) emptyView() {
-	t := ui.Current().Theme()
+	t := windowTheme
 	ui.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill),
 		s.Align(s.Center), s.Justify(s.Center),
@@ -865,7 +865,7 @@ func (d *Dashboard) emptyView() {
 
 // banner says loudly that something is wrong.
 func banner[T ui.StringValue](text T) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	ui.Row().Style(s.NoShrink(true), s.Padding(t.Space(2), t.Space(3)), s.Background(t.Danger)).Children(func() {
 		ui.Text(text).Style(s.TextColor(onStatus))
 	})

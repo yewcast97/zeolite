@@ -470,7 +470,7 @@ type paneBodyKey struct {
 // of the accent color while one is over it.
 func (v *sandboxView) paneView(p *pane) {
 	c := ui.Current()
-	t := c.Theme()
+	t := windowTheme
 	d := v.d
 	i := slices.Index(v.panes, p)
 	name := paneName(i)

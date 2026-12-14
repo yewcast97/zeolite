@@ -67,13 +67,13 @@ func (g glyph) view(color s.Color, cell float32) ui.Element {
 // identity among the controls beside it, and label says what it does,
 // to whoever rests the pointer on it and to whoever does not see it.
 func glyphButton[L ui.StringValue](key string, g glyph, label L) ui.Element {
-	return glyphButtonIn(key, g, label, label, ui.Current().Theme().Text)
+	return glyphButtonIn(key, g, label, label, windowTheme.Text)
 }
 
 // glyphButtonIn is a glyphButton whose glyph is in a color of its own,
 // and whose tooltip may say more than its label.
 func glyphButtonIn[L, T ui.StringValue](key string, g glyph, label L, tip T, color s.Color) ui.Element {
-	t := ui.Current().Theme()
+	t := windowTheme
 	return ui.ButtonBase().Key(key).Style(
 		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
 		s.Radius(t.Radius),
@@ -90,14 +90,14 @@ func dimmable[L ui.StringValue](key string, g glyph, label L, tip, why func() st
 			return w
 		}
 		return tip()
-	}, ui.Current().Theme().Text).Disabled(func() bool { return why() != "" })
+	}, windowTheme.Text).Disabled(func() bool { return why() != "" })
 }
 
 // info is the glyph that holds what would crowd the page: it shows the
 // explanation to whoever rests the pointer on it, or comes to it with
 // the keyboard.
 func info[T ui.StringValue](about string, explanation T) ui.Element {
-	t := ui.Current().Theme()
+	t := windowTheme
 	return ui.Box().Style(s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true)).
 		Focusable().Label("About " + about).Tooltip(explanation).
 		Draw(glyphInfo.paint(t.TextMuted, glyphCell))

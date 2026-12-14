@@ -1336,7 +1336,7 @@ func (vw *viewportWindow) view() {
 	c := ui.Current()
 	c.SetTheme(windowTheme)
 	vw.ctx = c
-	t := c.Theme()
+	t := windowTheme
 	titleBar := c.TitleBar()
 
 	vw.active.Store(c.WindowActive().Peek())
@@ -1411,7 +1411,7 @@ func (vw *viewportWindow) view() {
 }
 
 func (vw *viewportWindow) bodyView() {
-	t := ui.Current().Theme()
+	t := windowTheme
 	ui.Show(func() bool { vw.rev.Get(); return !vw.isRunning || !vw.hasPack },
 		func() {
 			ui.Column().Style(

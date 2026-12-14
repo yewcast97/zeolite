@@ -137,7 +137,7 @@ func (v *sharedFolderView) delete() {
 
 func (v *sharedFolderView) view() {
 	c := ui.Current()
-	t := c.Theme()
+	t := windowTheme
 	d := v.d
 	path := func() string {
 		d.rev.Get()

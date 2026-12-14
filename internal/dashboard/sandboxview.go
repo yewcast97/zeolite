@@ -203,7 +203,7 @@ const mcpCallsLabel = "MCP Calls"
 
 func (v *sandboxView) view() {
 	d := v.d
-	t := ui.Current().Theme()
+	t := windowTheme
 	ui.Column().Key("sandbox-" + v.id).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		// The Header is the window's title bar here: it drags the window.
 		// It holds the sandbox's name, the glyphs of its Agent Sessions and
@@ -318,7 +318,7 @@ func (v *sandboxView) view() {
 // place, and the page again: its glyph is in the accent color, on a
 // ground of its own, while what it shows is shown.
 func toggle(key string, g glyph, label string, on func() bool) ui.Element {
-	t := ui.Current().Theme()
+	t := windowTheme
 	active := false
 	b := ui.ButtonBase().Key(key).Style(
 		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
@@ -350,7 +350,7 @@ func toggle(key string, g glyph, label string, on func() bool) ui.Element {
 // while active (such as the open Viewport window) and explains in its
 // tooltip when disabled.
 func dimmableToggle(key string, g glyph, label string, tip, why func() string, on func() bool) ui.Element {
-	t := ui.Current().Theme()
+	t := windowTheme
 	active := false
 	b := ui.ButtonBase().Key(key).Style(
 		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),

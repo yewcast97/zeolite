@@ -18,7 +18,7 @@ import (
 // the sandbox starts it shows the glyph of its state, and says in a line
 // what it waits for.
 func (v *sandboxView) terminalView() {
-	t := ui.Current().Theme()
+	t := windowTheme
 	d := v.d
 	ui.Show(func() bool { d.rev.Get(); return !running(v.status.State) },
 		func() {
@@ -55,7 +55,7 @@ type mcpRow struct {
 
 // mcpCallsView lists the MCP calls that crossed the sandbox's bridges.
 func (v *sandboxView) mcpCallsView() {
-	t := ui.Current().Theme()
+	t := windowTheme
 	d := v.d
 	ui.List(
 		func() []mcpRow {
@@ -218,6 +218,6 @@ func (v *sandboxView) streamPacks() []pack.Manifest {
 
 func (v *sandboxView) note(text string) {
 	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-		ui.Text(text).Style(s.TextColor(ui.Current().Theme().TextMuted))
+		ui.Text(text).Style(s.TextColor(windowTheme.TextMuted))
 	})
 }

@@ -13,7 +13,7 @@ import (
 // label says what the strip is of, for whoever does not see where it
 // stands.
 func tabStrip(label string, selected *ui.Signal[int], tabs func() []string) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	ui.Row().Style(
 		s.NoShrink(true), s.Width(s.Fill), s.MinHeight(stripHeight),
 		s.Align(s.Stretch), s.Font(chromeFont),

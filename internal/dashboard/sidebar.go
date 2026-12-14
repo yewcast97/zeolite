@@ -40,12 +40,15 @@ func (d *Dashboard) cards() []card {
 }
 
 // sidebarLeast is the least width the sidebar has under the window's
-// controls, which end this far from the window's left edge: its edge
-// stands as far right of the last control as the first stands from the
-// window's edge. A window that shows no controls, as in full screen,
-// asks for nothing.
-func sidebarLeast(controls float32) float32 {
-	return controls + max(controls-windowControlsSpan, 0)
+// controls: its edge stands as far right of the last control
+// (bar.Left) as the first stands from the window's left edge
+// (bar.ControlsLeft). A window that shows no controls on the left, as
+// in full screen, asks for nothing.
+func sidebarLeast(bar ui.TitleBar) float32 {
+	if bar.Left <= 0 {
+		return 0
+	}
+	return bar.Left + max(bar.ControlsLeft, 0)
 }
 
 // fitSidebar is the width the sidebar has, of the width its user dragged
@@ -111,7 +114,7 @@ func (d *Dashboard) sidebarView() {
 	c := ui.Current()
 	bar := c.TitleBar()
 	ui.Themed(panelTheme).Style(s.Width(s.Fill), s.Height(s.Fill), s.Font(chromeFont)).Children(func() {
-		t := ui.Current().Theme()
+		t := windowTheme
 		ui.Box().Style(
 			s.Width(s.Fill), s.NoShrink(true),
 			s.Height(func() float32 { return max(bar.Get().Bottom, headerHeight-t.Space(4)) }),
@@ -153,7 +156,7 @@ func (d *Dashboard) sidebarView() {
 // of its state. The rest it says to whoever rests the pointer on it, in
 // the app's own words.
 func (d *Dashboard) cardView(k cardKey) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	item := ui.SidebarItem(k.id, nil, k.name).Key(k.id).
 		Style(s.Padding(t.Space(1), t.Space(2)), s.MinHeight(cardGlyph+t.Space(2)))
 	item.Children(func() {
@@ -172,7 +175,7 @@ func (d *Dashboard) cardView(k cardKey) {
 // name, and paints it there. The toolkit's own place for a row's picture
 // takes a vector drawing, and a glyph is a grid.
 func folderRow(key, name string) ui.Element {
-	t := ui.Current().Theme()
+	t := windowTheme
 	lead := t.Space(2)
 	return ui.SidebarItem(key, nil, name).Key(key).
 		Style(s.Padding(t.Space(1), t.Space(2), t.Space(1), lead+cardGlyph+t.Space(2)), s.MinHeight(cardGlyph+t.Space(2))).
@@ -204,13 +207,13 @@ func stateGlyph(st sandbox.Status) ui.Element {
 	if !ok {
 		g = stateGlyphs[sandbox.StateStopped]
 	}
-	return g.view(stateColor(ui.Current().Theme(), st.State), glyphCell).Label(st.String())
+	return g.view(stateColor(windowTheme, st.State), glyphCell).Label(st.String())
 }
 
 // factsTip shows facts beside an element while the pointer rests on it:
 // what each is, and its value, in two columns.
 func factsTip(anchor ui.Element, facts func() []fact) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	ui.PreviewCardBase(anchor, func(tip ui.Element) {
 		tip.Style(
 			s.MaxWidth(tipWidth),

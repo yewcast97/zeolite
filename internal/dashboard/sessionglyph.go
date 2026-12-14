@@ -20,7 +20,7 @@ func agentTitle(executable string) string {
 // which takes the room between the sandbox's name and its controls and
 // scrolls where the glyphs do not fit.
 func (v *sandboxView) glyphsView() {
-	t := ui.Current().Theme()
+	t := windowTheme
 	ui.ScrollView().Style(
 		s.Overflow(s.ScrollX),
 		s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Height(headerHeight),
@@ -68,7 +68,7 @@ func (v *sandboxView) sessionGlyphSays(s *session) (label, tip string) {
 // the session asks for its user. It is dragged onto a Pane to show the
 // session there.
 func (v *sandboxView) sessionGlyphView(sess *session) ui.Element {
-	t := ui.Current().Theme()
+	t := windowTheme
 	d := v.d
 	type glyphState struct {
 		agent  string

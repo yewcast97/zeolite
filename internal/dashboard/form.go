@@ -432,7 +432,7 @@ func interfaceOptions(offered []Interface, currentName string) (labels []string,
 
 // interfacesField edits the Allowed Interfaces in priority order.
 func (v *sandboxView) interfacesField(row formRow) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	d := v.draft
 	ui.Field("Interfaces", func() {
 		ui.Column().Style(s.Gap(t.Space(2))).Children(func() {
@@ -585,7 +585,7 @@ func (v *sandboxView) offeredExits(ifcName, typed string, typing bool) (listed, 
 // in the field shows those not yet listed; while an address is typed,
 // those that begin as it does.
 func (v *sandboxView) exitsField(ifc *interfaceDraft, key string, label func() string) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	cb := ui.ComboboxBase(ifc.exits)
 	var took bool
 	ui.Watch(ifc.exits.Get, func(string, string) {
@@ -670,7 +670,7 @@ var shmHelp = fmt.Sprintf("Chromium and 3D engines use shared memory for pages a
 // resourceInput edits a numeric resource bound between lo and hi, stepped
 // by 1 with Up/Down or −/+, while preserving fractional values until changed.
 func resourceInput(key string, value *ui.Signal[float64], lo, hi float64) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	format := func(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
 	clamp := func(v float64) float64 { return min(max(v, lo), hi) }
 	shown := value.Peek()
@@ -762,7 +762,7 @@ func (d *draft) sharedFolderPeek() string {
 // one of those there are, or a new one, whose name is then asked under
 // the choice.
 func (v *sandboxView) sharedFolderField(row formRow) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	d := v.draft
 	ui.Field(sharedFolderField, func() {
 		ui.Column().Style(s.Gap(t.Space(1.5))).Children(func() {

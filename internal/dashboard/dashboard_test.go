@@ -1990,7 +1990,7 @@ func TestHeaderMakesRoomForTheWindowsControls(t *testing.T) {
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
 	h.tt.Resize(1280, 900)
 	h.runs("s1")
-	h.tt.SetTitleBar(ui.TitleBar{Left: 78, Height: 28, Bottom: 52})
+	h.tt.SetTitleBar(ui.TitleBar{Left: 78, ControlsLeft: 24, Height: 28, Bottom: 52})
 	section, ok := h.tt.Find(sidebarSandboxes)
 	if !ok {
 		t.Fatalf("no sidebar: %q", h.tt.Texts())
@@ -5603,9 +5603,9 @@ func TestTheSidebarKeepsItsBounds(t *testing.T) {
 	// The window's controls as macOS has them: the first 7 from the
 	// window's edge, the last ending at 61. The sidebar's edge is 7 right
 	// of that.
-	const controls, least = 61, 68
+	const controls, controlsLeft, least = 61, 7, 68
 	h.tt.Resize(1280, 900)
-	h.tt.SetTitleBar(ui.TitleBar{Left: controls, Height: 28, Bottom: 52})
+	h.tt.SetTitleBar(ui.TitleBar{Left: controls, ControlsLeft: controlsLeft, Height: 28, Bottom: 52})
 	h.tt.Frame()
 
 	// edge is where the sidebar ends, as the window lays it out: where
@@ -5639,9 +5639,18 @@ func TestTheSidebarKeepsItsBounds(t *testing.T) {
 	if edge() != least {
 		t.Errorf("dragged to the window's left edge, the sidebar ends at %v, want %v: the %v of the window's controls and the %v before them", edge(), float32(least), float32(controls), float32(least-controls))
 	}
-	for controls, want := range map[float32]float32{0: 0, 61: 68, 54: 54, 40: 40, 78: 102} {
-		if got := sidebarLeast(controls); got != want {
-			t.Errorf("under controls that end at %v the sidebar is %v wide at the least, want %v", controls, got, want)
+	for _, tc := range []struct {
+		bar  ui.TitleBar
+		want float32
+	}{
+		{ui.TitleBar{}, 0},
+		{ui.TitleBar{Left: 61, ControlsLeft: 7}, 68},
+		{ui.TitleBar{Left: 54}, 54},
+		{ui.TitleBar{Left: 40}, 40},
+		{ui.TitleBar{Left: 78, ControlsLeft: 24}, 102},
+	} {
+		if got := sidebarLeast(tc.bar); got != tc.want {
+			t.Errorf("under title bar %+v the sidebar is %v wide at the least, want %v", tc.bar, got, tc.want)
 		}
 	}
 	// Dragged all the way right, at a fifth of the window.

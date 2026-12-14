@@ -236,21 +236,6 @@ func (k *windowCloser) closing(e *mygo.CloseEvent) {
 	k.hide()
 }
 
-// hideWindow puts the window out of sight. One in full screen leaves it
-// first: hidden there, it would leave its user before an empty Space.
-func hideWindow(win *mygo.Window) {
-	if !win.IsFullScreen() {
-		win.Hide()
-		return
-	}
-	var off func()
-	off = win.OnLeaveFullScreen(func() {
-		off()
-		win.Hide()
-	})
-	win.SetFullScreen(false)
-}
-
 // minimumSizer makes a window no smaller than a size: the least it may be
 // from then on, and its size now where that is less. The system keeps a
 // window from being made smaller than its least, and leaves one that is
@@ -350,7 +335,7 @@ func main() {
 		win.Store(w)
 		// Closing the window hides it, and the sandboxes run on: only a
 		// quit closes it. The Dock icon shows it again.
-		closer := &windowCloser{hide: func() { hideWindow(w) }}
+		closer := &windowCloser{hide: w.Hide}
 		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { closer.quitting = true })
 		mygo.App.OnQuitCanceled(func() { closer.quitting = false })
 		w.OnClose(closer.closing)

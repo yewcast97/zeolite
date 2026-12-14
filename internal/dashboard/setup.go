@@ -28,7 +28,7 @@ type formRow func(about, help any, align s.Alignment, build func())
 
 // infoLabel binds about ("string" or "func() string") to "About <about>".
 func infoGlyph(about, help any) ui.Element {
-	t := ui.Current().Theme()
+	t := windowTheme
 	el := ui.Box().Style(s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true)).
 		Focusable().
 		Draw(glyphInfo.paint(t.TextMuted, glyphCell))
@@ -65,7 +65,7 @@ func hasHelp(help any) bool {
 // a row the glyph that holds what there is to know of it.
 func (v *sandboxView) setupView() {
 	c := ui.Current()
-	t := c.Theme()
+	t := windowTheme
 	d := v.draft
 	if v.d.config(v.id) == nil {
 		return
@@ -267,7 +267,7 @@ func (v *sandboxView) setupView() {
 // once it holds and a ring until then, what the app has to say of it,
 // and after it what controls builds.
 func checkLine(row formRow, holds func() bool, says func() string, controls func()) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	ui.Field("", func() {
 		row("", "", s.Center, func() {
 			ui.Show(holds,
@@ -284,7 +284,7 @@ func checkLine(row formRow, holds func() bool, says func() string, controls func
 // says of it now, in the app's own words, and Check, which saves the
 // Setup and starts the sandbox to find out, with the Setup still shown.
 func (v *sandboxView) networkCheck(row formRow) {
-	t := ui.Current().Theme()
+	t := windowTheme
 	checkLine(row,
 		func() bool {
 			v.d.rev.Get()
