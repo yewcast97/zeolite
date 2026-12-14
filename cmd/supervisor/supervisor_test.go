@@ -474,7 +474,10 @@ func TestSessionStates(t *testing.T) {
 	record("eee", 0)
 	os.WriteFile(filepath.Join(sessionDir, "fff"), []byte("not a number"), 0o600)
 
-	got := sessionStates()
+	got, err := sessionStates()
+	if err != nil {
+		t.Fatalf("sessionStates: %v", err)
+	}
 	want := []sandbox.SessionState{{ID: "aaa"}, {ID: "bbb", Agent: "claude"}, {ID: "ccc", Agent: "opencode"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("the sessions are said to be %+v, want %+v", got, want)
@@ -482,14 +485,14 @@ func TestSessionStates(t *testing.T) {
 
 	// Two agents in one session: the one that was there first.
 	process(205, 200, "codex")
-	if got := sessionStates(); len(got) != 3 || got[1].Agent != "codex" {
-		t.Errorf("with two agents in a session it is said to be %+v", got)
+	if got, err := sessionStates(); err != nil || len(got) != 3 || got[1].Agent != "codex" {
+		t.Errorf("with two agents in a session it is said to be %+v (%v)", got, err)
 	}
 	// The agent quits: its session is a shell's again.
 	os.RemoveAll(filepath.Join(procDir, "205"))
 	os.RemoveAll(filepath.Join(procDir, "210"))
-	if got := sessionStates(); len(got) != 3 || got[1].Agent != "" {
-		t.Errorf("after its agent quit the session is said to be %+v", got)
+	if got, err := sessionStates(); err != nil || len(got) != 3 || got[1].Agent != "" {
+		t.Errorf("after its agent quit the session is said to be %+v (%v)", got, err)
 	}
 	// With no session recorded there is nothing to say, and nothing is
 	// read of a session's terminal: the source opens no such file.
@@ -589,8 +592,8 @@ func TestSessionStartTimeGuardsAgainstPIDReuseAndLoops(t *testing.T) {
 		t.Error("leaderReused did not detect PID reuse")
 	}
 	// sessionStates must drop and remove the stale session file on PID reuse.
-	if got := sessionStates(); len(got) != 0 {
-		t.Errorf("sessionStates reported reused session: %+v", got)
+	if got, err := sessionStates(); err != nil || len(got) != 0 {
+		t.Errorf("sessionStates reported reused session: %+v (%v)", got, err)
 	}
 	if _, err := os.Lstat(file); !os.IsNotExist(err) {
 		t.Errorf("stale session file was not removed on PID reuse: %v", err)
@@ -602,12 +605,12 @@ func TestSessionStartTimeGuardsAgainstPIDReuseAndLoops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := sessionStates(); len(got) != 1 || got[0].ID != "sess-2" {
-		t.Fatalf("expected live sess-2, got %+v", got)
+	if got, err := sessionStates(); err != nil || len(got) != 1 || got[0].ID != "sess-2" {
+		t.Fatalf("expected live sess-2, got %+v (%v)", got, err)
 	}
 	os.RemoveAll(filepath.Join(procDir, "600"))
-	if got := sessionStates(); len(got) != 0 {
-		t.Errorf("expected empty sessions after shell exit, got %+v", got)
+	if got, err := sessionStates(); err != nil || len(got) != 0 {
+		t.Errorf("expected empty sessions after shell exit, got %+v (%v)", got, err)
 	}
 	if _, err := os.Lstat(file2); !os.IsNotExist(err) {
 		t.Errorf("session file was not removed after shell exit: %v", err)
@@ -617,6 +620,55 @@ func TestSessionStartTimeGuardsAgainstPIDReuseAndLoops(t *testing.T) {
 	fakeFullProcStat(t, self, self, self, 'S', 4444, "supervisor")
 	if id, err := ownSession(); err == nil || id != "" {
 		t.Errorf("ownSession with self-parent loop returned %q (%v)", id, err)
+	}
+}
+
+// A transient failure reading /proc or a leader's stat file must not
+// delete recorded session files, and tracking recovers once /proc is
+// readable again.
+func TestSessionStatesPreservesRecordsWhenProcUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	oldProc, oldSessions := procDir, sessionDir
+	procDir, sessionDir = filepath.Join(dir, "proc"), filepath.Join(dir, "sessions")
+	defer func() { procDir, sessionDir = oldProc, oldSessions }()
+
+	fakeFullProcStat(t, 700, 1, 700, 'S', 5555, "-bash")
+	file, _, err := registerSession("sess-live", 700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing procDir: returns an error and preserves the session record.
+	savedProc := procDir
+	procDir = filepath.Join(dir, "missing-proc")
+	if got, err := sessionStates(); err == nil || len(got) != 0 {
+		t.Fatalf("with missing procDir, sessionStates returned %+v, %v; want error", got, err)
+	}
+	if _, err := os.Lstat(file); err != nil {
+		t.Fatalf("missing procDir deleted live session file: %v", err)
+	}
+
+	// Unreadable leader stat file: returns an error and preserves the session record.
+	procDir = savedProc
+	statPath := filepath.Join(procDir, "700", "stat")
+	if err := os.Chmod(statPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(statPath, 0o644) })
+	if got, err := sessionStates(); err == nil || len(got) != 0 {
+		t.Fatalf("with unreadable stat file, sessionStates returned %+v, %v; want error", got, err)
+	}
+	if _, err := os.Lstat(file); err != nil {
+		t.Fatalf("unreadable stat file deleted live session file: %v", err)
+	}
+
+	// Once readable again, the preserved session is reported normally.
+	if err := os.Chmod(statPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := sessionStates()
+	if err != nil || len(got) != 1 || got[0].ID != "sess-live" {
+		t.Fatalf("after recovery, sessionStates returned %+v, %v; want [sess-live]", got, err)
 	}
 }
 

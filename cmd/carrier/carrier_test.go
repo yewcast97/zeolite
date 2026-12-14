@@ -2410,3 +2410,270 @@ func TestSuspendResetsParkedFlowsAndBlocksAdmission(t *testing.T) {
 		conn.Close()
 	}
 }
+
+// On an Interface configured for stand-in addresses, name queries try
+// bound UDP port 53 first (so UDP-intercepting tunnels can synthesize
+// 198.18.0.0/15 stand-in addresses) and fall back to bound TCP port 53
+// on TC=1 truncation or UDP failure. Non-stand-in Interfaces continue
+// to use bound TCP port 53 exclusively.
+func TestStandInInterfaceQueriesUDPFirstAndFallsBackToTCP(t *testing.T) {
+	r := newRigOf(t, sandbox.CarrierConfig{
+		AllowedInterfaces: []string{"utun9", "en0"},
+		StandInInterfaces: []string{"utun9"},
+		Resolver:          resolver.String(),
+	}, tunnel(20), ethernet())
+	r.look()
+	r.acknowledge(true)
+
+	var (
+		mu      sync.Mutex
+		udpMode = "answer" // "answer", "truncated", "refuse"
+	)
+	r.mu.Lock()
+	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
+		mu.Lock()
+		mode := udpMode
+		mu.Unlock()
+		if d.network == "udp4" {
+			if mode == "refuse" {
+				return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+			}
+			near, far := net.Pipe()
+			go func() {
+				defer far.Close()
+				buf := make([]byte, dnsBufferSize)
+				n, err := far.Read(buf)
+				if err != nil {
+					return
+				}
+				var req dnsmessage.Message
+				if err := req.Unpack(buf[:n]); err != nil || len(req.Questions) != 1 {
+					return
+				}
+				q := req.Questions[0]
+				reply := dnsmessage.Message{
+					Header: dnsmessage.Header{
+						ID:                 req.ID,
+						Response:           true,
+						Truncated:          mode == "truncated",
+						RecursionDesired:   true,
+						RecursionAvailable: true,
+					},
+					Questions: []dnsmessage.Question{q},
+				}
+				if mode == "answer" {
+					reply.Answers = []dnsmessage.Resource{{
+						Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+						Body:   &dnsmessage.AResource{A: [4]byte{198, 18, 0, 77}},
+					}}
+				}
+				packed, err := reply.Pack()
+				if err != nil {
+					return
+				}
+				_, _ = far.Write(packed)
+			}()
+			return near, nil
+		}
+		// TCP fallback returns a stand-in address too.
+		near, far := net.Pipe()
+		go func() {
+			defer far.Close()
+			var hdr [2]byte
+			if _, err := io.ReadFull(far, hdr[:]); err != nil {
+				return
+			}
+			raw := make([]byte, int(binary.BigEndian.Uint16(hdr[:])))
+			if _, err := io.ReadFull(far, raw); err != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if err := req.Unpack(raw); err != nil || len(req.Questions) != 1 {
+				return
+			}
+			q := req.Questions[0]
+			reply := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID:                 req.ID,
+					Response:           true,
+					RecursionDesired:   true,
+					RecursionAvailable: true,
+				},
+				Questions: []dnsmessage.Question{q},
+				Answers: []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{198, 18, 0, 88}},
+				}},
+			}
+			packed, err := reply.Pack()
+			if err != nil {
+				return
+			}
+			framed := make([]byte, 2+len(packed))
+			binary.BigEndian.PutUint16(framed[:2], uint16(len(packed)))
+			copy(framed[2:], packed)
+			_, _ = far.Write(framed)
+		}()
+		return near, nil
+	}
+	r.mu.Unlock()
+
+	ask := func(id uint16) [4]byte {
+		t.Helper()
+		to := netip.AddrPortFrom(resolver, 53)
+		conn, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: 53}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.Write(dnsQueryPacket(t, id, "standin.example.com.", dnsmessage.TypeA, dnsmessage.ClassINET))
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 512)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("DNS query %#x failed: %v", id, err)
+		}
+		var parsed dnsmessage.Message
+		if err := parsed.Unpack(buf[:n]); err != nil || parsed.ID != id || len(parsed.Answers) != 1 {
+			t.Fatalf("DNS reply %#x = %+v (%v)", id, parsed, err)
+		}
+		return parsed.Answers[0].Body.(*dnsmessage.AResource).A
+	}
+
+	toStr := netip.AddrPortFrom(resolver, 53).String()
+
+	// 1. Direct UDP stand-in answer uses udp4 alone.
+	if got := ask(0x7001); got != [4]byte{198, 18, 0, 77} {
+		t.Fatalf("UDP stand-in answer = %v, want 198.18.0.77", got)
+	}
+	if dials := r.dialsTo(toStr); len(dials) != 1 || dials[0] != (dialed{20, "udp4", toStr}) {
+		t.Fatalf("stand-in UDP dials = %+v, want [udp4]", dials)
+	}
+
+	// 2. Truncated UDP reply falls back to TCP.
+	mu.Lock()
+	udpMode = "truncated"
+	mu.Unlock()
+	before := len(r.dialsTo(toStr))
+	if got := ask(0x7002); got != [4]byte{198, 18, 0, 88} {
+		t.Fatalf("truncated fallback answer = %v, want 198.18.0.88", got)
+	}
+	if dials := r.dialsTo(toStr)[before:]; len(dials) != 2 || dials[0].network != "udp4" || dials[1].network != "tcp4" {
+		t.Fatalf("truncated fallback dials = %+v, want [udp4 tcp4]", dials)
+	}
+
+	// 3. Refused UDP falls back to TCP.
+	mu.Lock()
+	udpMode = "refuse"
+	mu.Unlock()
+	before = len(r.dialsTo(toStr))
+	if got := ask(0x7003); got != [4]byte{198, 18, 0, 88} {
+		t.Fatalf("refused UDP fallback answer = %v, want 198.18.0.88", got)
+	}
+	if dials := r.dialsTo(toStr)[before:]; len(dials) != 2 || dials[0].network != "udp4" || dials[1].network != "tcp4" {
+		t.Fatalf("refused UDP fallback dials = %+v, want [udp4 tcp4]", dials)
+	}
+
+	// 4. Switching to non-stand-in en0 uses tcp4 exclusively.
+	r.set(ethernet())
+	r.acknowledge(true)
+	r.mu.Lock()
+	r.answer = serveDNSStub(nil)
+	r.mu.Unlock()
+	before = len(r.dialsTo(toStr))
+	if got := ask(0x7004); got != [4]byte{203, 0, 113, 42} {
+		t.Fatalf("non-stand-in answer = %v, want 203.0.113.42", got)
+	}
+	if dials := r.dialsTo(toStr)[before:]; len(dials) != 1 || dials[0] != (dialed{5, "tcp4", toStr}) {
+		t.Fatalf("non-stand-in dials = %+v, want [tcp4 on en0]", dials)
+	}
+}
+
+// An in-flight DNS query whose initial remaining lease is short survives
+// a routine lease renewal instead of timing out at the stale initial
+// remainder, while entering Hold still interrupts the query immediately.
+func TestNameQuerySurvivesLeaseRenewalAndCancelsOnHold(t *testing.T) {
+	r := ready(t)
+	report := r.lastReport()
+	r.c.judge(sandbox.CarrierJudgement{
+		Open:            true,
+		LeaseFor:        80 * time.Millisecond,
+		Interface:       report.Interface,
+		InterfaceChange: report.InterfaceChange,
+	}, r.now)
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	base := serveDNSStub(nil)
+	r.mu.Lock()
+	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return base(ctx, d)
+	}
+	r.mu.Unlock()
+
+	to := netip.AddrPortFrom(resolver, 53)
+	conn, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: 53}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write(dnsQueryPacket(t, 0x8001, "renew.example.com.", dnsmessage.TypeA, dnsmessage.ClassINET))
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DNS query never dialed")
+	}
+	// Renew the lease before the initial 80ms remainder elapses, then
+	// release the upstream reply past 80ms.
+	time.Sleep(30 * time.Millisecond)
+	r.pass(30 * time.Millisecond)
+	r.acknowledge(true)
+	time.Sleep(90 * time.Millisecond)
+	close(release)
+
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("DNS query did not survive lease renewal: %v", err)
+	}
+	var parsed dnsmessage.Message
+	if err := parsed.Unpack(buf[:n]); err != nil || parsed.ID != 0x8001 || len(parsed.Answers) != 1 {
+		t.Fatalf("unexpected reply after renewal: %+v (%v)", parsed, err)
+	}
+
+	// Entering Hold cancels an in-flight DNS query immediately.
+	canceled := make(chan struct{}, 1)
+	r.mu.Lock()
+	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		canceled <- struct{}{}
+		return nil, ctx.Err()
+	}
+	r.mu.Unlock()
+	conn2, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: 53}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	conn2.Write(dnsQueryPacket(t, 0x8002, "hold.example.com.", dnsmessage.TypeA, dnsmessage.ClassINET))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second DNS query never dialed")
+	}
+	r.hold()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("DNS query was not canceled promptly on Hold")
+	}
+}

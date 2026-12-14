@@ -99,6 +99,10 @@ func TestAFileThatIsNotJSONIsNotLoaded(t *testing.T) {
 	for name, bad := range map[string]string{
 		"truncated JSON":   `{not json`,
 		"wrong field type": `[{"id":"s1","name":"Mine","resources":{"cpus":"2"}}]`,
+		"empty ID":         `[{"id":"","name":"Missing ID"}]`,
+		"invalid ID":       `[{"id":"../escape","name":"Bad ID"}]`,
+		"uppercase ID":     `[{"id":"S1","name":"Upper ID"}]`,
+		"duplicate ID":     `[{"id":"s1","name":"First"},{"id":"s1","name":"Second"}]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "zeolite")
@@ -128,6 +132,30 @@ func TestAFileThatIsNotJSONIsNotLoaded(t *testing.T) {
 				t.Errorf("Save without prior Load overwrote the file: %q", data)
 			}
 		})
+	}
+}
+
+// Save rejects configs with invalid or duplicate IDs on a clean store,
+// while still allowing incomplete Setup drafts with valid unique IDs.
+func TestSaveRejectsInvalidOrDuplicateIDs(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "zeolite")
+	s := Open(dir)
+	for name, bad := range map[string][]sandbox.Config{
+		"empty ID":     {sandbox.NewConfig("", "Empty")},
+		"invalid ID":   {sandbox.NewConfig("../escape", "Bad")},
+		"duplicate ID": {sandbox.NewConfig("s1", "First"), sandbox.NewConfig("s1", "Second")},
+	} {
+		if err := s.Save(bad); err == nil {
+			t.Errorf("%s: Save succeeded, want error", name)
+		}
+	}
+	draft := sandbox.NewConfig("s1", "Incomplete Draft")
+	if err := s.Save([]sandbox.Config{draft}); err != nil {
+		t.Fatalf("Save rejected incomplete draft with valid ID: %v", err)
+	}
+	got, err := Open(dir).Load()
+	if err != nil || len(got) != 1 || got[0].ID != "s1" {
+		t.Fatalf("Load after saving draft = %+v (%v)", got, err)
 	}
 }
 

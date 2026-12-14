@@ -58,6 +58,9 @@ const (
 	maxUDPReplyBytes     = 512
 	// queryIdle is how long an unanswered name query's socket waits.
 	queryIdle = 10 * time.Second
+	// dnsRetryAfter is how long an upstream UDP name query waits before
+	// retrying once on an Interface that answers with stand-in addresses.
+	dnsRetryAfter = 2 * time.Second
 	// queryAnsweredIdle is the brief grace window a DNS socket stays
 	// open after all in-flight queries on it have been answered, so
 	// back-to-back A and AAAA lookups sharing one UDP socket (glibc)
@@ -864,45 +867,22 @@ func (c *carrier) awaitLease(f *flow) bool {
 	return c.proceed(ctx, f) == nil
 }
 
-// answerNameQuery validates one raw DNS query from the sandbox,
-// refuses disallowed queries locally without dialing out, and carries
-// allowed queries upstream over a bound TCP socket to the Resolver on
-// the Interface in use.
-func (c *carrier) answerNameQuery(f *flow, rawQuery []byte, maxReplyBytes int) ([]byte, bool) {
-	cleanQuery, refusedReply, meta, valid := sandbox.PrepareNameQuery(rawQuery)
-	if !valid {
-		return nil, false
-	}
-	if !c.awaitLease(f) {
-		return nil, false
-	}
-	if refusedReply != nil {
-		return refusedReply, true
-	}
-	dialCtx, stopDial := c.leaseDialContext(f)
-	defer stopDial()
-	timeout := queryIdle
-	if !f.probes {
-		leaves, rem, _ := c.leaseState(f)
-		if !leaves {
-			return nil, false
-		}
-		if rem < timeout {
-			timeout = rem
-		}
-	}
-	exCtx, cancelEx := context.WithTimeout(dialCtx, timeout)
-	defer cancelEx()
-
-	out, err := c.connect(exCtx, "tcp4", netip.AddrPortFrom(c.resolver, 53))
+// exchangeNameQueryTCP carries one rebuilt DNS query over a bound TCP
+// socket to the Resolver on the Interface in use.
+func (c *carrier) exchangeNameQueryTCP(ctx context.Context, cleanQuery []byte) ([]byte, bool) {
+	out, err := c.connect(ctx, "tcp4", netip.AddrPortFrom(c.resolver, 53))
 	if err != nil {
 		return nil, false
 	}
 	defer out.Close()
-	_ = out.SetDeadline(time.Now().Add(timeout))
-	stopInterrupt := context.AfterFunc(exCtx, func() { _ = out.SetDeadline(time.Unix(1, 0)) })
+	deadline := time.Now().Add(queryIdle)
+	if d, has := ctx.Deadline(); has && d.Before(deadline) {
+		deadline = d
+	}
+	_ = out.SetDeadline(deadline)
+	stopInterrupt := context.AfterFunc(ctx, func() { _ = out.SetDeadline(time.Unix(1, 0)) })
 	defer stopInterrupt()
-	if exCtx.Err() != nil {
+	if ctx.Err() != nil {
 		return nil, false
 	}
 
@@ -924,13 +904,125 @@ func (c *carrier) answerNameQuery(f *flow, rawQuery []byte, maxReplyBytes int) (
 	if _, err := io.ReadFull(out, rawReply); err != nil {
 		return nil, false
 	}
-	c.mu.Lock()
-	standIns := c.standIns[c.inUse.name]
-	c.mu.Unlock()
+	return rawReply, true
+}
+
+// exchangeNameQueryUDP carries one rebuilt DNS query over a bound UDP
+// socket to the Resolver on an Interface where names are answered with
+// stand-in addresses, retrying once on timeout and returning false
+// immediately on truncation so the caller can fall back to TCP.
+func (c *carrier) exchangeNameQueryUDP(ctx context.Context, cleanQuery []byte, meta sandbox.NameQuery, maxReplyBytes int) ([]byte, bool) {
+	out, err := c.connect(ctx, "udp4", netip.AddrPortFrom(c.resolver, 53))
+	if err != nil {
+		return nil, false
+	}
+	defer out.Close()
+	deadline := time.Now().Add(queryIdle)
+	if d, has := ctx.Deadline(); has && d.Before(deadline) {
+		deadline = d
+	}
+	_ = out.SetDeadline(deadline)
+	stopInterrupt := context.AfterFunc(ctx, func() { _ = out.SetDeadline(time.Unix(1, 0)) })
+	defer stopInterrupt()
+
+	buf := make([]byte, dnsBufferSize)
+	for attempt := range 2 {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		attemptDeadline := deadline
+		if attempt == 0 {
+			if retryAt := time.Now().Add(dnsRetryAfter); retryAt.Before(attemptDeadline) {
+				attemptDeadline = retryAt
+			}
+		}
+		_ = out.SetDeadline(attemptDeadline)
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		if _, err := out.Write(cleanQuery); err != nil {
+			return nil, false
+		}
+		for {
+			n, err := out.Read(buf)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, false
+				}
+				if attempt == 0 && errors.Is(err, os.ErrDeadlineExceeded) && time.Now().Before(deadline) {
+					break
+				}
+				return nil, false
+			}
+			if meta.TruncatedReply(buf[:n]) {
+				return nil, false
+			}
+			if rebuilt, matched := sandbox.RebuildNameReply(meta, buf[:n], true, maxReplyBytes); matched {
+				return rebuilt, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// answerNameQuery validates one raw DNS query from the sandbox,
+// refuses disallowed queries locally without dialing out, and carries
+// allowed queries upstream over a bound socket to the Resolver on the
+// Interface in use: TCP by default, or UDP first (falling back to TCP
+// on truncation or transport failure) on Interfaces where names are
+// answered with stand-in addresses.
+func (c *carrier) answerNameQuery(f *flow, rawQuery []byte, maxReplyBytes int) ([]byte, bool) {
+	cleanQuery, refusedReply, meta, valid := sandbox.PrepareNameQuery(rawQuery)
+	if !valid {
+		return nil, false
+	}
+	if !c.awaitLease(f) {
+		return nil, false
+	}
+	if refusedReply != nil {
+		return refusedReply, true
+	}
 	if !c.leaves(f) {
 		return nil, false
 	}
-	return sandbox.RebuildNameReply(meta, rawReply, standIns, maxReplyBytes)
+	c.mu.Lock()
+	useName := c.inUse.name
+	standIns := c.standIns[useName]
+	c.mu.Unlock()
+	if useName == "" {
+		return nil, false
+	}
+	dialCtx, stopDial := c.leaseDialContext(f)
+	defer stopDial()
+	exCtx, cancelEx := context.WithTimeout(dialCtx, queryIdle)
+	defer cancelEx()
+
+	var (
+		reply []byte
+		ok    bool
+	)
+	if standIns {
+		reply, ok = c.exchangeNameQueryUDP(exCtx, cleanQuery, meta, maxReplyBytes)
+		if !ok && exCtx.Err() == nil && c.leaves(f) {
+			if rawReply, tcpOK := c.exchangeNameQueryTCP(exCtx, cleanQuery); tcpOK {
+				reply, ok = sandbox.RebuildNameReply(meta, rawReply, true, maxReplyBytes)
+			}
+		}
+	} else {
+		if rawReply, tcpOK := c.exchangeNameQueryTCP(exCtx, cleanQuery); tcpOK {
+			reply, ok = sandbox.RebuildNameReply(meta, rawReply, false, maxReplyBytes)
+		}
+	}
+	if !ok {
+		return nil, false
+	}
+	c.mu.Lock()
+	sameUse := c.inUse.name == useName && c.standIns[c.inUse.name] == standIns
+	c.mu.Unlock()
+	if !sameUse || f.ctx.Err() != nil || !c.leaves(f) {
+		return nil, false
+	}
+	return reply, true
 }
 
 // handleTCPNameQuery serves RFC 1035 TCP-framed name queries to the

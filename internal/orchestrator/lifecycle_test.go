@@ -1756,6 +1756,52 @@ func TestTimezoneTimeoutMessageDiffersFromGatekeeperReadiness(t *testing.T) {
 	}
 }
 
+// Auto-discovered timezones share sandbox.ValidTimezone with manual
+// configs: non-zones and wrong-case names are rejected while canonical
+// IANA names are accepted.
+func TestAutoTimezoneUsesSandboxValidTimezone(t *testing.T) {
+	run := func(t *testing.T, id, tz string) error {
+		t.Helper()
+		d := newPodDaemon(t)
+		d.onGatekeeperStart = func(c *fakeContainer) {
+			c.pushLog(`{"ready":{"rulesetHash":"hash1"}}`)
+			c.pushLog(`{"gate":{"open":true,"interface":"en0","interfaceChange":1,"exitAddress":"203.0.113.7"}}`)
+			c.pushLog(fmt.Sprintf(`{"ready":{"rulesetHash":"hash1","timezone":%q}}`, tz))
+		}
+		o, err := New(context.Background(), d.endpoint(), func(sandbox.Update) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { o.Close(context.Background()) })
+		if err := o.LoadBackstop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		cfg := testSandboxConfig(id)
+		cfg.Clock = sandbox.ClockPolicy{
+			Timezone:         sandbox.TimezoneAuto,
+			TimezoneProbeURL: "https://ipapi.co/timezone",
+		}
+		opts, _ := testStartOptions()
+		return o.Start(context.Background(), cfg, nil, opts)
+	}
+
+	for _, bad := range []string{"Local", "Factory", "localtime", "posixrules", "posix/UTC", "right/UTC", "europe/berlin"} {
+		t.Run("reject_"+bad, func(t *testing.T) {
+			err := run(t, "tz-bad", bad)
+			if err == nil || !strings.Contains(err.Error(), "not an IANA timezone") {
+				t.Errorf("Start with probe timezone %q = %v, want not an IANA timezone error", bad, err)
+			}
+		})
+	}
+	for _, good := range []string{"UTC", "Europe/Berlin"} {
+		t.Run("accept_"+good, func(t *testing.T) {
+			if err := run(t, "tz-good", good); err != nil {
+				t.Errorf("Start with probe timezone %q failed: %v", good, err)
+			}
+		})
+	}
+}
+
 // When Docker returns 409 Conflict ("removal of container ... is already in
 // progress"), removeContainer waits until Docker confirms the container is
 // gone (NotFound) and returns nil, retries if the container remains outside

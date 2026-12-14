@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"zeolite/internal/sandbox"
 )
@@ -139,11 +141,15 @@ func commandLine(pid int) []string {
 // has a process left, which agent runs in it: the agent among its
 // processes, the lowest process ID first where there are several. It
 // scans /proc once per report and removes session files whose shell has
-// exited or whose leader PID has been reused.
-func sessionStates() []sandbox.SessionState {
+// exited or whose leader PID has been reused. When process discovery
+// fails, every session record is preserved and the error is returned.
+func sessionStates() ([]sandbox.SessionState, error) {
 	entries, err := os.ReadDir(sessionDir)
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	type recorded struct {
 		id   string
@@ -167,35 +173,43 @@ func sessionStates() []sandbox.SessionState {
 		sessions = append(sessions, recorded{id: e.Name(), path: p, rec: rec})
 	}
 	if len(sessions) == 0 {
-		return nil
+		return nil, nil
+	}
+
+	procEntries, err := os.ReadDir(procDir)
+	if err != nil {
+		return nil, err
 	}
 
 	bySession := map[int][]int{}
 	startTimes := map[int]uint64{}
-	if procEntries, err := os.ReadDir(procDir); err == nil {
-		for _, e := range procEntries {
-			pid, err := strconv.Atoi(e.Name())
-			if err != nil {
-				continue
+	var statErr error
+	for _, e := range procEntries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(procDir, e.Name(), "stat"))
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ESRCH) && statErr == nil {
+				statErr = err
 			}
-			raw, err := os.ReadFile(filepath.Join(procDir, e.Name(), "stat"))
-			if err != nil {
-				continue
-			}
-			stat := string(raw)
-			if st, ok := statState(stat); ok && (st == 'Z' || st == 'X') {
-				continue
-			}
-			if start, ok := statStartTime(stat); ok {
-				startTimes[pid] = start
-			}
-			if session, ok := statSession(stat); ok {
-				bySession[session] = append(bySession[session], pid)
-			}
+			continue
+		}
+		stat := string(raw)
+		if st, ok := statState(stat); ok && (st == 'Z' || st == 'X') {
+			continue
+		}
+		if start, ok := statStartTime(stat); ok {
+			startTimes[pid] = start
+		}
+		if session, ok := statSession(stat); ok {
+			bySession[session] = append(bySession[session], pid)
 		}
 	}
 
 	var states []sandbox.SessionState
+	incomplete := false
 	for _, s := range sessions {
 		if s.rec.hasStart {
 			if curStart, alive := startTimes[s.rec.pid]; alive && curStart != s.rec.startTime {
@@ -205,6 +219,10 @@ func sessionStates() []sandbox.SessionState {
 		}
 		members := bySession[s.rec.pid]
 		if len(members) == 0 {
+			if statErr != nil {
+				incomplete = true
+				continue
+			}
 			os.Remove(s.path)
 			continue
 		}
@@ -218,6 +236,9 @@ func sessionStates() []sandbox.SessionState {
 		}
 		states = append(states, state)
 	}
+	if incomplete {
+		return nil, statErr
+	}
 	sort.Slice(states, func(i, j int) bool { return states[i].ID < states[j].ID })
-	return states
+	return states, nil
 }

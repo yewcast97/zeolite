@@ -203,7 +203,7 @@ func latency(d time.Duration) string {
 }
 
 // streamPacks are the packs the sandbox was started with that have a
-// Viewport Stream, which a Pane can show.
+// Viewport Stream, which the standalone Viewport window can show.
 func (v *sandboxView) streamPacks() []pack.Manifest {
 	var out []pack.Manifest
 	for _, name := range v.running.Packs {

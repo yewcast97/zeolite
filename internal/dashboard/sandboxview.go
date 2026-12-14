@@ -44,9 +44,10 @@ type sandboxView struct {
 	seenExits map[string][]string
 
 	// The Setup's form.
-	draft *draft
-	errs  []sandbox.FieldError
-	saved bool
+	draft       *draft
+	errs        []sandbox.FieldError
+	saved       bool
+	pendingSave uint64
 
 	// The Sandbox Terminal: the Panes.
 	// sessions are the sandbox's Terminal Sessions, in the order they
@@ -318,58 +319,47 @@ func (v *sandboxView) view() {
 // place, and the page again: its glyph is in the accent color, on a
 // ground of its own, while what it shows is shown.
 func toggle(key string, g glyph, label string, on func() bool) ui.Element {
-	t := windowTheme
-	active := false
-	b := ui.ButtonBase().Key(key).Style(
-		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
-		s.Radius(t.Radius),
-		s.Hover(s.Background(s.Palette.SurfaceHover)),
-		s.Pressed(s.Background(s.Palette.SurfacePressed)),
-		s.Dynamic(func() s.Attr {
-			if on() {
-				return s.Background(t.SurfacePressed)
-			}
-			return s.Attr{}
-		}),
-	).Label(label).Tooltip(label)
-	b.Draw(func(p *ui.Painter, r ui.Rect) {
-		color := t.Text
-		if active {
-			color = t.Accent
-		}
-		g.paint(color, glyphCell)(p, r)
-	})
-	ui.Watch(on, func(now, _ bool) {
-		active = now
-		b.Repaint()
-	})
-	return b
+	return dimmableToggle(key, g, label, nil, nil, on)
 }
 
 // dimmableToggle is a Header control that highlights in the accent color
-// while active (such as the open Viewport window) and explains in its
-// tooltip when disabled.
+// while active (such as the open Viewport window) and, when why is
+// non-nil, disables itself and explains why in its tooltip.
 func dimmableToggle(key string, g glyph, label string, tip, why func() string, on func() bool) ui.Element {
 	t := windowTheme
 	active := false
-	b := ui.ButtonBase().Key(key).Style(
+	attrs := []s.Attr{
 		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
 		s.Radius(t.Radius),
 		s.Hover(s.Background(s.Palette.SurfaceHover)),
 		s.Pressed(s.Background(s.Palette.SurfacePressed)),
-		s.Disabled(s.Background(s.Transparent)),
-		s.Dynamic(func() s.Attr {
-			if on() {
-				return s.Background(t.SurfacePressed)
-			}
-			return s.Attr{}
-		}),
-	).Label(label).Tooltip(func() string {
-		if w := why(); w != "" {
-			return w
+	}
+	if why != nil {
+		attrs = append(attrs, s.Disabled(s.Background(s.Transparent)))
+	}
+	attrs = append(attrs, s.Dynamic(func() s.Attr {
+		if on() {
+			return s.Background(t.SurfacePressed)
 		}
-		return tip()
-	}).Disabled(func() bool { return why() != "" })
+		return s.Attr{}
+	}))
+	b := ui.ButtonBase().Key(key).Style(attrs...).Label(label)
+	switch {
+	case why != nil:
+		b.Tooltip(func() string {
+			if w := why(); w != "" {
+				return w
+			}
+			if tip != nil {
+				return tip()
+			}
+			return label
+		}).Disabled(func() bool { return why() != "" })
+	case tip != nil:
+		b.Tooltip(tip)
+	default:
+		b.Tooltip(label)
+	}
 	b.Draw(func(p *ui.Painter, r ui.Rect) {
 		color := t.Text
 		if active {

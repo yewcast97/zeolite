@@ -5,6 +5,7 @@ package configstore
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -61,6 +62,22 @@ func (s *Store) Load() ([]sandbox.Config, error) {
 	return s.load()
 }
 
+// checkIdentities validates that every sandbox config has a valid,
+// unique ID while still permitting incomplete Setup drafts.
+func checkIdentities(configs []sandbox.Config) error {
+	seen := make(map[string]bool, len(configs))
+	for _, cfg := range configs {
+		if !sandbox.ValidID(cfg.ID) {
+			return fmt.Errorf("invalid sandbox ID %q", cfg.ID)
+		}
+		if seen[cfg.ID] {
+			return fmt.Errorf("duplicate sandbox ID %q", cfg.ID)
+		}
+		seen[cfg.ID] = true
+	}
+	return nil
+}
+
 func (s *Store) load() (configs []sandbox.Config, err error) {
 	defer func() { s.loaded, s.loadErr = true, err }()
 	data, err := os.ReadFile(filepath.Join(s.dir, sandboxesFile))
@@ -71,6 +88,9 @@ func (s *Store) load() (configs []sandbox.Config, err error) {
 		return nil, err
 	}
 	if err := json.Unmarshal(data, &configs); err != nil {
+		return nil, err
+	}
+	if err := checkIdentities(configs); err != nil {
 		return nil, err
 	}
 	return configs, nil
@@ -86,6 +106,9 @@ func (s *Store) Save(configs []sandbox.Config) error {
 	}
 	if s.loadErr != nil {
 		return s.loadErr
+	}
+	if err := checkIdentities(configs); err != nil {
+		return err
 	}
 	if configs == nil {
 		configs = []sandbox.Config{}

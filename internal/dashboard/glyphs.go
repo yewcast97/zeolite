@@ -145,7 +145,8 @@ var (
 		"#......#",
 		"########",
 	}
-	// glyphViewport is a globe: a Pane that shows a browser.
+	// glyphViewport is a globe: the Header control that opens the
+	// standalone Viewport window.
 	glyphViewport = glyph{
 		"..####..",
 		".#.##.#.",

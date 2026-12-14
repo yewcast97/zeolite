@@ -234,8 +234,17 @@ func newDraft(cfg sandbox.Config, packs []pack.Manifest) *draft {
 	for _, name := range cfg.Packs {
 		enabled[name] = true
 	}
+	known := make(map[string]bool, len(packs))
 	for _, m := range packs {
+		known[m.Name] = true
 		d.packs = append(d.packs, &packDraft{manifest: m, enabled: ui.NewSignal(enabled[m.Name])})
+	}
+	for _, name := range cfg.Packs {
+		if name == "" || known[name] {
+			continue
+		}
+		known[name] = true
+		d.packs = append(d.packs, &packDraft{manifest: pack.Manifest{Name: name, Title: name}, enabled: ui.NewSignal(true)})
 	}
 	return d
 }
@@ -378,20 +387,19 @@ func (v *sandboxView) save() bool {
 			})
 		}
 	}
-	v.errs, v.saved = errs, false
+	v.errs, v.saved, v.pendingSave = errs, false, 0
 	if len(errs) > 0 {
 		v.d.touch()
 		return false
 	}
 	*cfg = next
-	v.saved = true
 	// A new folder that was saved is one of those there are from here on.
 	if v.draft.folderChoice.Peek() == sharedFolderNew {
 		v.draft.folderChoice.Set(next.SharedFolder)
 		v.draft.newFolder.Set("")
 	}
+	v.pendingSave = v.d.save()
 	v.d.touch()
-	v.d.save()
 	return true
 }
 

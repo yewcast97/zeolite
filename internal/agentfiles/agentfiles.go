@@ -120,8 +120,6 @@ type dirFrame struct {
 	fd       int
 	loosened bool
 	failed   map[string]bool
-	listed   bool
-	subdirs  []string
 }
 
 // dirStack tracks ancestor directory descriptors with a bounded number
@@ -468,87 +466,6 @@ func removeTree(rootFd int, name string, volume int32) error {
 		}
 	}
 	return firstErr
-}
-
-// loosen takes from the entry of a name in a folder, and from all under
-// it, what keeps a tree from being deleted: the flags that forbid it,
-// any access control list, and a folder's mode. What cannot be loosened
-// is left: deleting the tree then says why it could not.
-//
-// Every step names an entry by its folder's descriptor and its own name,
-// and takes the entry itself where it is a link: nothing outside the
-// tree is listed or changed, whatever a link in it leads to. And the
-// walk stays on one volume, the one its first folder is on: an entry on
-// another is where a disk is mounted, and is left as it is with all
-// under it.
-func loosen(folder int, name string, volume int32) {
-	// A name with a separator in it is a path, and one that begins with
-	// a separator is taken from the root of this Mac whatever folder it
-	// is given with: neither is ever an entry's name.
-	if !entryName(name) {
-		return
-	}
-	var entry unix.Stat_t
-	if unix.Fstatat(folder, name, &entry, unix.AT_SYMLINK_NOFOLLOW) != nil || entry.Dev != volume {
-		return
-	}
-	loosenStat(folder, name, entry)
-	if entry.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return
-	}
-
-	stack := newDirStack(folder, volume)
-	defer stack.closeAll()
-	stack.push(name)
-	stack.frames[1].loosened = true
-
-	for len(stack.frames) > 1 {
-		top := len(stack.frames) - 1
-		if !stack.frames[top].listed {
-			stack.frames[top].listed = true
-			listDir, err := stack.openListDir(top)
-			if err != nil {
-				stack.pop()
-				continue
-			}
-			for {
-				names, readErr := listDir.Readdirnames(readdirBatch)
-				if len(names) > 0 {
-					curFd, err := stack.ensureOpen(top, -1)
-					if err != nil {
-						break
-					}
-					for _, child := range names {
-						if !entryName(child) {
-							continue
-						}
-						var childStat unix.Stat_t
-						if unix.Fstatat(curFd, child, &childStat, unix.AT_SYMLINK_NOFOLLOW) != nil || childStat.Dev != volume {
-							continue
-						}
-						loosenStat(curFd, child, childStat)
-						if childStat.Mode&unix.S_IFMT == unix.S_IFDIR {
-							stack.frames[top].subdirs = append(stack.frames[top].subdirs, child)
-						}
-					}
-				}
-				if readErr != nil {
-					break
-				}
-			}
-			listDir.Close()
-		}
-		subdirs := stack.frames[top].subdirs
-		if len(subdirs) == 0 {
-			stack.pop()
-			continue
-		}
-		last := len(subdirs) - 1
-		sub := subdirs[last]
-		stack.frames[top].subdirs = subdirs[:last]
-		stack.push(sub)
-		stack.frames[len(stack.frames)-1].loosened = true
-	}
 }
 
 // loosenOne loosens one entry in folder when it stays on volume.

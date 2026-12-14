@@ -23,6 +23,25 @@ type NameQuery struct {
 // rebuilt upstream query.
 func (q NameQuery) UpstreamID() uint16 { return q.upstreamID }
 
+// TruncatedReply reports whether rawReply is a matching DNS response for
+// q with the Truncated (TC) bit set, signaling that the caller should
+// retry the query over TCP.
+func (q NameQuery) TruncatedReply(rawReply []byte) bool {
+	var p dnsmessage.Parser
+	rhdr, err := p.Start(rawReply)
+	if err != nil || !rhdr.Response || rhdr.ID != q.upstreamID || rhdr.OpCode != 0 || !rhdr.Truncated {
+		return false
+	}
+	qs, err := p.AllQuestions()
+	if err != nil || len(qs) != 1 ||
+		qs[0].Type != q.question.Type ||
+		qs[0].Class != q.question.Class ||
+		!strings.EqualFold(qs[0].Name.String(), q.question.Name.String()) {
+		return false
+	}
+	return true
+}
+
 // isReverseLookup reports whether name falls under the IPv4 or IPv6
 // reverse-lookup trees.
 func isReverseLookup(name string) bool {

@@ -450,60 +450,9 @@ func TestRemoveFollowsNoLink(t *testing.T) {
 	}
 }
 
-// The walk stays on the volume it began on. A disk mounted in the tree
-// shows as an entry on another volume: told that the tree is on another
-// than the one it began on, the walk changes nothing of it, not a mode
-// and not a flag; told the volume it is on, it loosens all of it.
-func TestTheWalkStaysOnItsVolume(t *testing.T) {
-	l := newLeft(t)
-	inner := l.dir(filepath.Join(l.tree, "inner"))
-	kept := l.file(filepath.Join(inner, "kept"))
-	l.flag(kept, unix.UF_IMMUTABLE)
-	l.mode(inner, 0o500)
-	l.flag(inner, unix.UF_APPEND)
-	l.mode(l.tree, 0o550)
-
-	folder, err := unix.Open(l.folder, unix.O_RDONLY|unix.O_DIRECTORY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(folder)
-	var st unix.Stat_t
-	if err := unix.Fstat(folder, &st); err != nil {
-		t.Fatal(err)
-	}
-	is := func(when string, treeMode, innerMode os.FileMode, innerFlags, keptFlags uint32) {
-		t.Helper()
-		if got := modeOf(t, l.tree); got != treeMode {
-			t.Errorf("%s the tree's mode is %o, want %o", when, got, treeMode)
-		}
-		if mode, flags := modeOf(t, inner), flagsOf(t, inner); mode != innerMode || flags != innerFlags {
-			t.Errorf("%s a folder in it has the mode %o and the flags %#x, want %o and %#x", when, mode, flags, innerMode, innerFlags)
-		}
-		if got := flagsOf(t, kept); got != keptFlags {
-			t.Errorf("%s a file in it has the flags %#x, want %#x", when, got, keptFlags)
-		}
-	}
-	loosen(folder, "tree", st.Dev+1)
-	is("taken for another volume's,", 0o550, 0o500, unix.UF_APPEND, unix.UF_IMMUTABLE)
-	aclTree := l.dir(filepath.Join(l.folder, "acl-tree"))
-	aclFile := l.file(filepath.Join(aclTree, "acl-kept"))
-	l.denyACL(aclFile, kauthVnodeDelete)
-	loosen(folder, "acl-tree", st.Dev+1)
-	if err := os.Remove(aclFile); err == nil {
-		t.Error("loosen on another volume stripped the ACL")
-	}
-	loosen(folder, "tree", st.Dev)
-	is("on its own volume,", 0o700, 0o700, 0, 0)
-	loosen(folder, "acl-tree", st.Dev)
-	if err := os.Remove(aclFile); err != nil {
-		t.Errorf("after loosen on its own volume, the ACL still prevented deleting: %v", err)
-	}
-}
-
 // Removing a tree stays on the volume it began on: an entry whose
-// device number differs is neither loosened nor traversed nor deleted,
-// while one on the same volume is deleted.
+// device number differs is neither loosened (mode, flags, or ACL) nor
+// traversed nor deleted, while one on the same volume is deleted.
 func TestRemoveStaysOnItsVolume(t *testing.T) {
 	l := newLeft(t)
 	inner := l.dir(filepath.Join(l.tree, "inner"))
@@ -512,6 +461,10 @@ func TestRemoveStaysOnItsVolume(t *testing.T) {
 	l.mode(inner, 0o500)
 	l.flag(inner, unix.UF_APPEND)
 	l.mode(l.tree, 0o550)
+
+	aclTree := l.dir(filepath.Join(l.folder, "acl-tree"))
+	aclFile := l.file(filepath.Join(aclTree, "acl-kept"))
+	l.denyACL(aclFile, kauthVnodeDelete)
 
 	folder, err := unix.Open(l.folder, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
@@ -534,11 +487,23 @@ func TestRemoveStaysOnItsVolume(t *testing.T) {
 	if got := flagsOf(t, kept); got != unix.UF_IMMUTABLE {
 		t.Errorf("kept's flags changed to %#x", got)
 	}
+	if err := removeTree(folder, "acl-tree", st.Dev+1); err == nil {
+		t.Fatal("removing an ACL-protected entry taken for another volume's succeeded")
+	}
+	if err := os.Remove(aclFile); err == nil {
+		t.Error("removeTree on another volume stripped the ACL")
+	}
 	if err := removeTree(folder, "tree", st.Dev); err != nil {
 		t.Fatalf("removing on its own volume: %v", err)
 	}
 	if _, err := os.Lstat(l.tree); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the tree is still there (%v)", err)
+	}
+	if err := removeTree(folder, "acl-tree", st.Dev); err != nil {
+		t.Fatalf("removing ACL tree on its own volume: %v", err)
+	}
+	if _, err := os.Lstat(aclTree); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the ACL tree is still there (%v)", err)
 	}
 }
 

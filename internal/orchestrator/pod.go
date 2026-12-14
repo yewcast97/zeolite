@@ -1087,7 +1087,7 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 		if err != nil {
 			return "", fmt.Errorf("reading the timezone of the exit address: %w", err)
 		}
-		if _, err := time.LoadLocation(r.Timezone); err != nil || r.Timezone == "Local" {
+		if !sandbox.ValidTimezone(r.Timezone) {
 			return "", fmt.Errorf("the timezone probe answered %q, which is not an IANA timezone", r.Timezone)
 		}
 		timezone = r.Timezone

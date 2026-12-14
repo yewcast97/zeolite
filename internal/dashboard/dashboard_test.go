@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -86,6 +87,8 @@ type fakeBackend struct {
 	// stopPause, if set, runs in Stop() before mutating state or emitting the
 	// stopped update so tests can render frames while a stop is in flight.
 	stopPause func()
+	// savePause, if set, runs in Save() before recording or failing the write.
+	savePause func()
 	// selected is what the browser's page says is selected in it, and
 	// closeErr what closing a Browser Tab answers.
 	selected string
@@ -103,9 +106,26 @@ func (b *fakeBackend) Interfaces() []Interface {
 	}
 }
 
-func (b *fakeBackend) Validate(cfg sandbox.Config) []sandbox.FieldError { return cfg.Validate() }
+func (b *fakeBackend) Validate(cfg sandbox.Config) []sandbox.FieldError {
+	errs := cfg.Validate()
+	for _, name := range cfg.Packs {
+		if !slices.ContainsFunc(b.packs, func(m pack.Manifest) bool { return m.Name == name }) {
+			errs = append(errs, sandbox.FieldError{
+				Field:   sandbox.FieldPacks,
+				Message: fmt.Sprintf("there is no Capability Pack named %q", name),
+			})
+		}
+	}
+	return errs
+}
 
 func (b *fakeBackend) Save(configs []sandbox.Config) error {
+	b.mu.Lock()
+	pause := b.savePause
+	b.mu.Unlock()
+	if pause != nil {
+		pause()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.saveErr != nil {
@@ -1288,7 +1308,7 @@ func TestSetupShowsErrorsOnTheirFieldsAndRefusesToSave(t *testing.T) {
 	h.find("Timezone", "berlin")
 	h.replace("Name", "研究")
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 && h.tt.HasText("Saved.") })
 	got := h.backend.lastSaved()[0]
 	if got.Gate.Resolver != "9.9.9.9" || got.Clock.Timezone != "Europe/Berlin" || got.Name != "研究" || got.ID != "s1" {
 		t.Errorf("saved %+v", got)
@@ -1296,6 +1316,80 @@ func TestSetupShowsErrorsOnTheirFieldsAndRefusesToSave(t *testing.T) {
 	if !h.tt.HasText("Saved.") || h.tt.HasText("Not saved: see the fields marked above.") {
 		t.Errorf("after a good save the form shows %q", h.tt.Texts())
 	}
+}
+
+// A saved config referencing a missing Capability Pack keeps that pack
+// checked in Setup so saving an unrelated field surfaces the missing-pack
+// error instead of silently dropping it; unchecking it lets the user save.
+func TestSetupRetainsMissingCapabilityPackUntilUnchecked(t *testing.T) {
+	browser := browserPack(t)
+	cfg := gated("s1", "Research")
+	cfg.Packs = []string{browser.Name, "custom-missing"}
+	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	saves := h.backend.saveCount()
+
+	if !h.tt.HasText("custom-missing") {
+		t.Fatalf("missing Capability Pack not shown in Setup: %q", h.tt.Texts())
+	}
+	h.replace("Name", "Renamed")
+	h.click("Save")
+	if !h.tt.HasText(`there is no Capability Pack named "custom-missing"`) || !h.tt.HasText("Not saved: see the fields marked above.") {
+		t.Fatalf("saving with a missing pack did not show validation error: %q", h.tt.Texts())
+	}
+	if h.backend.saveCount() != saves || !slices.Contains(h.d.configs[0].Packs, "custom-missing") {
+		t.Fatalf("missing pack was silently dropped or saved: saves=%d packs=%v", h.backend.saveCount(), h.d.configs[0].Packs)
+	}
+
+	// Unchecking the missing pack removes it and allows saving.
+	h.click("custom-missing")
+	h.click("Save")
+	h.settle("saved after unchecking missing pack", func() bool {
+		return h.backend.saveCount() == saves+1 && h.tt.HasText("Saved.")
+	})
+	if got := h.backend.lastSaved()[0]; got.Name != "Renamed" || !slices.Equal(got.Packs, []string{browser.Name}) {
+		t.Errorf("saved config = %+v", got)
+	}
+}
+
+// Setup shows "Saved." only after asynchronous persistence succeeds,
+// never while a write is still in flight or after persistence fails.
+func TestSetupShowsSavedOnlyAfterPersistenceSucceeds(t *testing.T) {
+	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	h.backend.mu.Lock()
+	h.backend.saveErr = errors.New("disk full")
+	h.backend.savePause = func() {
+		close(started)
+		<-release
+	}
+	h.backend.mu.Unlock()
+
+	h.replace("Name", "Updated")
+	h.click("Save")
+	<-started
+	h.tt.Frame()
+	if h.tt.HasText("Saved.") {
+		t.Fatalf("Setup showed Saved. while Backend.Save was still in flight: %q", h.tt.Texts())
+	}
+
+	close(release)
+	h.settle("save error banner", func() bool {
+		return h.tt.HasText("Saving the sandboxes failed: disk full")
+	})
+	if h.tt.HasText("Saved.") {
+		t.Fatalf("Setup showed Saved. after Backend.Save failed: %q", h.tt.Texts())
+	}
+
+	// Once persistence succeeds, the error banner clears and Saved. appears.
+	h.backend.mu.Lock()
+	h.backend.saveErr = nil
+	h.backend.savePause = nil
+	h.backend.mu.Unlock()
+	h.click("Save")
+	h.settle("persisted save confirmation", func() bool {
+		return h.tt.HasText("Saved.") && !h.tt.HasText("Saving the sandboxes failed: disk full")
+	})
 }
 
 // The exit addresses expected at a way out are typed, or taken from what
@@ -2471,7 +2565,7 @@ func TestSeveralSandboxesAreGivenOneSharedFolder(t *testing.T) {
 	saves := h.backend.saveCount()
 	h.giveFolder("research")
 	h.click("Save")
-	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
+	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 && h.tt.HasText("Saved.") })
 	if got := h.backend.lastSaved(); got[0].SharedFolder != "research" || got[1].SharedFolder != "research" {
 		t.Errorf("saved %+v", got)
 	}
@@ -3328,9 +3422,9 @@ func TestCheckStartsTheSandboxWithItsSetupShown(t *testing.T) {
 		t.Errorf("with its gate locked the Setup says %q", h.tt.Texts())
 	}
 	h.click("Save")
-	if !h.tt.HasText("Saved. Restart or click Check to apply.") {
-		t.Errorf("saving a running sandbox showed %q", h.tt.Texts())
-	}
+	h.settle("the running sandbox config to be saved", func() bool {
+		return h.tt.HasText("Saved. Restart or click Check to apply.")
+	})
 	// The gate opens: the line holds, and says what the gate does.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", ExitAddress: "203.0.113.7"}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &open})
@@ -4470,14 +4564,14 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 
 // A link that a sandbox's user Command-clicks in a Pane is never opened
 // by this Mac. A web address, as it was printed, where the sandbox has a
-// browser, opens in a new Browser Tab of that browser: in a Pane that is
-// added for it beside the one that was clicked in, or below it, and
-// from then on in the first Pane that shows the browser. Without the key
-// nothing happens. Anything else that was clicked, a web address no Pane
-// can show, and every link of a sandbox that has no browser, goes to
-// this Mac's clipboard, and the Pane's strip says so for a moment. The
-// address reaches the browser, and is in the window only where the
-// browser's own words are: the Address Bar.
+// ready browser (and enough memory, or its Viewport window is already
+// shown), opens in a new Browser Tab in the standalone Viewport window
+// without dividing Panes. Without the key nothing happens. Anything else
+// that was clicked, a web address while the browser is unavailable or
+// memory is nearly full, and every link of a sandbox that has no browser,
+// goes to this Mac's clipboard, and the Pane's strip says so for a
+// moment. The address reaches the browser, and is in the window only
+// where the browser's own words are: the Address Bar.
 func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	browser := browserPack(t)
 	cfg := gated("s1", "Research")

@@ -250,9 +250,9 @@ func (v *sandboxView) setupView() {
 							switch {
 							case len(v.errs) > 0:
 								ui.Text("Not saved: see the fields marked above.").Style(s.TextColor(t.Danger))
-							case v.saved && running(v.status.State):
+							case v.saved && v.d.saveProblem == "" && running(v.status.State):
 								ui.Text("Saved. Restart or click Check to apply.").Style(s.TextColor(t.TextMuted))
-							case v.saved:
+							case v.saved && v.d.saveProblem == "":
 								ui.Text("Saved.").Style(s.TextColor(t.TextMuted))
 							}
 						})

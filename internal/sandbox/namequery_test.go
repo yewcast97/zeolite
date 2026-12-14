@@ -265,6 +265,25 @@ func TestRebuildNameReplyFiltersAddressesAndHandlesTruncation(t *testing.T) {
 	if !parsedTrunc.Truncated || parsedTrunc.ID != 0xabcd || len(parsedTrunc.Answers) != 0 {
 		t.Errorf("truncated reply = %+v (answers=%d)", parsedTrunc.Header, len(parsedTrunc.Answers))
 	}
+
+	// TruncatedReply matches TC=1 responses with the right upstream ID and question.
+	tcReply := packQuery(t, dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: meta.UpstreamID(), Response: true, Truncated: true},
+		Questions: []dnsmessage.Question{q},
+	})
+	if !meta.TruncatedReply(tcReply) {
+		t.Error("TruncatedReply returned false for matching TC=1 reply")
+	}
+	if meta.TruncatedReply(upstreamReply) {
+		t.Error("TruncatedReply returned true for non-truncated reply")
+	}
+	wrongTC := packQuery(t, dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: meta.UpstreamID() ^ 1, Response: true, Truncated: true},
+		Questions: []dnsmessage.Question{q},
+	})
+	if meta.TruncatedReply(wrongTC) {
+		t.Error("TruncatedReply returned true for mismatched transaction ID")
+	}
 }
 
 func TestRebuildNameReplyFiltersPrivateAAAACNAMEAndSOA(t *testing.T) {

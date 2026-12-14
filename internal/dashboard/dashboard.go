@@ -11,6 +11,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -40,8 +41,9 @@ type Dashboard struct {
 
 	configs []sandbox.Config
 	// saves holds the latest pending snapshot. Only the UI thread sends or closes it.
-	saves     chan []sandbox.Config
+	saves     chan saveRequest
 	savesDone chan struct{}
+	saveSeq   atomic.Uint64
 	views     map[string]*sandboxView
 	// selected is what the page shows: the ID of a sandbox, or the key
 	// of a Shared Folder.
@@ -86,8 +88,8 @@ type Dashboard struct {
 // New returns a dashboard of the saved configs. update is how goroutines
 // reach the main thread: mygo.Window.Update, once the window exists.
 // setMinimum is told the smallest the window may be, whenever that
-// changes: a page whose Panes show a browser needs more than
-// MinWindowWidth by MinWindowHeight.
+// changes: a page with divided Panes may need more than MinWindowWidth
+// by MinWindowHeight.
 func New(backend Backend, configs []sandbox.Config, update func(func()), setMinimum func(width, height int)) *Dashboard {
 	d := &Dashboard{
 		backend:        backend,
@@ -257,33 +259,55 @@ func newID() string {
 	return "s" + hex.EncodeToString(raw)
 }
 
+type saveRequest struct {
+	seq     uint64
+	configs []sandbox.Config
+}
+
 // save writes the configs, and shows what went wrong if it could not.
-func (d *Dashboard) save() {
+// It returns the sequence number of the queued snapshot so a sandbox
+// view only confirms "Saved." once a snapshot at or after it persists.
+func (d *Dashboard) save() uint64 {
 	configs := make([]sandbox.Config, len(d.configs))
 	for i, cfg := range d.configs {
 		configs[i] = copyConfig(cfg)
 	}
 	if d.saves == nil {
-		d.saves = make(chan []sandbox.Config, 1)
+		d.saves = make(chan saveRequest, 1)
 		d.savesDone = make(chan struct{})
 		go d.writeConfigs(d.saves, d.savesDone)
 	}
+	seq := d.saveSeq.Add(1)
 	// Replace any snapshot that the writer has not started.
 	select {
 	case <-d.saves:
 	default:
 	}
-	d.saves <- configs
+	d.saves <- saveRequest{seq: seq, configs: configs}
+	return seq
 }
 
-func (d *Dashboard) writeConfigs(saves <-chan []sandbox.Config, done chan<- struct{}) {
+func (d *Dashboard) writeConfigs(saves <-chan saveRequest, done chan<- struct{}) {
 	defer close(done)
-	for configs := range saves {
-		err := d.backend.Save(configs)
+	for req := range saves {
+		err := d.backend.Save(req.configs)
 		d.update(func() {
-			d.saveProblem = ""
 			if err != nil {
 				d.saveProblem = "Saving the sandboxes failed: " + err.Error()
+				for _, v := range d.views {
+					if v.pendingSave <= req.seq {
+						v.pendingSave = 0
+					}
+					v.saved = false
+				}
+				return
+			}
+			d.saveProblem = ""
+			for _, v := range d.views {
+				if v.pendingSave > 0 && v.pendingSave <= req.seq {
+					v.pendingSave = 0
+					v.saved = true
+				}
 			}
 		})
 	}

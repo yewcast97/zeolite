@@ -110,12 +110,18 @@ func run() error {
 
 	ticker := time.NewTicker(reportInterval)
 	defer ticker.Stop()
+	var lastSessions []sandbox.SessionState
 	for {
 		status := sandbox.WorkstationStatus{Clock: time.Now().Format(time.RFC3339)}
 		for _, d := range daemons {
 			status.Daemons = append(status.Daemons, d.state())
 		}
-		status.Sessions = sessionStates()
+		if sessions, err := sessionStates(); err == nil {
+			lastSessions = sessions
+		} else {
+			fmt.Fprintln(os.Stderr, "supervisor:", err)
+		}
+		status.Sessions = lastSessions
 		status.MemoryUsed, status.MemoryLimit = memoryIn(controlGroup)
 		report(sandbox.SupervisorReport{Status: &status})
 		<-ticker.C

@@ -65,7 +65,7 @@ type pane struct {
 	// focus is the terminal's view, by which a session that just came
 	// into the Pane is given the keyboard, and box the Pane as the window
 	// lays it out, which says whether the keyboard is in it. wantFocus
-	// holds a pending focus request until the terminal or viewport mounts.
+	// holds a pending focus request until the terminal mounts.
 	focus     ui.Element
 	box       ui.Element
 	wantFocus bool
@@ -200,8 +200,8 @@ func (v *sandboxView) openShell(p *pane, from string) {
 			opts.OnBell = asks
 			opts.OnNotify = func(_, _ string) { asks() }
 			// A link its user Command-clicks opens in the sandbox's own
-			// browser, where a Pane shows it or can, and nowhere on this
-			// Mac.
+			// browser, in the standalone Viewport window, and nowhere on
+			// this Mac.
 			opts.OpenLink = s.openLink
 			term, err := d.newTerminal(opts)
 			if err != nil {
