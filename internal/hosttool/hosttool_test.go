@@ -48,6 +48,16 @@ func TestMain(m *testing.M) {
 		}
 	case "acl":
 		probeACL()
+	case "hostfacts":
+		probeHostFacts()
+	case "setsid":
+		if _, err := unix.Setsid(); err != nil {
+			os.Exit(1)
+		}
+	case "setpgid":
+		if err := unix.Setpgid(0, 0); err != nil {
+			os.Exit(1)
+		}
 	default:
 		probe()
 	}
@@ -323,6 +333,37 @@ func setDenyDeleteACL(path string, deny bool) error {
 		return errno
 	}
 	return nil
+}
+
+// probeHostFacts checks host-identifying sysctls and process-group/session
+// escape syscalls. The setsid and setpgid checks run in a child process that
+// is not a process group leader so both succeed outside the Wall.
+func probeHostFacts() {
+	say := func(name string, err error) {
+		if err != nil {
+			fmt.Printf("%s refused\n", name)
+			return
+		}
+		fmt.Printf("%s ok\n", name)
+	}
+	for _, item := range []struct{ label, name string }{
+		{"kern-bootargs", "kern.bootargs"},
+		{"vm-loadavg", "vm.loadavg"},
+		{"hw-targettype", "hw.targettype"},
+	} {
+		_, err := unix.SysctlRaw(item.name)
+		say(item.label, err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Printf("setsid refused\nsetpgid refused\n")
+		return
+	}
+	for _, mode := range []string{"setsid", "setpgid"} {
+		cmd := exec.Command(self, "-test.run=^$")
+		cmd.Env = append(os.Environ(), probeEnv+"="+mode)
+		say(mode, cmd.Run())
+	}
 }
 
 // walled is a Tools on folders of the test's, with a sandbox's Shared

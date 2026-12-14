@@ -71,12 +71,14 @@ type gate struct {
 	// must not call the gate.
 	renewed func(time.Duration)
 	held    func(time.Duration)
-	// hold is whether the gate keeps a Hold, and answerDue how long
-	// after an answer the next is due while the probes are answered in
-	// time: the lease of a gate that keeps a Hold is counted from that.
-	// They are set before the gate is used, as the two below.
+	// hold is whether the gate keeps a Hold, answerDue how long after an
+	// answer the next is due while the probes are answered in time, and
+	// quorum how many distinct probe URLs must vouch for an expected
+	// exit address before a lease (or Hold) opens or renews. They are
+	// set before the gate is used, as the three maps below.
 	hold      bool
 	answerDue time.Duration
+	quorum    int
 	// butPhysical names the Interfaces that expect any exit address but a
 	// physical one, and onlyPhysical those that expect this Mac's physical
 	// exit address. They are set before the gate is used.
@@ -100,6 +102,14 @@ type gate struct {
 	pending bool
 	open    bool
 	reason  sandbox.LockReason
+	// locks counts the times the gate has ended its lease (and any Hold)
+	// since it started, so a coalesced lock-and-reopen still cuts flows
+	// at the Carrier.
+	locks uint64
+	// vouched records, per probe URL, the latest probe start time that
+	// answered with an expected exit address on the current change since
+	// the last mismatch or hard lock.
+	vouched map[string]time.Time
 	// ended is true while the kernel has confirmed the end of the lease
 	// and nothing has renewed it since: there is nothing to end again.
 	ended bool
@@ -156,6 +166,7 @@ func newGate(l lease, failed func(error)) *gate {
 		changed: func() {},
 		renewed: func(time.Duration) {},
 		held:    func(time.Duration) {},
+		quorum:  1,
 		reason:  sandbox.LockHeartbeatLost, // until the app is heard from
 	}
 	g.told = g.saidLocked()
@@ -177,6 +188,7 @@ func (g *gate) telemetry() sandbox.GateTelemetry {
 		Held:                  g.heldLocked(),
 		Interface:             g.iface,
 		InterfaceChange:       g.change,
+		Locks:                 g.locks,
 		ExitAddress:           g.exit,
 		ProbeLatency:          g.latency,
 		PhysicalExitAddresses: slices.Sorted(maps.Keys(g.physical)),
@@ -199,9 +211,22 @@ type said struct {
 	reason sandbox.LockReason
 	iface  string
 	change uint64
+	locks  uint64
 }
 
-func (g *gate) saidLocked() said { return said{g.open, g.heldLocked(), g.reason, g.iface, g.change} }
+func (g *gate) saidLocked() said {
+	return said{g.open, g.heldLocked(), g.reason, g.iface, g.change, g.locks}
+}
+
+// expireHoldLocked accounts for a Hold whose deadline has already passed
+// so Locks advances once whether the expiry is observed by a heartbeat,
+// a late answer, or lapse.
+func (g *gate) expireHoldLocked() {
+	if !g.open && !g.heldUntil.IsZero() && !g.now().Before(g.heldUntil) {
+		g.locks++
+		g.heldFrom, g.heldUntil = time.Time{}, time.Time{}
+	}
+}
 
 // heldLocked is whether the Hold lasts while the gate is locked.
 func (g *gate) heldLocked() bool { return !g.open && g.now().Before(g.heldUntil) }
@@ -283,9 +308,16 @@ func (g *gate) heartbeat(h sandbox.Heartbeat) {
 			// Not taken note of: the next heartbeat names it again. The
 			// lease still runs out by itself within its duration.
 			g.failLocked(err)
+			if g.open || !g.heldUntil.IsZero() {
+				g.locks++
+			}
 			g.open, g.reason, g.ended = false, sandbox.LockProbeUnanswered, false
 			g.heldFrom, g.heldUntil = time.Time{}, time.Time{}
+			g.vouched = nil
 		} else {
+			if g.open || !g.heldUntil.IsZero() {
+				g.locks++
+			}
 			g.iface, g.change, g.pending = h.Interface, h.InterfaceChange, false
 			// What the probes saw by the Interface before says nothing
 			// of this one.
@@ -294,9 +326,11 @@ func (g *gate) heartbeat(h sandbox.Heartbeat) {
 			g.heldFrom, g.heldUntil, g.mismatchAt = time.Time{}, time.Time{}, time.Time{}
 			g.exit, g.latency, g.shown = "", 0, time.Time{}
 			g.answers = nil
+			g.vouched = nil
 		}
 	}
 	if !g.pending {
+		g.expireHoldLocked()
 		g.physicalLocked(h)
 		if reason := g.standingLocked(); reason != "" {
 			g.lockLocked(reason)
@@ -350,6 +384,11 @@ func (g *gate) contradictLocked(start time.Time) {
 	if start.After(g.mismatchAt) {
 		g.mismatchAt = start
 	}
+	for u, at := range g.vouched {
+		if !at.After(g.mismatchAt) {
+			delete(g.vouched, u)
+		}
+	}
 	if !g.now().Before(g.heldUntil) || start.Before(g.heldFrom) {
 		return
 	}
@@ -399,8 +438,10 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 	if change != g.change || g.pending || !g.now().Before(start.Add(g.belief())) {
 		return
 	}
+	g.expireHoldLocked()
 	byPhysical := g.butPhysical[g.iface] || g.onlyPhysical[g.iface]
 	if !a.matches || g.unexpectedLocked(a.exit) {
+		g.vouched = nil
 		// An address that is not expected is believed for a lease's
 		// duration at any gate, whatever its own lease lasts.
 		believed := start.Add(sandbox.LeaseDuration)
@@ -431,8 +472,33 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 		g.lockLocked(reason)
 		return
 	}
+	if g.vouched == nil {
+		g.vouched = map[string]time.Time{}
+	}
+	if prev, ok := g.vouched[a.url]; !ok || start.After(prev) {
+		g.vouched[a.url] = start
+	}
+	now := g.now()
+	freshLease, freshHold := 0, 0
+	for u, at := range g.vouched {
+		if !now.Before(at.Add(g.belief())) {
+			delete(g.vouched, u)
+			continue
+		}
+		if !g.mismatchAt.IsZero() && !at.After(g.mismatchAt) {
+			delete(g.vouched, u)
+			continue
+		}
+		if now.Before(at.Add(sandbox.LeaseDuration)) {
+			freshLease++
+		}
+		if g.hold && now.Before(at.Add(sandbox.HoldDuration)) {
+			freshHold++
+		}
+	}
+	need := max(g.quorum, 1)
 	until := g.leaseUntil(start)
-	inTime := g.now().Before(until)
+	inTime := now.Before(until)
 	// Of the answers to the probes sent together, the first is shown.
 	if start.After(g.shown) {
 		g.exit, g.latency, g.shown = a.exit, a.latency, start
@@ -441,14 +507,15 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 	// Hold. An answer to an earlier probe, or a second one to the same,
 	// has nothing to add; one that came too late for the lease renews
 	// the Hold alone, unless a later probe was answered with an address
-	// that is not expected.
+	// that is not expected. Opening or renewing requires at least quorum
+	// distinct probe URLs to vouch for an expected exit address.
 	var leaseFor, holdFor time.Duration
-	if inTime && !(g.open && !until.After(g.until)) {
-		leaseFor = until.Sub(g.now())
+	if freshLease >= need && inTime && !(g.open && !until.After(g.until)) {
+		leaseFor = until.Sub(now)
 	}
 	heldUntil := start.Add(sandbox.HoldDuration)
-	if g.hold && start.After(g.mismatchAt) && heldUntil.After(g.heldUntil) {
-		holdFor = heldUntil.Sub(g.now())
+	if g.hold && freshHold >= need && start.After(g.mismatchAt) && heldUntil.After(g.heldUntil) {
+		holdFor = heldUntil.Sub(now)
 	}
 	if leaseFor == 0 && holdFor == 0 {
 		return
@@ -489,6 +556,7 @@ func (g *gate) lapse() {
 		g.open, g.reason, g.until = false, sandbox.LockProbeUnanswered, time.Time{}
 		return
 	}
+	g.expireHoldLocked()
 	if reason == "" {
 		// Nothing forbids an open gate, and no answer has opened it.
 		reason = sandbox.LockProbeUnanswered
@@ -521,6 +589,9 @@ func (g *gate) standingLocked() sandbox.LockReason {
 // lockLocked ends the lease and the Hold, unless the kernel has
 // confirmed their end already, and says why.
 func (g *gate) lockLocked(reason sandbox.LockReason) {
+	if g.open || !g.heldUntil.IsZero() {
+		g.locks++
+	}
 	if !g.ended {
 		if err := g.lease.end(); err != nil {
 			// Each still runs out by itself within its duration.
@@ -531,4 +602,5 @@ func (g *gate) lockLocked(reason sandbox.LockReason) {
 	}
 	g.open, g.reason, g.until = false, reason, time.Time{}
 	g.heldFrom, g.heldUntil = time.Time{}, time.Time{}
+	g.vouched = nil
 }

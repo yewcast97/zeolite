@@ -1160,3 +1160,81 @@ func TestNameCacheIsScopedToTheInterfaceInUse(t *testing.T) {
 		t.Errorf("after switch back to utun5, dialed %s (poisoned?), want 198.18.0.40", got)
 	}
 }
+
+// Short DNS TTLs refresh sooner than lookupEvery, and entries whose
+// refreshes keep failing expire once their hard deadline passes instead
+// of being reused indefinitely.
+func TestNameCacheHonorsTTLAndExpiresStaleEntries(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Unix(2000, 0)
+	found := netip.MustParseAddr("203.0.113.80")
+	ttl := 15 * time.Second
+	var fail error
+	var connected netip.AddrPort
+	d := &dialer{
+		lookupTTL: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if fail != nil {
+				return nil, 0, fail
+			}
+			return []netip.Addr{found}, ttl, nil
+		},
+		connect: func(_ context.Context, to netip.AddrPort) (net.Conn, error) {
+			mu.Lock()
+			connected = to
+			mu.Unlock()
+			c1, c2 := net.Pipe()
+			c2.Close()
+			return c1, nil
+		},
+		now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	}
+
+	c, err := d.dial(context.Background(), "tcp", "short.example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+
+	// After 15s (shorter than 60s lookupEvery), background refresh picks up the new address.
+	mu.Lock()
+	found = netip.MustParseAddr("203.0.113.82")
+	now = now.Add(15 * time.Second)
+	mu.Unlock()
+	c, err = d.dial(context.Background(), "tcp", "short.example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		c, err = d.dial(context.Background(), "tcp", "short.example.com:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		mu.Lock()
+		got := connected.Addr().String()
+		mu.Unlock()
+		if got == "203.0.113.82" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("short TTL (15s) did not refresh; still dialing %s", got)
+		}
+	}
+
+	// Persistent refresh failure past hard expiry evicts the stale entry.
+	mu.Lock()
+	fail = errors.New("resolver unreachable")
+	now = now.Add(maxNameAge + time.Second)
+	mu.Unlock()
+	if c, err := d.dial(context.Background(), "tcp", "short.example.com:443"); err == nil {
+		c.Close()
+		t.Fatal("stale cached address was reused past hard expiry")
+	}
+}

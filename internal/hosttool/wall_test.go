@@ -182,7 +182,7 @@ func TestTheWallAsItIsWritten(t *testing.T) {
 		t.Errorf("this Mac's name adds %q", name)
 	}
 	for _, rule := range append(append([]string{}, base...), gpu...) {
-		if strings.Contains(rule, "kern.hostname") || strings.Contains(rule, "kern.proc.") || strings.Contains(rule, "kern.uuid") || strings.Contains(rule, "kern.boottime") {
+		if strings.Contains(rule, "kern.hostname") || strings.Contains(rule, "kern.proc.") || strings.Contains(rule, "kern.uuid") || strings.Contains(rule, "kern.boottime") || strings.Contains(rule, "kern.bootargs") || strings.Contains(rule, "vm.loadavg") || strings.Contains(rule, "hw.targettype") {
 			t.Errorf("the Wall tells of this Mac: %s", rule)
 		}
 	}
@@ -227,6 +227,7 @@ func TestTheWallAsItIsWritten(t *testing.T) {
 		"(deny syscall-unix (syscall-number SYS_getlogin))",
 		"(deny syscall-unix (syscall-number SYS_fsgetpath) (syscall-number SYS_fsgetpath_ext))",
 		"(deny syscall-unix (syscall-number SYS_necp_open) (syscall-number SYS_necp_client_action) (syscall-number SYS_necp_match_policy) (syscall-number SYS_necp_session_open) (syscall-number SYS_necp_session_action))",
+		"(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid))",
 		"(deny syscall-unix (syscall-number SYS_shmget) (syscall-number SYS_semget) (syscall-number SYS_msgget) (syscall-number SYS_shmsys) (syscall-number SYS_semsys) (syscall-number SYS_msgsys))",
 		"(deny socket-ioctl)",
 		"(deny syscall-mig (kernel-mig-routine host_get_io_master))",
@@ -847,6 +848,49 @@ func TestAHostToolCannotAttachAnACL(t *testing.T) {
 	for _, where := range []string{"shared", "scratch"} {
 		if verdict := lines(string(out))[where]; verdict != "ok" {
 			t.Errorf("without the Wall, attaching an ACL in %s: %q, want ok", where, verdict)
+		}
+	}
+}
+
+// Host-identifying sysctls (kern.bootargs, vm.loadavg, hw.targettype) and
+// process-group/session escape (setsid, setpgid) are refused under the Wall,
+// while the same probe succeeds outside the Wall.
+func TestHostSysctlsAndSessionEscapeAreRefused(t *testing.T) {
+	w := newWalled(t)
+	req := w.probeProgram(map[string]string{probeEnv: "hostfacts"})
+	lines := func(out string) map[string]string {
+		got := map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if name, verdict, ok := strings.Cut(line, " "); ok {
+				got[name] = verdict
+			}
+		}
+		return got
+	}
+	checks := []string{"kern-bootargs", "vm-loadavg", "hw-targettype", "setsid", "setpgid"}
+
+	result := w.run(w.settings, req)
+	if result.Refused != "" || result.ExitCode != 0 {
+		t.Fatalf("the hostfacts probe under the Wall: %+v", result)
+	}
+	got := lines(result.Stdout)
+	for _, check := range checks {
+		if got[check] != "refused" {
+			t.Errorf("under the Wall, %s: %q, want refused", check, got[check])
+		}
+	}
+
+	control := exec.Command(filepath.Join(w.shared, "probe"), "-test.run=^$")
+	control.Dir = w.shared
+	control.Env = append(os.Environ(), probeEnv+"=hostfacts")
+	out, err := control.Output()
+	if err != nil {
+		t.Fatalf("the hostfacts probe without the Wall: %v", err)
+	}
+	controlGot := lines(string(out))
+	for _, check := range checks {
+		if controlGot[check] != "ok" {
+			t.Errorf("without the Wall, %s: %q, want ok", check, controlGot[check])
 		}
 	}
 }

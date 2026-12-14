@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -1097,47 +1098,123 @@ func TestFlowsAreCapped(t *testing.T) {
 	}
 }
 
-// A name query is UDP to the sandbox's resolver, port 53, and is carried
-// as a connection is: bound, to that one address.
-func TestANameQueryIsCarriedToTheResolver(t *testing.T) {
-	r := ready(t)
-	r.mu.Lock()
-	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
+// dnsQueryPacket builds a standard DNS query wire message for tests.
+func dnsQueryPacket(t *testing.T, id uint16, name string, qtype dnsmessage.Type, qclass dnsmessage.Class, extra ...dnsmessage.Resource) []byte {
+	t.Helper()
+	b, err := (&dnsmessage.Message{
+		Header: dnsmessage.Header{ID: id, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{
+			Name:  dnsmessage.MustNewName(name),
+			Type:  qtype,
+			Class: qclass,
+		}},
+		Additionals: extra,
+	}).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// serveDNSStub serves RFC 1035 TCP-framed DNS replies for tests, returning
+// the parsed upstream request seen (so tests can verify EDNS0 stripping
+// and transaction-ID randomization).
+func serveDNSStub(onQuery func(dnsmessage.Message)) func(ctx context.Context, d dialed) (net.Conn, error) {
+	return func(ctx context.Context, d dialed) (net.Conn, error) {
 		near, far := net.Pipe()
 		go func() {
-			buf := make([]byte, 512)
-			n, err := far.Read(buf)
-			if err == nil {
-				far.Write(append([]byte("answer to "), buf[:n]...))
+			defer far.Close()
+			var hdr [2]byte
+			if _, err := io.ReadFull(far, hdr[:]); err != nil {
+				return
 			}
+			n := int(binary.BigEndian.Uint16(hdr[:]))
+			raw := make([]byte, n)
+			if _, err := io.ReadFull(far, raw); err != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if err := req.Unpack(raw); err != nil || len(req.Questions) != 1 {
+				return
+			}
+			if onQuery != nil {
+				onQuery(req)
+			}
+			q := req.Questions[0]
+			reply := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID:                 req.ID,
+					Response:           true,
+					RecursionDesired:   true,
+					RecursionAvailable: true,
+				},
+				Questions: []dnsmessage.Question{q},
+			}
+			switch q.Type {
+			case dnsmessage.TypeA:
+				reply.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 42}},
+				}}
+			case dnsmessage.TypeAAAA:
+				reply.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
+				}}
+			}
+			packed, err := reply.Pack()
+			if err != nil {
+				return
+			}
+			framed := make([]byte, 2+len(packed))
+			binary.BigEndian.PutUint16(framed[:2], uint16(len(packed)))
+			copy(framed[2:], packed)
+			_, _ = far.Write(framed)
 		}()
 		return near, nil
 	}
+}
+
+// A name query is validated against the allowlist and carried to the
+// sandbox's Resolver over a bound TCP socket on the Interface in use.
+func TestANameQueryIsCarriedToTheResolver(t *testing.T) {
+	r := ready(t)
+	r.mu.Lock()
+	r.answer = serveDNSStub(nil)
 	r.mu.Unlock()
-	query := func(to netip.AddrPort) (string, error) {
+	query := func(to netip.AddrPort, payload []byte) ([]byte, error) {
 		conn, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: to.Port()}, ipv4.ProtocolNumber)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		defer conn.Close()
-		conn.Write([]byte("a query"))
+		conn.Write(payload)
 		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		buf := make([]byte, 512)
 		n, err := conn.Read(buf)
-		return string(buf[:n]), err
+		return buf[:n], err
 	}
 	to := netip.AddrPortFrom(resolver, 53)
-	if got, err := query(to); err != nil || got != "answer to a query" {
-		t.Fatalf("a name query came back as %q (%v)", got, err)
+	rawA := dnsQueryPacket(t, 0x4242, "example.com.", dnsmessage.TypeA, dnsmessage.ClassINET)
+	got, err := query(to, rawA)
+	if err != nil {
+		t.Fatalf("a name query failed: %v", err)
 	}
-	if got := r.dialsTo(to.String()); len(got) != 1 || got[0] != (dialed{20, "udp4", to.String()}) {
-		t.Errorf("the name query's sockets are %+v", got)
+	var parsed dnsmessage.Message
+	if err := parsed.Unpack(got); err != nil || !parsed.Response || parsed.ID != 0x4242 || len(parsed.Answers) != 1 {
+		t.Fatalf("a name query came back as %+v (%v)", parsed, err)
+	}
+	if a := parsed.Answers[0].Body.(*dnsmessage.AResource).A; a != [4]byte{203, 0, 113, 42} {
+		t.Errorf("answer IP = %v, want 203.0.113.42", a)
+	}
+	if dials := r.dialsTo(to.String()); len(dials) != 1 || dials[0] != (dialed{20, "tcp4", to.String()}) {
+		t.Errorf("the name query's sockets are %+v, want one bound tcp4 to resolver:53", dials)
 	}
 	// Other UDP is not carried, to the resolver or to anyone.
 	before := r.dialCount()
 	for _, other := range []string{"1.1.1.1:443", "8.8.8.8:53", "198.51.100.20:53"} {
-		if got, err := query(netip.MustParseAddrPort(other)); err == nil {
-			t.Errorf("UDP to %s was answered: %q", other, got)
+		if got, err := query(netip.MustParseAddrPort(other), rawA); err == nil {
+			t.Errorf("UDP to %s was answered: %x", other, got)
 		}
 	}
 	if r.dialCount() != before {
@@ -1147,19 +1224,24 @@ func TestANameQueryIsCarriedToTheResolver(t *testing.T) {
 	// Under a Hold a name query of the sandbox's own is not sent on, and
 	// the probe's, from one of its source ports, is.
 	r.hold()
-	if got, err := query(to); err == nil || r.dialCount() != before {
-		t.Errorf("under a Hold a name query was answered %q, and made %d sockets", got, r.dialCount()-before)
+	if got, err := query(to, rawA); err == nil || r.dialCount() != before {
+		t.Errorf("under a Hold a name query was answered %x, and made %d sockets", got, r.dialCount()-before)
 	}
 	conn, err := gonet.DialUDP(r.sandbox, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(sandbox.SandboxAddress.As4()), Port: sandbox.ProbeSourcePortFirst}, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: to.Port()}, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	conn.Write([]byte("a query"))
+	conn.Write(rawA)
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := make([]byte, 512)
-	if n, err := conn.Read(buf); err != nil || string(buf[:n]) != "answer to a query" {
-		t.Errorf("under a Hold the probe's name query came back as %q (%v)", buf[:n], err)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("under a Hold the probe's name query failed: %v", err)
+	}
+	var probeReply dnsmessage.Message
+	if err := probeReply.Unpack(buf[:n]); err != nil || probeReply.ID != 0x4242 || len(probeReply.Answers) != 1 {
+		t.Errorf("under a Hold the probe's name query came back as %+v (%v)", probeReply, err)
 	}
 }
 
@@ -1200,7 +1282,7 @@ func TestTheRealLookAndTheBoundDial(t *testing.T) {
 	if !lo.Up || len(lo.Addrs) == 0 || lo.Addrs[0] != netip.MustParseAddr("127.0.0.1") {
 		t.Fatalf("this Mac's loopback is seen as %+v", lo)
 	}
-	if got := choose([]string{"nothere0", "lo0"}, seen); got != (chosen{"lo0", lo.Index}) {
+	if got := choose([]string{"nothere0", "lo0"}, seen); got != (chosen{name: "lo0", index: lo.Index, addrs: joinAddrs(lo.Addrs)}) {
 		t.Errorf("of an interface that is not there and loopback, %+v is chosen", got)
 	}
 	if !ownAddresses(seen)[netip.MustParseAddr("127.0.0.1")] {
@@ -1597,27 +1679,10 @@ func TestAnsweredNameQueriesDoNotStarveTheProbe(t *testing.T) {
 	r.c.maxFlows = 8
 	r.c.maxProbeFlows = 2
 	r.mu.Lock()
+	dnsAnswer := serveDNSStub(nil)
 	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
-		if d.network == "udp4" {
-			near, far := net.Pipe()
-			go func() {
-				defer far.Close()
-				var sendMu sync.Mutex
-				buf := make([]byte, 512)
-				for {
-					n, err := far.Read(buf)
-					if err != nil {
-						return
-					}
-					reply := append([]byte("answer to "), buf[:n]...)
-					go func() {
-						sendMu.Lock()
-						defer sendMu.Unlock()
-						_, _ = far.Write(reply)
-					}()
-				}
-			}()
-			return near, nil
+		if d.address == netip.AddrPortFrom(resolver, 53).String() {
+			return dnsAnswer(ctx, d)
 		}
 		near, far, err := socketPair()
 		if err != nil {
@@ -1636,13 +1701,15 @@ func TestAnsweredNameQueriesDoNotStarveTheProbe(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn.Write([]byte("a query"))
+		id := uint16(0x1000 + i)
+		conn.Write(dnsQueryPacket(t, id, "example.com.", dnsmessage.TypeA, dnsmessage.ClassINET))
 		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		buf := make([]byte, 512)
 		n, err := conn.Read(buf)
 		conn.Close()
-		if err != nil || string(buf[:n]) != "answer to a query" {
-			t.Fatalf("query %d: %q (%v)", i, buf[:n], err)
+		var parsed dnsmessage.Message
+		if err != nil || parsed.Unpack(buf[:n]) != nil || parsed.ID != id || len(parsed.Answers) != 1 {
+			t.Fatalf("query %d: %+v (%v)", i, parsed, err)
 		}
 	}
 	// Answered DNS flows must be released promptly.
@@ -1670,9 +1737,9 @@ func TestAnsweredNameQueriesDoNotStarveTheProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dual.Write([]byte("A"))
-	dual.Write([]byte("AAAA"))
-	got := map[string]bool{}
+	dual.Write(dnsQueryPacket(t, 0x2001, "example.com.", dnsmessage.TypeA, dnsmessage.ClassINET))
+	dual.Write(dnsQueryPacket(t, 0x2002, "example.com.", dnsmessage.TypeAAAA, dnsmessage.ClassINET))
+	got := map[uint16]bool{}
 	for range 2 {
 		dual.SetReadDeadline(time.Now().Add(2 * time.Second))
 		buf := make([]byte, 512)
@@ -1680,11 +1747,15 @@ func TestAnsweredNameQueriesDoNotStarveTheProbe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dual DNS query on one UDP socket missed a reply (got %v): %v", got, err)
 		}
-		got[string(buf[:n])] = true
+		var parsed dnsmessage.Message
+		if err := parsed.Unpack(buf[:n]); err != nil || len(parsed.Answers) != 1 {
+			t.Fatalf("dual DNS reply malformed: %+v (%v)", parsed, err)
+		}
+		got[parsed.ID] = true
 	}
 	dual.Close()
-	if !got["answer to A"] || !got["answer to AAAA"] {
-		t.Fatalf("dual DNS replies = %v, want both A and AAAA answers", got)
+	if !got[0x2001] || !got[0x2002] {
+		t.Fatalf("dual DNS replies = %v, want both A (0x2001) and AAAA (0x2002) answers", got)
 	}
 	waitDrained("dual DNS query")
 
@@ -1993,5 +2064,240 @@ func TestLookOnceWhileJudgeArrivesKeepsOpenFlows(t *testing.T) {
 	c.mu.Unlock()
 	if !open || flows != 1 {
 		t.Fatalf("after concurrent lookOnce + judgeNow: open=%v flows=%d, want true, 1", open, flows)
+	}
+}
+
+// The Carrier strips EDNS0 options from allowed queries, refuses
+// CHAOS/TXT/ANY/PTR queries locally over both UDP/53 and TCP/53 with
+// zero upstream sockets, and refuses non-Resolver TCP/53 and all TCP/853.
+func TestCarrierSanitizesNameQueriesAndRefusesForbiddenTypes(t *testing.T) {
+	r := ready(t)
+	var seenMu sync.Mutex
+	var seenReqs []dnsmessage.Message
+	r.mu.Lock()
+	r.answer = serveDNSStub(func(req dnsmessage.Message) {
+		seenMu.Lock()
+		seenReqs = append(seenReqs, req)
+		seenMu.Unlock()
+	})
+	r.mu.Unlock()
+
+	to := netip.AddrPortFrom(resolver, 53)
+	// Allowed query carrying EDNS0 OPT: stripped before reaching Resolver.
+	edns := dnsmessage.Resource{
+		Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Type: dnsmessage.TypeOPT, Class: 4096},
+		Body:   &dnsmessage.OPTResource{Options: []dnsmessage.Option{{Code: 8, Data: []byte{0, 1, 24, 0, 198, 51, 100}}}},
+	}
+	conn, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: 53}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Write(dnsQueryPacket(t, 0x3333, "example.com.", dnsmessage.TypeA, dnsmessage.ClassINET, edns))
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	conn.Close()
+	if err != nil {
+		t.Fatalf("allowed query with EDNS0 failed: %v", err)
+	}
+	var reply dnsmessage.Message
+	if err := reply.Unpack(buf[:n]); err != nil || reply.ID != 0x3333 || len(reply.Answers) != 1 {
+		t.Fatalf("allowed query reply = %+v (%v)", reply, err)
+	}
+	seenMu.Lock()
+	if len(seenReqs) != 1 || len(seenReqs[0].Additionals) != 0 {
+		t.Errorf("upstream request kept client additionals: %+v", seenReqs)
+	}
+	seenMu.Unlock()
+
+	// Disallowed queries over UDP/53 return REFUSED with zero upstream dials.
+	dialsBefore := r.dialCount()
+	forbidden := [][]byte{
+		dnsQueryPacket(t, 0x4401, "id.server.", dnsmessage.TypeTXT, dnsmessage.ClassCHAOS),
+		dnsQueryPacket(t, 0x4402, "o-o.myaddr.l.google.com.", dnsmessage.TypeTXT, dnsmessage.ClassINET),
+		dnsQueryPacket(t, 0x4403, "example.com.", dnsmessage.TypeALL, dnsmessage.ClassINET),
+		dnsQueryPacket(t, 0x4404, "1.1.1.1.in-addr.arpa.", dnsmessage.TypePTR, dnsmessage.ClassINET),
+	}
+	for _, raw := range forbidden {
+		u, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: 53}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.Write(raw)
+		u.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := u.Read(buf)
+		u.Close()
+		var parsed dnsmessage.Message
+		if err != nil || parsed.Unpack(buf[:n]) != nil || parsed.RCode != dnsmessage.RCodeRefused {
+			t.Errorf("forbidden UDP query returned %+v (%v), want REFUSED", parsed, err)
+		}
+	}
+	if r.dialCount() != dialsBefore {
+		t.Errorf("forbidden UDP queries made %d upstream sockets, want 0", r.dialCount()-dialsBefore)
+	}
+
+	// Disallowed query over TCP/53 to Resolver also returns REFUSED with zero upstream dials.
+	tc, err := r.connect(to, 2*time.Second)
+	if err != nil {
+		t.Fatalf("TCP/53 to resolver: %v", err)
+	}
+	chaos := dnsQueryPacket(t, 0x5501, "id.server.", dnsmessage.TypeTXT, dnsmessage.ClassCHAOS)
+	framed := make([]byte, 2+len(chaos))
+	binary.BigEndian.PutUint16(framed[:2], uint16(len(chaos)))
+	copy(framed[2:], chaos)
+	tc.Write(framed)
+	tc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var rhdr [2]byte
+	if _, err := io.ReadFull(tc, rhdr[:]); err != nil {
+		t.Fatalf("TCP/53 REFUSED header: %v", err)
+	}
+	rbody := make([]byte, int(binary.BigEndian.Uint16(rhdr[:])))
+	if _, err := io.ReadFull(tc, rbody); err != nil {
+		t.Fatalf("TCP/53 REFUSED body: %v", err)
+	}
+	tc.Close()
+	var tcpParsed dnsmessage.Message
+	if err := tcpParsed.Unpack(rbody); err != nil || tcpParsed.ID != 0x5501 || tcpParsed.RCode != dnsmessage.RCodeRefused {
+		t.Errorf("TCP/53 CHAOS reply = %+v (%v), want REFUSED", tcpParsed, err)
+	}
+	if r.dialCount() != dialsBefore {
+		t.Errorf("forbidden TCP/53 query made %d upstream sockets, want 0", r.dialCount()-dialsBefore)
+	}
+
+	// Non-Resolver TCP/53 and all TCP/853 (DoT) are refused silently.
+	for _, dst := range []string{"8.8.8.8:53", "1.1.1.1:853", "8.8.8.8:853"} {
+		if _, err := r.connect(netip.MustParseAddrPort(dst), silence); !heardNothing(err) {
+			t.Errorf("TCP to %s returned %v, want silence", dst, err)
+		}
+	}
+	if r.dialCount() != dialsBefore {
+		t.Errorf("blocked TCP/53 and TCP/853 made %d upstream sockets, want 0", r.dialCount()-dialsBefore)
+	}
+}
+
+// Probe Source Ports (61000..61999) may only dial port 443 or Resolver:53;
+// forged connections from a Probe Source Port to any other port are refused.
+func TestProbeSourcePortsReachOnly443AndResolver53(t *testing.T) {
+	r := ready(t)
+	r.serve()
+	r.acknowledge(false) // locked: only probes pass
+
+	if conn, err := r.probe(farEnd, 2*time.Second); err != nil {
+		t.Fatalf("probe to 443 failed while locked: %v", err)
+	} else {
+		conn.Close()
+	}
+	dialsBefore := r.dialCount()
+	for _, dst := range []string{"198.51.100.20:80", "198.51.100.20:22", "8.8.8.8:53", "1.1.1.1:853"} {
+		if _, err := r.probe(netip.MustParseAddrPort(dst), silence); !heardNothing(err) {
+			t.Errorf("probe source port to %s returned %v, want silence", dst, err)
+		}
+	}
+	if r.dialCount() != dialsBefore {
+		t.Errorf("forbidden probe destinations made %d sockets, want 0", r.dialCount()-dialsBefore)
+	}
+}
+
+// A hard lock coalesced with a subsequent reopen (Open=true with higher
+// Locks) still resets pre-lock flows at the Carrier.
+func TestLockCounterResetsFlowsEvenWhenCoalescedWithReopen(t *testing.T) {
+	r := ready(t)
+	accepted := r.serve()
+	conn, err := r.connect(farEnd, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-accepted
+
+	report := r.lastReport()
+	r.c.judge(sandbox.CarrierJudgement{
+		Open:            true,
+		LeaseFor:        sandbox.LeaseDuration,
+		Interface:       report.Interface,
+		InterfaceChange: report.InterfaceChange,
+		Locks:           1,
+	}, r.now)
+	expectReset(t, conn, "Locks advanced from 0 to 1 on a coalesced reopen")
+}
+
+// An in-place IPv4 address change on the Interface in use triggers a new
+// InterfaceChange and resets flows, and an Addrs() read failure on a
+// preferred Up Interface fails closed instead of falling back.
+func TestInPlaceInterfaceAddressChangeAndAddrErrorFailClosed(t *testing.T) {
+	r := ready(t)
+	accepted := r.serve()
+	conn, err := r.connect(farEnd, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-accepted
+
+	// Same name and index (20), different IPv4 address -> InterfaceChange advances.
+	changed := tunnel(20)
+	changed.Addrs = []netip.Addr{netip.MustParseAddr("198.18.0.99")}
+	r.set(changed, ethernet())
+	if got := r.lastReport(); got != (sandbox.CarrierReport{Interface: "utun9", InterfaceChange: 2}) {
+		t.Fatalf("after in-place IPv4 address change Carrier reported %+v", got)
+	}
+	expectReset(t, conn, "Interface IPv4 address changed in place")
+
+	// AddrErr on preferred Up Interface (utun9) fails closed instead of falling back to en0.
+	broken := seenInterface{Name: "utun9", Index: 20, Up: true, AddrErr: true}
+	r.set(broken, ethernet())
+	if got := r.lastReport(); got.Interface != "" {
+		t.Errorf("with AddrErr on utun9, Carrier fell back to %q instead of failing closed", got.Interface)
+	}
+}
+
+// Per-interface static exits are enforced only while that Interface is
+// active (eliminating cross-interface oracle), while dynamic ExitAddress,
+// PhysicalExitAddresses, and on-link LAN subnets are refused.
+func TestActiveInterfaceExitsLiveExitAndOnLinkSubnetsAreBlocked(t *testing.T) {
+	lanHost := seenInterface{
+		Name:    "en0",
+		Index:   5,
+		Up:      true,
+		Addrs:   []netip.Addr{netip.MustParseAddr("192.0.2.7")},
+		Subnets: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+	}
+	r := newRigOf(t, sandbox.CarrierConfig{
+		AllowedInterfaces: []string{"utun9", "en0"},
+		Resolver:          resolver.String(),
+		InterfaceExits: map[string][]string{
+			"utun9": {"203.0.113.10"},
+			"en0":   {"203.0.113.20"},
+		},
+	}, tunnel(20), lanHost)
+	r.look()
+	report := r.lastReport()
+	r.c.judge(sandbox.CarrierJudgement{
+		Open:                  true,
+		LeaseFor:              sandbox.LeaseDuration,
+		Interface:             report.Interface,
+		InterfaceChange:       report.InterfaceChange,
+		ExitAddress:           "203.0.113.30",
+		PhysicalExitAddresses: []string{"203.0.113.40"},
+	}, r.now)
+	r.serve()
+
+	// Blocked on utun9: utun9's static exit, dynamic liveExit, physicalExit, and on-link LAN neighbor.
+	for what, dst := range map[string]string{
+		"active interface static exit": "203.0.113.10:443",
+		"dynamic live exit":            "203.0.113.30:443",
+		"dynamic physical exit":        "203.0.113.40:443",
+		"on-link public LAN neighbor":  "192.0.2.99:443",
+	} {
+		if _, err := r.connect(netip.MustParseAddrPort(dst), silence); !heardNothing(err) {
+			t.Errorf("%s (%s): got %v, want silence", what, dst, err)
+		}
+		if len(r.dialsTo(dst)) != 0 {
+			t.Errorf("%s (%s): dialed upstream", what, dst)
+		}
+	}
+	// Inactive en0's static exit is NOT blocked while utun9 is active (no backup-interface oracle).
+	if conn, err := r.connect(netip.MustParseAddrPort("203.0.113.20:443"), 2*time.Second); err != nil {
+		t.Errorf("inactive interface exit 203.0.113.20 was blocked while utun9 was active: %v", err)
+	} else {
+		conn.Close()
 	}
 }

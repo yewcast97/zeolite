@@ -134,6 +134,10 @@ type GateTelemetry struct {
 	// lease kept before that change is ended.
 	Interface       string `json:"interface,omitempty"`
 	InterfaceChange uint64 `json:"interfaceChange"`
+	// Locks counts the times the gate has ended its lease (and any Hold)
+	// since the gatekeeper started, so a lock followed quickly by a
+	// reopen still cuts pre-lock flows at the Carrier.
+	Locks uint64 `json:"locks,omitempty"`
 	// ExitAddress is what the latest probe answered, or the address that
 	// was not expected while the gate is locked for one.
 	ExitAddress string `json:"exitAddress,omitempty"`
@@ -158,10 +162,13 @@ type CarrierConfig struct {
 	// Resolver is the one resolver the sandbox's name queries are
 	// carried to.
 	Resolver string `json:"resolver"`
-	// ExpectedExitAddresses are the addresses the sandbox is expected to
-	// be seen at, by any of its Interfaces. The Carrier carries nothing
-	// to them: a sandbox has no business with its own way out.
+	// ExpectedExitAddresses are static addresses the Carrier refuses on
+	// every Interface, kept for direct configurations.
 	ExpectedExitAddresses []string `json:"expectedExitAddresses,omitempty"`
+	// InterfaceExits are the static expected exit addresses per Allowed
+	// Interface: the Carrier refuses an Interface's addresses only while
+	// that Interface is the Interface in use.
+	InterfaceExits map[string][]string `json:"interfaceExits,omitempty"`
 	// StandInInterfaces are the names of the Allowed Interfaces where
 	// names are answered with stand-in addresses: the Carrier carries to
 	// those too while one of them is the Interface in use.
@@ -187,16 +194,29 @@ type CarrierJudgement struct {
 	// the lease that was kept under the one before.
 	Interface       string `json:"interface,omitempty"`
 	InterfaceChange uint64 `json:"interfaceChange"`
+	// Locks is the monotonic count of hard locks reported by the
+	// gatekeeper. A change cuts existing flows even if Open is true.
+	Locks uint64 `json:"locks,omitempty"`
+	// ExitAddress and PhysicalExitAddresses are the sandbox's measured
+	// exit address and this Mac's physical exit addresses, which the
+	// Carrier refuses to dial while current.
+	ExitAddress           string   `json:"exitAddress,omitempty"`
+	PhysicalExitAddresses []string `json:"physicalExitAddresses,omitempty"`
+	// Ack, when non-zero, asks the Carrier to echo Ack in a CarrierReport
+	// once this judgement has been applied and any ended flows reset.
+	Ack uint64 `json:"ack,omitempty"`
 }
 
 // CarrierReport is a line a Carrier writes: the Interface in use, as it
-// last changed.
+// last changed, or an Ack confirming a judgement was applied.
 type CarrierReport struct {
 	// Interface is the Interface in use, empty when there is none.
 	Interface string `json:"interface,omitempty"`
 	// InterfaceChange counts the changes of the Interface in use since
 	// the Carrier started. The first Interface in use is change 1.
 	InterfaceChange uint64 `json:"interfaceChange"`
+	// Ack echoes CarrierJudgement.Ack once applied.
+	Ack uint64 `json:"ack,omitempty"`
 }
 
 // SupervisorConfig tells a workstation's supervisor what to run. It

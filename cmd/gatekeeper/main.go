@@ -216,7 +216,7 @@ func run() error {
 	}
 	rounds := newPace(len(probes.urls))
 	g := newGate(kernel, failed)
-	g.hold, g.answerDue, g.butPhysical, g.onlyPhysical = cfg.Hold, rounds.between(), probes.butPhysical(), probes.onlyPhysical()
+	g.hold, g.answerDue, g.quorum, g.butPhysical, g.onlyPhysical = cfg.Hold, rounds.between(), len(probes.urls)/2+1, probes.butPhysical(), probes.onlyPhysical()
 	g.standIns = probes.standIns
 	// A probe is waited for as long as its answer says anything.
 	patience := probe.Timeout

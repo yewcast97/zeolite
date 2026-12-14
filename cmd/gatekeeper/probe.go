@@ -156,6 +156,8 @@ func (u *underway) of(iface string, change uint64) context.Context {
 
 // probeAnswer is what one probe URL answered.
 type probeAnswer struct {
+	// url is the probe URL that answered.
+	url string
 	// exit is the address it answered.
 	exit string
 	// matches is whether that address is expected at the Interface in
@@ -262,6 +264,7 @@ func (p *prober) ask(ctx context.Context, url, iface string) (probeAnswer, error
 	// An Interface the config does not name expects nothing.
 	expected := p.expected[iface]
 	return probeAnswer{
+		url:  url,
 		exit: addr.String(),
 		// An exit address must be public. This Mac's physical exit
 		// addresses are read over IPv4, as the sandbox leaves over IPv4

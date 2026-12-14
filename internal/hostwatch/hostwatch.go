@@ -147,6 +147,10 @@ func (w *Watchdog) currentSSIDs() (ssids []string, redacted bool) {
 		if !gotRedacted {
 			w.redactedLogged = false
 		}
+	} else {
+		// Forget ran while readSSIDs was in flight: fail closed instead
+		// of handing pre-sleep SSIDs back to the caller.
+		got, gotRedacted = nil, false
 	}
 	w.reading = false
 	close(done)
@@ -245,12 +249,12 @@ func interfacesOf(seen []seenInterface, routers map[int]netip.Addr, titles map[s
 	return list
 }
 
-// ipv4Addrs returns an interface's IPv4 addresses in the order the
-// system lists them.
-func ipv4Addrs(ifi net.Interface) []netip.Addr {
-	addrs, err := ifi.Addrs()
+// ipv4AddrsOf returns an interface's IPv4 addresses in the order the
+// system lists them, propagating any error reading them.
+func ipv4AddrsOf(addrsOf func(net.Interface) ([]net.Addr, error), ifi net.Interface) ([]netip.Addr, error) {
+	addrs, err := addrsOf(ifi)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []netip.Addr
 	for _, addr := range addrs {
@@ -260,26 +264,37 @@ func ipv4Addrs(ifi net.Interface) []netip.Addr {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // readSeenInterfaces reads this Mac's interfaces and their IPv4
 // addresses once for both Interfaces and physical-interface discovery.
 func readSeenInterfaces() ([]seenInterface, error) {
-	all, err := net.Interfaces()
+	return readSeenInterfacesFrom(net.Interfaces, func(ifi net.Interface) ([]net.Addr, error) {
+		return ifi.Addrs()
+	})
+}
+
+func readSeenInterfacesFrom(list func() ([]net.Interface, error), addrsOf func(net.Interface) ([]net.Addr, error)) ([]seenInterface, error) {
+	all, err := list()
 	if err != nil {
 		return nil, err
 	}
 	seen := make([]seenInterface, 0, len(all))
 	for _, ifi := range all {
+		up := ifi.Flags&net.FlagUp != 0
+		addrs, err := ipv4AddrsOf(addrsOf, ifi)
+		if err != nil && up {
+			return nil, err
+		}
 		seen = append(seen, seenInterface{
 			Name:         ifi.Name,
 			Index:        ifi.Index,
-			Up:           ifi.Flags&net.FlagUp != 0,
+			Up:           up,
 			Loopback:     ifi.Flags&net.FlagLoopback != 0,
 			PointToPoint: ifi.Flags&net.FlagPointToPoint != 0,
 			Hardware:     len(ifi.HardwareAddr) > 0,
-			Addrs:        ipv4Addrs(ifi),
+			Addrs:        addrs,
 		})
 	}
 	return seen, nil

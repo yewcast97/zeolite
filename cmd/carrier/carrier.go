@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -50,8 +51,11 @@ const (
 	// in flight across a Hold boundary; readChunk bounds far-end reads.
 	writeChunk = 8 << 10
 	readChunk  = 32 << 10
-	// dnsBufferSize bounds one UDP DNS packet buffer.
-	dnsBufferSize = 4 << 10
+	// dnsBufferSize bounds one DNS message payload, and
+	// maxUDPQueriesPerFlow bounds concurrent queries on one UDP socket.
+	dnsBufferSize        = 4 << 10
+	maxUDPQueriesPerFlow = 4
+	maxUDPReplyBytes     = 512
 	// queryIdle is how long an unanswered name query's socket waits.
 	queryIdle = 10 * time.Second
 	// queryAnsweredIdle is the brief grace window a DNS socket stays
@@ -126,8 +130,12 @@ func (f *flow) pauseOutbound() {
 type carrier struct {
 	allowed  []string
 	resolver netip.Addr
-	// exits are the addresses the sandbox is expected to be seen at.
+	// exits are static addresses refused on every Interface.
 	exits map[netip.Addr]bool
+	// interfaceExits are static expected exit addresses scoped to each
+	// Allowed Interface so inactive Interfaces never create a destination
+	// oracle.
+	interfaceExits map[string]map[netip.Addr]bool
 	// standIns names the Allowed Interfaces where names are answered
 	// with stand-in addresses: those are carried to by such an Interface
 	// in use, and by no other.
@@ -165,12 +173,23 @@ type carrier struct {
 	openWallUntil time.Time
 	held          bool
 	judged        time.Time
+	// judgedOnce and locks track the gatekeeper's monotonic hard-lock
+	// counter so a lock coalesced with a subsequent reopen still cuts
+	// pre-lock flows.
+	judgedOnce bool
+	locks      uint64
+	// liveExit and physicalExits are the measured exit address and this
+	// Mac's physical exit addresses reported by current judgements.
+	liveExit      netip.Addr
+	physicalExits map[netip.Addr]bool
 	// told is closed when the gate is judged again: what waits for an
 	// open gate then looks once more.
 	told chan struct{}
 	now  func() time.Time
-	// own are this Mac's own addresses, as last looked at.
+	// own are this Mac's own addresses, and onLink its directly-attached
+	// LAN subnets, as last looked at.
 	own          map[netip.Addr]bool
+	onLink       []netip.Prefix
 	flows        map[*flow]struct{}
 	sandboxFlows int
 	probeFlows   int
@@ -188,18 +207,19 @@ func newCarrier(cfg sandbox.CarrierConfig) (*carrier, error) {
 		return nil, errors.New("no Interface is allowed")
 	}
 	c := &carrier{
-		allowed:       cfg.AllowedInterfaces,
-		resolver:      resolver,
-		exits:         map[netip.Addr]bool{},
-		standIns:      map[string]bool{},
-		maxFlows:      maxFlows,
-		maxProbeFlows: maxProbeFlows,
-		look:          lookAtInterfaces,
-		dialBound:     dialBound,
-		report:        func(sandbox.CarrierReport) {},
-		flows:         map[*flow]struct{}{},
-		told:          make(chan struct{}),
-		now:           time.Now,
+		allowed:        cfg.AllowedInterfaces,
+		resolver:       resolver,
+		exits:          map[netip.Addr]bool{},
+		interfaceExits: map[string]map[netip.Addr]bool{},
+		standIns:       map[string]bool{},
+		maxFlows:       maxFlows,
+		maxProbeFlows:  maxProbeFlows,
+		look:           lookAtInterfaces,
+		dialBound:      dialBound,
+		report:         func(sandbox.CarrierReport) {},
+		flows:          map[*flow]struct{}{},
+		told:           make(chan struct{}),
+		now:            time.Now,
 	}
 	for _, exit := range cfg.ExpectedExitAddresses {
 		addr, err := sandbox.ParsePublicIPv4(exit)
@@ -207,6 +227,20 @@ func newCarrier(cfg sandbox.CarrierConfig) (*carrier, error) {
 			return nil, errors.New("an expected exit address is not a public IPv4 address")
 		}
 		c.exits[addr] = true
+	}
+	for name, addrs := range cfg.InterfaceExits {
+		if !slices.Contains(cfg.AllowedInterfaces, name) {
+			return nil, errors.New("an Interface that is not allowed has expected exit addresses")
+		}
+		set := map[netip.Addr]bool{}
+		for _, exit := range addrs {
+			addr, err := sandbox.ParsePublicIPv4(exit)
+			if err != nil {
+				return nil, errors.New("an expected exit address is not a public IPv4 address")
+			}
+			set[addr] = true
+		}
+		c.interfaceExits[name] = set
 	}
 	for _, name := range cfg.StandInInterfaces {
 		if !slices.Contains(cfg.AllowedInterfaces, name) {
@@ -312,6 +346,7 @@ func (c *carrier) lookOnce() {
 
 func (c *carrier) applyLookLocked(seen []seenInterface, first chosen, now time.Time) ([]*flow, *sandbox.CarrierReport) {
 	c.own = ownAddresses(seen)
+	c.onLink = onLinkSubnets(seen)
 	var ended []*flow
 	var report *sandbox.CarrierReport
 	switch {
@@ -319,6 +354,7 @@ func (c *carrier) applyLookLocked(seen []seenInterface, first chosen, now time.T
 		c.first, c.inUse, c.changed = first, chosen{}, now
 		c.change++
 		c.open, c.held, c.openUntil, c.openWallUntil = false, false, time.Time{}, time.Time{}
+		c.liveExit, c.physicalExits = netip.Addr{}, nil
 		ended = c.takeFlows()
 		report = &sandbox.CarrierReport{Interface: first.name, InterfaceChange: c.change}
 	case c.inUse != c.first && now.Sub(c.changed) > sandbox.LeaseDuration+proceedMargin:
@@ -388,6 +424,29 @@ func (c *carrier) applyJudgeLocked(j sandbox.CarrierJudgement, now time.Time) (e
 	if current && c.first != (chosen{}) {
 		c.inUse = c.first
 	}
+	revoked := c.judgedOnce && j.Locks > c.locks
+	c.judgedOnce = true
+	if j.Locks > c.locks {
+		c.locks = j.Locks
+	}
+	if current {
+		if addr, err := sandbox.ParsePublicIPv4(j.ExitAddress); err == nil {
+			c.liveExit = addr
+		} else if j.ExitAddress == "" {
+			c.liveExit = netip.Addr{}
+		}
+		if len(j.PhysicalExitAddresses) > 0 {
+			phys := make(map[netip.Addr]bool, len(j.PhysicalExitAddresses))
+			for _, s := range j.PhysicalExitAddresses {
+				if addr, err := sandbox.ParsePublicIPv4(s); err == nil {
+					phys[addr] = true
+				}
+			}
+			c.physicalExits = phys
+		} else {
+			c.physicalExits = nil
+		}
+	}
 	was := c.open || c.held
 	c.open, c.openUntil, c.openWallUntil = j.Open && current, time.Time{}, time.Time{}
 	if c.open {
@@ -403,7 +462,7 @@ func (c *carrier) applyJudgeLocked(j sandbox.CarrierJudgement, now time.Time) (e
 	}
 	c.held = j.Held && current && !c.open
 	c.judged = now
-	if was && !c.open && !c.held {
+	if revoked || (was && !c.open && !c.held) {
 		ended = c.takeFlows()
 	} else if !c.open && c.held {
 		paused = c.snapshotFlowsLocked()
@@ -650,6 +709,21 @@ func copyToSandbox(dst io.Writer, src io.Reader) error {
 func (c *carrier) handleTCP(r *tcp.ForwarderRequest) {
 	id := r.ID()
 	dst := netip.AddrPortFrom(netip.AddrFrom4(id.LocalAddress.As4()), id.LocalPort)
+	isProbe := sandbox.ProbeSourcePort(id.RemotePort)
+	isResolverDNS := dst.Addr() == c.resolver && dst.Port() == 53
+	if isProbe {
+		if dst.Port() != 443 && !isResolverDNS {
+			c.refusedFlows.Add(1)
+			r.Complete(false)
+			return
+		}
+	} else {
+		if dst.Port() == 853 || (dst.Port() == 53 && !isResolverDNS) {
+			c.refusedFlows.Add(1)
+			r.Complete(false)
+			return
+		}
+	}
 	f, ok := c.admit(id.RemotePort)
 	if !ok {
 		c.refusedFlows.Add(1)
@@ -657,6 +731,10 @@ func (c *carrier) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 	defer c.forget(f)
+	if isResolverDNS {
+		c.handleTCPNameQuery(r, f)
+		return
+	}
 	if !c.awaitLease(f) {
 		c.refusedFlows.Add(1)
 		r.Complete(false)
@@ -761,14 +839,149 @@ func (c *carrier) awaitLease(f *flow) bool {
 	return c.proceed(ctx, f) == nil
 }
 
+// answerNameQuery validates one raw DNS query from the sandbox,
+// refuses disallowed queries locally without dialing out, and carries
+// allowed queries upstream over a bound TCP socket to the Resolver on
+// the Interface in use.
+func (c *carrier) answerNameQuery(f *flow, rawQuery []byte, maxReplyBytes int) ([]byte, bool) {
+	cleanQuery, refusedReply, meta, valid := sandbox.PrepareNameQuery(rawQuery)
+	if !valid {
+		return nil, false
+	}
+	if !c.awaitLease(f) {
+		return nil, false
+	}
+	if refusedReply != nil {
+		return refusedReply, true
+	}
+	dialCtx, stopDial := c.leaseDialContext(f)
+	defer stopDial()
+	timeout := queryIdle
+	if !f.probes {
+		leaves, rem, _ := c.leaseState(f)
+		if !leaves {
+			return nil, false
+		}
+		if rem < timeout {
+			timeout = rem
+		}
+	}
+	exCtx, cancelEx := context.WithTimeout(dialCtx, timeout)
+	defer cancelEx()
+
+	out, err := c.connect(exCtx, "tcp4", netip.AddrPortFrom(c.resolver, 53))
+	if err != nil {
+		return nil, false
+	}
+	defer out.Close()
+	stopInterrupt := context.AfterFunc(exCtx, func() { _ = out.SetDeadline(time.Unix(1, 0)) })
+	defer stopInterrupt()
+	_ = out.SetDeadline(time.Now().Add(timeout))
+
+	framed := make([]byte, 2+len(cleanQuery))
+	binary.BigEndian.PutUint16(framed[:2], uint16(len(cleanQuery)))
+	copy(framed[2:], cleanQuery)
+	if _, err := out.Write(framed); err != nil {
+		return nil, false
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(out, hdr[:]); err != nil {
+		return nil, false
+	}
+	n := int(binary.BigEndian.Uint16(hdr[:]))
+	if n < 12 || n > dnsBufferSize {
+		return nil, false
+	}
+	rawReply := make([]byte, n)
+	if _, err := io.ReadFull(out, rawReply); err != nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	standIns := c.standIns[c.inUse.name]
+	c.mu.Unlock()
+	if !c.leaves(f) {
+		return nil, false
+	}
+	return sandbox.RebuildNameReply(meta, rawReply, standIns, maxReplyBytes)
+}
+
+// handleTCPNameQuery serves RFC 1035 TCP-framed name queries to the
+// sandbox's Resolver through the same allowlist handler as UDP queries.
+func (c *carrier) handleTCPNameQuery(r *tcp.ForwarderRequest, f *flow) {
+	if !c.awaitLease(f) {
+		c.refusedFlows.Add(1)
+		r.Complete(false)
+		return
+	}
+	var wq waiter.Queue
+	ep, terr := r.CreateEndpoint(&wq)
+	if terr != nil {
+		r.Complete(false)
+		return
+	}
+	r.Complete(false)
+	in := gonet.NewTCPConn(&wq, ep)
+	defer in.Close()
+	var once sync.Once
+	reset := func() {
+		once.Do(func() {
+			ep.Abort()
+			in.Close()
+		})
+	}
+	f.mu.Lock()
+	f.reset = reset
+	f.mu.Unlock()
+	if f.ctx.Err() != nil {
+		reset()
+		return
+	}
+	counted := false
+	for {
+		_ = in.SetReadDeadline(time.Now().Add(queryIdle))
+		var hdr [2]byte
+		if _, err := io.ReadFull(in, hdr[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n < 12 || n > dnsBufferSize {
+			c.refusedFlows.Add(1)
+			return
+		}
+		rawQuery := make([]byte, n)
+		if _, err := io.ReadFull(in, rawQuery); err != nil {
+			return
+		}
+		reply, ok := c.answerNameQuery(f, rawQuery, 0)
+		if !ok {
+			c.refusedFlows.Add(1)
+			return
+		}
+		if !counted {
+			c.carriedFlows.Add(1)
+			counted = true
+		}
+		framed := make([]byte, 2+len(reply))
+		binary.BigEndian.PutUint16(framed[:2], uint16(len(reply)))
+		copy(framed[2:], reply)
+		if _, err := in.Write(framed); err != nil {
+			return
+		}
+	}
+}
+
 // handleUDP carries a name query: filter.go admits only UDP packets to
-// the sandbox's resolver on port 53. A non-probe flow waits up to
-// dialTimeout in awaitLease if the gate is not yet open; once a reply
-// is delivered to the sandbox, the flow ends immediately so answered
-// queries do not hold slots or buffers.
+// the sandbox's resolver on port 53. Each datagram is validated against
+// the allowlist and carried upstream over a bound TCP socket; once all
+// in-flight queries on the socket have been answered, the flow ends
+// promptly so answered queries do not hold slots or buffers.
 func (c *carrier) handleUDP(r *udp.ForwarderRequest) bool {
 	id := r.ID()
 	dst := netip.AddrPortFrom(netip.AddrFrom4(id.LocalAddress.As4()), id.LocalPort)
+	if dst.Addr() != c.resolver || dst.Port() != 53 {
+		c.refusedFlows.Add(1)
+		return false
+	}
 	f, ok := c.admit(id.RemotePort)
 	if !ok {
 		c.refusedFlows.Add(1)
@@ -784,76 +997,69 @@ func (c *carrier) handleUDP(r *udp.ForwarderRequest) bool {
 	go func() {
 		defer c.forget(f)
 		defer in.Close()
-		if !c.awaitLease(f) {
-			c.refusedFlows.Add(1)
-			return
-		}
-		out, err := c.connect(f.ctx, "udp4", dst)
-		if err != nil {
-			c.refusedFlows.Add(1)
-			return
-		}
-		defer out.Close()
 		var once sync.Once
-		reset := func() { once.Do(func() { out.Close(); in.Close() }) }
+		reset := func() { once.Do(func() { in.Close() }) }
 		f.mu.Lock()
 		f.reset = reset
 		f.mu.Unlock()
 		if f.ctx.Err() != nil {
 			return
 		}
-		c.carriedFlows.Add(1)
-		var inFlight atomic.Int32
-		var lastSent atomic.Int64
-		replyDone := make(chan struct{})
-		go func() {
-			defer close(replyDone)
-			buf := make([]byte, dnsBufferSize)
-			answered := false
-			for {
-				timeout := queryIdle
-				if answered && inFlight.Load() <= 0 {
-					timeout = queryAnsweredIdle
-				}
-				out.SetReadDeadline(time.Now().Add(timeout))
-				n, err := out.Read(buf)
-				if err != nil {
-					if errors.Is(err, os.ErrDeadlineExceeded) && inFlight.Load() > 0 {
-						if sent := lastSent.Load(); sent > 0 && time.Since(time.Unix(0, sent)) < queryIdle {
-							continue
-						}
-					}
-					reset()
-					return
-				}
-				if _, werr := in.Write(buf[:n]); werr != nil {
-					reset()
-					return
-				}
-				answered = true
-				if inFlight.Add(-1) < 0 {
-					inFlight.Store(0)
-				}
-			}
-		}()
+		var (
+			wg       sync.WaitGroup
+			writeMu  sync.Mutex
+			inFlight atomic.Int32
+			answered atomic.Bool
+			counted  atomic.Bool
+			sem      = make(chan struct{}, maxUDPQueriesPerFlow)
+		)
+		defer wg.Wait()
 		buf := make([]byte, dnsBufferSize)
 		for {
-			in.SetReadDeadline(time.Now().Add(queryIdle))
+			timeout := queryIdle
+			if answered.Load() && inFlight.Load() == 0 {
+				timeout = queryAnsweredIdle
+			}
+			_ = in.SetReadDeadline(time.Now().Add(timeout))
 			n, err := in.Read(buf)
 			if err != nil {
-				reset()
-				<-replyDone
+				if errors.Is(err, os.ErrDeadlineExceeded) && inFlight.Load() > 0 {
+					continue
+				}
 				return
 			}
-			// A retry asked under no lease is not sent on: whoever asked
-			// asks again.
-			if c.leaves(f) {
-				inFlight.Add(1)
-				lastSent.Store(time.Now().UnixNano())
-				if _, werr := out.Write(buf[:n]); werr != nil {
-					inFlight.Add(-1)
-				}
+			pkt := append([]byte(nil), buf[:n]...)
+			select {
+			case sem <- struct{}{}:
+			default:
+				c.refusedFlows.Add(1)
+				continue
 			}
+			inFlight.Add(1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					<-sem
+					if inFlight.Add(-1) == 0 && answered.Load() {
+						_ = in.SetReadDeadline(time.Now().Add(queryAnsweredIdle))
+					}
+				}()
+				reply, ok := c.answerNameQuery(f, pkt, maxUDPReplyBytes)
+				if !ok {
+					c.refusedFlows.Add(1)
+					return
+				}
+				if counted.CompareAndSwap(false, true) {
+					c.carriedFlows.Add(1)
+				}
+				writeMu.Lock()
+				_, werr := in.Write(reply)
+				writeMu.Unlock()
+				if werr == nil {
+					answered.Store(true)
+				}
+			}()
 		}
 	}()
 	return true

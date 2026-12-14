@@ -343,10 +343,10 @@ func TestTheWatchdogReadsThisMacsPhysicalExitAddress(t *testing.T) {
 		t.Fatalf("this Mac's physical exit addresses are read as %d addresses (known %v), want the one the test process is seen at", len(addrs), known)
 	}
 
-	// For a sandbox that leaves by this Mac's physical Interface there is no
-	// other to read, where it is the only one.
-	if addrs, known := watchdog.PhysicalExitAddresses(iface, gate); !known {
-		t.Errorf("with %s in use: %d addresses, known %v", iface, len(addrs), known)
+	// For a sandbox that leaves by this Mac's physical Interface,
+	// "any exit address but a physical one" cannot be satisfied.
+	if addrs, known := watchdog.PhysicalExitAddresses(iface, gate); known || len(addrs) != 0 {
+		t.Errorf("with %s in use: %d addresses, known %v; want unknown and empty", iface, len(addrs), known)
 	}
 
 	// Forgotten, as when the Mac wakes: not known, and read again.

@@ -80,8 +80,11 @@ type Orchestrator struct {
 	// did.
 	backstop string
 
-	// suspended is true from the Mac's going to sleep until it wakes.
-	suspended atomic.Bool
+	// suspended is true from the Mac's going to sleep until it wakes,
+	// and suspendEpoch increments on every transition so an in-flight
+	// heartbeat never reports pre-sleep Host Conditions or physical exits.
+	suspended    atomic.Bool
+	suspendEpoch atomic.Uint64
 }
 
 // InstanceForDir derives a short deterministic hex identifier for an

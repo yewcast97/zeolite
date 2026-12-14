@@ -16,7 +16,11 @@ var NonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("172.16.0.0/12"),
 	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.31.196.0/24"), // AS112-v4 (RFC 7535)
+	netip.MustParsePrefix("192.52.193.0/24"), // AMT (RFC 7450)
+	netip.MustParsePrefix("192.88.99.0/24"),  // deprecated 6to4 anycast (RFC 7526)
 	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("192.175.48.0/24"), // Direct Delegation AS112 (RFC 7534)
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("240.0.0.0/4"),
@@ -24,7 +28,11 @@ var NonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("::/96"),          // unspecified, loopback and IPv4-compatible
 	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64
 	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64
+	netip.MustParsePrefix("100::/64"),       // discard-only (RFC 6666)
 	netip.MustParsePrefix("2001::/32"),      // Teredo
+	netip.MustParsePrefix("2001:2::/48"),    // benchmarking (RFC 5180)
+	netip.MustParsePrefix("2001:10::/28"),   // ORCHID (RFC 4843)
+	netip.MustParsePrefix("2001:20::/28"),   // ORCHIDv2 (RFC 7343)
 	netip.MustParsePrefix("2002::/16"),      // 6to4
 	netip.MustParsePrefix("fc00::/7"),       // unique local
 	netip.MustParsePrefix("fe80::/10"),      // link-local

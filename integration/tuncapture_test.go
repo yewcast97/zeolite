@@ -170,12 +170,12 @@ func (c *tunCapture) expectOnly(t *testing.T, allowed ...netip.AddrPort) {
 }
 
 // expectGated fails the test if the sandbox sent anything but what an
-// open gate passes: TCP to public addresses, and name queries to its
-// resolver.
+// open gate passes: TCP to public addresses (other than port 53 or 853)
+// and name queries to its resolver.
 func (c *tunCapture) expectGated(t *testing.T) {
 	t.Helper()
-	c.expect(t, "TCP to a public address or a name query to the resolver", func(p packet) bool {
-		return p.tcp() || p.toResolver(c.resolver)
+	c.expect(t, "TCP to a public address (other than port 53 or 853) or a name query to the resolver", func(p packet) bool {
+		return (p.tcp() && p.dstPort != 53 && p.dstPort != 853) || p.toResolver(c.resolver)
 	})
 }
 

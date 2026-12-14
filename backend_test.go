@@ -547,3 +547,31 @@ func TestUpdateQueueCoalescesWorkstationAndPreservesMCPCalls(t *testing.T) {
 		t.Errorf("WorkstationStatus after Status transition ran at %d before Status at %d", sawAfterStopAt, sawStopAt)
 	}
 }
+
+// When ExposedMacFolders detects extra host Mac folders mounted in the
+// Colima VM, prepareVM keeps vmReady=false and Start refuses to launch
+// any sandbox on that VM.
+func TestExposedMacFoldersBlocksSandboxStart(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	fake := &fakeOrchestrator{
+		exposed: []string{"/Users/alice"},
+		mounted: true,
+	}
+	b.openVM = func(context.Context) (vmOrchestrator, error) { return fake, nil }
+	b.connect(context.Background())
+
+	if !strings.Contains(b.Runtime().Problem, "/Users/alice") {
+		t.Fatalf("Runtime().Problem = %q, want mention of /Users/alice", b.Runtime().Problem)
+	}
+	if b.vmReady {
+		t.Fatal("vmReady is true despite exposed Mac folders")
+	}
+	cfg := sandbox.NewConfig("s0a1b2c3d4e", "Research")
+	err := b.Start(cfg)
+	if err == nil || !strings.Contains(err.Error(), "/Users/alice") {
+		t.Fatalf("Start with exposed Mac folders returned %v, want error mentioning /Users/alice", err)
+	}
+	if fake.startCalls != 0 {
+		t.Errorf("orch.Start was called %d times, want 0", fake.startCalls)
+	}
+}

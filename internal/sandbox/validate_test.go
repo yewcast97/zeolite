@@ -217,20 +217,29 @@ func TestParsePublicIPv4(t *testing.T) {
 	}
 }
 
-// A new sandbox's gate keeps a Hold, and a config that was saved without
-// the word reads as one that keeps none.
-func TestANewSandboxKeepsAHold(t *testing.T) {
+// A new sandbox's gate keeps no Hold by default, and a config saved
+// with Hold enabled round-trips cleanly while one without it reads off.
+func TestANewSandboxKeepsNoHoldByDefault(t *testing.T) {
 	cfg := NewConfig("s1", "Research")
-	if !cfg.Gate.Hold {
-		t.Error("a new sandbox's gate keeps no Hold")
+	if cfg.Gate.Hold {
+		t.Error("a new sandbox's gate keeps a Hold by default")
 	}
 	data, err := json.Marshal(cfg)
-	if err != nil || !strings.Contains(string(data), `"hold":true`) {
+	if err != nil || strings.Contains(string(data), `"hold":true`) {
 		t.Fatalf("a new sandbox's config is saved as %s (%v)", data, err)
 	}
 	var saved Config
-	if err := json.Unmarshal([]byte(strings.Replace(string(data), `,"hold":true`, "", 1)), &saved); err != nil || saved.Gate.Hold {
+	if err := json.Unmarshal(data, &saved); err != nil || saved.Gate.Hold {
 		t.Errorf("a config saved without a Hold reads as %+v (%v)", saved.Gate, err)
+	}
+	cfg.Gate.Hold = true
+	withHold, err := json.Marshal(cfg)
+	if err != nil || !strings.Contains(string(withHold), `"hold":true`) {
+		t.Fatalf("a config with a Hold is saved as %s (%v)", withHold, err)
+	}
+	var roundTripped Config
+	if err := json.Unmarshal(withHold, &roundTripped); err != nil || !roundTripped.Gate.Hold {
+		t.Errorf("a config saved with a Hold reads as %+v (%v)", roundTripped.Gate, err)
 	}
 }
 

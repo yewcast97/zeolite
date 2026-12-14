@@ -268,10 +268,10 @@ func TestThisMacsPhysicalExitAddressesAreRead(t *testing.T) {
 		t.Errorf("%d askers were made for en0, want one for each of two settings", m.askers["en0"])
 	}
 
-	// The sandbox leaves by this Mac's physical Interface: there is no other
-	// to read, and that is known.
-	if addrs, known := read(t, o, "en0", twoURLs); !known || addrs != "" {
-		t.Errorf("with the one physical Interface in use: %q, known %v", addrs, known)
+	// If the Interface in use is itself a Physical Interface, any exit
+	// address but a physical one cannot be verified and fails closed.
+	if addrs, known := read(t, o, "en0", twoURLs); known || addrs != "" {
+		t.Errorf("with the one physical Interface in use as beside: %q, known %v, want unknown", addrs, known)
 	}
 	// With no interface left out, as a sandbox asks that expects this Mac's
 	// physical exit address, the one physical Interface counts, whichever
@@ -383,9 +383,11 @@ func TestEveryPhysicalInterfaceMustBeRead(t *testing.T) {
 	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "198.51.100.5 203.0.113.7" {
 		t.Fatalf("with both answered: %q, known %v", addrs, known)
 	}
-	// The sandbox leaves by en5: en0 alone is beside it.
-	if addrs, known := read(t, o, "en5", oneURL); !known || addrs != "203.0.113.7" {
-		t.Errorf("with en5 in use: %q, known %v", addrs, known)
+	// Even with two physical Interfaces, leaving by a physical Interface
+	// (en5) under AnyExitAddressButPhysical fails closed so en5's own
+	// physical exit address is never omitted from the refusal set.
+	if addrs, known := read(t, o, "en5", oneURL); known || addrs != "" {
+		t.Errorf("with physical Interface en5 in use as beside: %q, known %v, want unknown", addrs, known)
 	}
 
 	// An answer that is no public IPv4 address is no answer.

@@ -56,7 +56,8 @@ func TestRuleset(t *testing.T) {
 		`meta mark 0x1 oifname "tun0" ip daddr 9.9.9.9 meta l4proto { tcp, udp } th dport 53 accept`,
 		`meta mark 0x1 oifname "tun0" ip daddr != @nonpublic4 tcp dport 443 accept`,
 		"meta mark 0x1 counter name rejected reject",
-		`oifname "tun0" ip daddr 9.9.9.9 udp dport 53 meta mark @open counter name passed accept`,
+		`oifname "tun0" ip daddr 9.9.9.9 meta l4proto { tcp, udp } th dport 53 meta mark @open counter name passed accept`,
+		`meta l4proto tcp th dport { 53, 853 } counter name rejected reject with tcp reset`,
 		`oifname "tun0" ip daddr != @nonpublic4 meta l4proto tcp meta mark @open counter name passed accept`,
 		"meta l4proto tcp counter name rejected reject with tcp reset",
 		"type filter hook input priority 0; policy drop;",
@@ -107,7 +108,7 @@ func TestRulesetPassesNothingButByTheLeaseOrTheProbe(t *testing.T) {
 		case line == `oifname "lo" fib daddr type local accept`:
 		case strings.HasPrefix(line, `meta mark 0x1 oifname "tun0" ip daddr 1.1.1.1 `) && strings.Contains(line, "th dport 53"):
 		case strings.HasPrefix(line, `meta mark 0x1 oifname "tun0" ip daddr != @nonpublic4 tcp dport 443 `):
-		case strings.HasPrefix(line, `oifname "tun0" `) && strings.Contains(line, "meta mark @open") && (strings.Contains(line, "ip daddr != @nonpublic4") || strings.Contains(line, "ip daddr 1.1.1.1 udp dport 53")):
+		case strings.HasPrefix(line, `oifname "tun0" `) && strings.Contains(line, "meta mark @open") && (strings.Contains(line, "ip daddr != @nonpublic4") || strings.Contains(line, "ip daddr 1.1.1.1 meta l4proto { tcp, udp } th dport 53")):
 		default:
 			t.Errorf("the output chain accepts packets that neither the lease nor the probe's mark vouches for: %s", line)
 		}
@@ -1991,5 +1992,125 @@ func TestGateReportsKernelErrorsOutsideLock(t *testing.T) {
 	g.heartbeat(sandbox.Heartbeat{HostConditionsMet: true, Interface: "en0", InterfaceChange: 1})
 	if called == 0 {
 		t.Fatal("failed callback was not invoked")
+	}
+}
+
+// Non-resolver TCP port 53 and all TCP port 853 are rejected ahead of
+// the general TCP accept rule, so the sandbox cannot bypass its Resolver
+// over TCP/53 or DoT/853.
+func TestRulesetRejectsNonResolverDNSAndDoTBeforeGeneralTCP(t *testing.T) {
+	rules, err := ruleset(gateConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := outputChain(t, rules)
+	resolverAccept, dnsReject, tcpAccept := -1, -1, -1
+	for i, line := range chain {
+		switch line {
+		case `oifname "tun0" ip daddr 1.1.1.1 meta l4proto { tcp, udp } th dport 53 meta mark @open counter name passed accept`:
+			resolverAccept = i
+		case `meta l4proto tcp th dport { 53, 853 } counter name rejected reject with tcp reset`:
+			dnsReject = i
+		case `oifname "tun0" ip daddr != @nonpublic4 meta l4proto tcp meta mark @open counter name passed accept`:
+			tcpAccept = i
+		}
+	}
+	if resolverAccept < 0 || dnsReject < 0 || tcpAccept < 0 {
+		t.Fatalf("missing expected rules: resolverAccept=%d dnsReject=%d tcpAccept=%d\n%s", resolverAccept, dnsReject, tcpAccept, strings.Join(chain, "\n"))
+	}
+	if !(resolverAccept < dnsReject && dnsReject < tcpAccept) {
+		t.Errorf("wrong rule ordering: resolverAccept=%d dnsReject=%d tcpAccept=%d", resolverAccept, dnsReject, tcpAccept)
+	}
+}
+
+// With multiple probe URLs, opening or renewing the gate requires a
+// majority quorum of distinct probe URLs to vouch for an expected exit
+// address; a single matching probe URL never opens the gate alone, and
+// any mismatch clears vouched answers immediately.
+func TestGateRequiresQuorumOfProbeURLs(t *testing.T) {
+	g, held, now := testGate()
+	g.quorum = 2 // 3 probe URLs -> majority is 2
+	g.heartbeat(beat(true))
+
+	a1 := probeAnswer{url: "https://one.example.com/ip", exit: "203.0.113.7", matches: true, latency: 50 * time.Millisecond}
+	a2 := probeAnswer{url: "https://two.example.com/ip", exit: "203.0.113.7", matches: true, latency: 60 * time.Millisecond}
+	bad := probeAnswer{url: "https://two.example.com/ip", exit: "198.51.100.9", matches: false, latency: 70 * time.Millisecond}
+
+	// First URL alone does not open the gate.
+	g.answered(*now, 1, a1)
+	if held.held || g.telemetry().Open {
+		t.Fatal("a single probe URL opened the gate despite quorum=2")
+	}
+	// Repeating the same URL still does not satisfy quorum.
+	*now = now.Add(200 * time.Millisecond)
+	g.answered(*now, 1, a1)
+	if held.held || g.telemetry().Open {
+		t.Fatal("two answers from the same probe URL satisfied quorum=2")
+	}
+
+	// A second URL returning a mismatch clears vouched answers and locks.
+	g.answered(*now, 1, bad)
+	if held.held || g.telemetry().LockReason != sandbox.LockExitAddressMismatch {
+		t.Fatalf("after mismatch: held=%v tel=%+v", held.held, g.telemetry())
+	}
+
+	// Wait past mismatch belief; two distinct matching URLs open the gate.
+	*now = now.Add(sandbox.LeaseDuration)
+	g.heartbeat(beat(true))
+	g.answered(*now, 1, a1)
+	if held.held {
+		t.Fatal("one URL opened the gate after mismatch cleared")
+	}
+	g.answered(*now, 1, a2)
+	if !held.held || !g.telemetry().Open {
+		t.Fatalf("two distinct matching URLs did not open the gate: held=%v tel=%+v", held.held, g.telemetry())
+	}
+
+	// If one URL stops answering for a full lease duration, the remaining
+	// lone URL cannot keep renewing the lease on its own.
+	*now = now.Add(sandbox.LeaseDuration + time.Millisecond)
+	g.heartbeat(beat(true))
+	g.lapse()
+	if held.held || g.telemetry().Open {
+		t.Fatal("lease did not lapse when quorum expired")
+	}
+	g.answered(*now, 1, a1)
+	if held.held || g.telemetry().Open {
+		t.Fatal("a single remaining URL reopened the gate without quorum")
+	}
+}
+
+// Every transition from an open lease or active Hold to locked increments
+// telemetry.Locks monotonically, so a coalesced lock-and-reopen still
+// instructs the Carrier to reset pre-lock flows.
+func TestGateIncrementsLocksOnEveryHardLock(t *testing.T) {
+	g, _, now := testGate()
+	g.heartbeat(beat(true))
+	if got := g.telemetry().Locks; got != 0 {
+		t.Fatalf("initial Locks = %d, want 0", got)
+	}
+	g.answered(*now, 1, matched)
+	if !g.telemetry().Open || g.telemetry().Locks != 0 {
+		t.Fatalf("after first open: %+v", g.telemetry())
+	}
+	// Host condition failure hard-locks and increments Locks.
+	g.heartbeat(beat(false))
+	if g.telemetry().Open || g.telemetry().Locks != 1 {
+		t.Fatalf("after host condition lock: %+v", g.telemetry())
+	}
+	// Repeated heartbeats while already locked do not keep incrementing.
+	g.heartbeat(beat(false))
+	if g.telemetry().Locks != 1 {
+		t.Fatalf("repeated locked heartbeat changed Locks to %d", g.telemetry().Locks)
+	}
+	// Reopen and lock via mismatch -> Locks becomes 2.
+	g.heartbeat(beat(true))
+	g.answered(*now, 1, matched)
+	if !g.telemetry().Open || g.telemetry().Locks != 1 {
+		t.Fatalf("after reopen: %+v", g.telemetry())
+	}
+	g.answered(*now, 1, mismatched)
+	if g.telemetry().Open || g.telemetry().Locks != 2 {
+		t.Fatalf("after mismatch lock: %+v", g.telemetry())
 	}
 }

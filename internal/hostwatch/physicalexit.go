@@ -210,6 +210,8 @@ func (o *physicalExits) addresses(beside string, gate sandbox.GateConfig) (addrs
 		unreadable = "this Mac's physical Interfaces could not be read: " + err.Error()
 	case len(physical) == 0:
 		unreadable = "this Mac has no physical Interface: none that is up with an IPv4 address, a hardware address and a default route through a router"
+	case beside != "" && slices.ContainsFunc(physical, func(ifc physicalInterface) bool { return ifc.Name == beside }):
+		unreadable = beside + " is one of this Mac's physical Interfaces: any exit address but a physical one requires a Virtual Interface"
 	}
 	say := unreadable != "" && unreadable != o.unreadable
 	o.unreadable = unreadable
@@ -222,12 +224,14 @@ func (o *physicalExits) addresses(beside string, gate sandbox.GateConfig) (addrs
 	}
 
 	known = true
+	counted := 0
 	found := map[netip.Addr]bool{}
 	settings := settingsKey(gate)
 	for _, ifc := range physical {
 		if ifc.Name == beside {
 			continue
 		}
+		counted++
 		key := settings + "\x00" + ifc.Name
 		r := o.readings[key]
 		if r == nil || r.ifc != ifc {
@@ -255,6 +259,9 @@ func (o *physicalExits) addresses(beside string, gate sandbox.GateConfig) (addrs
 			r.asking, r.sent = true, now
 			go o.round(r, o.epoch, now)
 		}
+	}
+	if counted == 0 {
+		known = false
 	}
 	o.mu.Unlock()
 

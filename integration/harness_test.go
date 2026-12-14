@@ -504,12 +504,10 @@ func startUnbuilt(t *testing.T, cfg sandbox.Config, packs []pack.Manifest, opts 
 	}
 }
 
-// newConfig is a new sandbox's config, but that its gate keeps no Hold:
-// most tests are of a gate that cuts, and a test of a Hold says so.
+// newConfig is a new sandbox's config, whose gate keeps no Hold;
+// a test of a Hold sets Hold true.
 func newConfig(id, name string) sandbox.Config {
-	cfg := sandbox.NewConfig(id, name)
-	cfg.Gate.Hold = false
-	return cfg
+	return sandbox.NewConfig(id, name)
 }
 
 // lockedConfig is a sandbox whose gate never opens:

@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"zeolite/internal/sandbox"
@@ -47,6 +48,9 @@ const (
 	// defaultStopGrace is how long Stop waits for a Carrier to exit
 	// after its control pipe and Packet stream close before killing it.
 	defaultStopGrace = 2 * time.Second
+	// lockAckTimeout is how long Lock waits for the Carrier to confirm
+	// it has ended every flow before killing the process.
+	lockAckTimeout = 500 * time.Millisecond
 )
 
 // Program is the Carrier's program on this Mac's disk, with its wall.
@@ -94,6 +98,11 @@ func Install(dataDir string) (*Program, error) {
 	return &Program{path: path, wall: string(wall)}, nil
 }
 
+type pendingJudgement struct {
+	j        sandbox.CarrierJudgement
+	queuedAt time.Time
+}
+
 // Carrier is one sandbox's Carrier, running.
 type Carrier struct {
 	cmd       *exec.Cmd
@@ -104,7 +113,10 @@ type Carrier struct {
 	closeControlOnce sync.Once
 	mu               sync.Mutex
 	stopped          bool
-	pending          []byte
+	pending          *pendingJudgement
+	lockPending      *sandbox.CarrierJudgement
+	ackWaiters       map[uint64]chan struct{}
+	ackSeq           atomic.Uint64
 	wakeup           chan struct{}
 	done             chan struct{}
 }
@@ -152,12 +164,13 @@ func (p *Program) Start(cfg sandbox.CarrierConfig, stream io.ReadWriteCloser, ev
 			if said, err = cmd.StderrPipe(); err == nil {
 				if err = cmd.Start(); err == nil {
 					c := &Carrier{
-						cmd:       cmd,
-						control:   controlWrite,
-						stream:    stream,
-						stopGrace: defaultStopGrace,
-						wakeup:    make(chan struct{}, 1),
-						done:      make(chan struct{}),
+						cmd:        cmd,
+						control:    controlWrite,
+						stream:     stream,
+						stopGrace:  defaultStopGrace,
+						ackWaiters: map[uint64]chan struct{}{},
+						wakeup:     make(chan struct{}, 1),
+						done:       make(chan struct{}),
 					}
 					controlRead.Close()
 					reportsWrite.Close()
@@ -188,7 +201,9 @@ func (c *Carrier) signalWakeup() {
 
 // writeControl serializes all writes to the Carrier's control pipe off
 // the caller's lock: first (CarrierConfig) is always written as line 1
-// before any judgement from Judge() can reach the pipe.
+// before any judgement from Judge() or Lock() can reach the pipe.
+// Any elapsed queue delay is subtracted from LeaseFor before writing so
+// a stalled pipe cannot extend a lease past its remaining duration.
 func (c *Carrier) writeControl(first []byte, done chan<- struct{}) {
 	defer close(done)
 	if _, err := c.control.Write(first); err != nil {
@@ -196,21 +211,64 @@ func (c *Carrier) writeControl(first []byte, done chan<- struct{}) {
 	}
 	for {
 		c.mu.Lock()
-		line := c.pending
-		c.pending = nil
+		lockJ := c.lockPending
+		c.lockPending = nil
+		var pending *pendingJudgement
+		if lockJ == nil {
+			pending = c.pending
+			c.pending = nil
+		}
 		stopped := c.stopped
 		c.mu.Unlock()
 		if stopped {
 			c.closeControl()
 			return
 		}
-		if len(line) > 0 {
+		var j sandbox.CarrierJudgement
+		has := false
+		switch {
+		case lockJ != nil:
+			j = *lockJ
+			has = true
+		case pending != nil:
+			j = adjustQueuedJudgement(pending.j, time.Since(pending.queuedAt))
+			has = true
+		}
+		if has {
+			line, err := json.Marshal(j)
+			if err != nil {
+				continue
+			}
+			line = append(line, '\n')
 			if _, err := c.control.Write(line); err != nil {
 				return
 			}
 			continue
 		}
 		<-c.wakeup
+	}
+}
+
+func adjustQueuedJudgement(j sandbox.CarrierJudgement, elapsed time.Duration) sandbox.CarrierJudgement {
+	if !j.Open || j.LeaseFor <= 0 || elapsed <= 0 {
+		return j
+	}
+	if elapsed >= j.LeaseFor {
+		j.Open = false
+		j.LeaseFor = 0
+		return j
+	}
+	j.LeaseFor -= elapsed
+	return j
+}
+
+func (c *Carrier) completeAck(id uint64) {
+	c.mu.Lock()
+	ch := c.ackWaiters[id]
+	delete(c.ackWaiters, id)
+	c.mu.Unlock()
+	if ch != nil {
+		close(ch)
 	}
 }
 
@@ -266,8 +324,14 @@ func (c *Carrier) run(first []byte, stream io.ReadWriteCloser, toCarrier io.Writ
 		defer reports.Close()
 		readLines(reports, func(line []byte) {
 			var r sandbox.CarrierReport
-			if json.Unmarshal(line, &r) == nil && events.Report != nil {
-				events.Report(r)
+			if json.Unmarshal(line, &r) == nil {
+				if r.Ack != 0 {
+					c.completeAck(r.Ack)
+					return
+				}
+				if events.Report != nil {
+					events.Report(r)
+				}
 			}
 		})
 	}()
@@ -292,17 +356,48 @@ func (c *Carrier) run(first []byte, stream io.ReadWriteCloser, toCarrier io.Writ
 // Judge passes on what the gatekeeper last said of the gate without
 // blocking on the Carrier's control pipe.
 func (c *Carrier) Judge(j sandbox.CarrierJudgement) {
-	line, err := json.Marshal(j)
-	if err != nil {
-		return
-	}
-	line = append(line, '\n')
+	p := &pendingJudgement{j: j, queuedAt: time.Now()}
 	c.mu.Lock()
 	if !c.stopped {
-		c.pending = line
+		c.pending = p
 	}
 	c.mu.Unlock()
 	c.signalWakeup()
+}
+
+// Lock synchronously locks the Carrier (ending every flow) and waits
+// briefly for the Carrier to confirm before returning. If the Carrier
+// does not confirm in time, it is killed so no flow survives sleep.
+func (c *Carrier) Lock() {
+	id := c.ackSeq.Add(1)
+	ch := make(chan struct{})
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
+	if c.ackWaiters == nil {
+		c.ackWaiters = map[uint64]chan struct{}{}
+	}
+	c.ackWaiters[id] = ch
+	c.pending = nil
+	c.lockPending = &sandbox.CarrierJudgement{Open: false, Held: false, Ack: id}
+	c.mu.Unlock()
+	c.signalWakeup()
+
+	select {
+	case <-ch:
+		return
+	case <-c.done:
+		return
+	case <-time.After(lockAckTimeout):
+		c.mu.Lock()
+		delete(c.ackWaiters, id)
+		c.mu.Unlock()
+		if c.cmd != nil && c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+		}
+	}
 }
 
 // Stop ends the Carrier: it resets every connection it holds and exits,

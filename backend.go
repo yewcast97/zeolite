@@ -259,10 +259,11 @@ func (b *backend) prepareVM(ctx context.Context, forceReload bool) (vmOrchestrat
 			problem = "Could not check what the VM sees of this Mac's files: " + err.Error()
 			noSharedFolder = "Could not check the VM's Shared Folders mount."
 		} else {
-			vmReady = true
 			exposed = withoutUsersRoot(exposed, b.folders.Root())
 			if len(exposed) > 0 {
 				problem = "The VM that runs sandboxes mounts " + strings.Join(exposed, ", ") + " of this Mac: anything that escaped a sandbox could read it. Recreate the Colima profile: " + b.howToStartColima()
+			} else {
+				vmReady = true
 			}
 			switch {
 			case prepareErr != nil:

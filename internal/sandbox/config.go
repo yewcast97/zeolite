@@ -209,14 +209,13 @@ type Resources struct {
 const MinShmMB = 2048
 
 // NewConfig returns a config with the defaults a new sandbox starts
-// from. Its gate keeps a Hold: a lease that runs out there costs a wait
-// and no connection. A sandbox that was saved without one keeps none
-// until its Setup says so.
+// from. Its gate keeps no Hold unless its Setup asks for one: when a
+// lease runs out, every connection ends at once.
 func NewConfig(id, name string) Config {
 	return Config{
 		ID:        id,
 		Name:      name,
-		Gate:      GateConfig{ProbeURLs: append([]string(nil), DefaultProbeURLs...), Resolver: DefaultResolver, Hold: true},
+		Gate:      GateConfig{ProbeURLs: append([]string(nil), DefaultProbeURLs...), Resolver: DefaultResolver},
 		Clock:     ClockPolicy{Timezone: "UTC"},
 		Resources: Resources{CPUs: 2, MemoryMB: 4096, ShmMB: MinShmMB},
 	}

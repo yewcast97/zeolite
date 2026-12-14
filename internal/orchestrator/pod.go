@@ -140,6 +140,9 @@ type Carrier interface {
 	// Judge passes on what the gatekeeper last said of the gate, and
 	// which Interface in use it has taken note of.
 	Judge(sandbox.CarrierJudgement)
+	// Lock synchronously ends every flow at the Carrier and waits
+	// briefly for confirmation before returning.
+	Lock()
 	// Stop ends the Carrier, and with it every connection it holds.
 	Stop()
 }
@@ -317,10 +320,11 @@ func (o *Orchestrator) SharedFolderMounted(path string) bool {
 
 // SetSuspended says that the Mac is about to sleep, or has woken. While
 // it is suspended every gate is locked, at once: local Carriers are
-// judged locked synchronously, and heartbeats say that the Host
-// Conditions do not hold, whatever they are. After it wakes they are
-// evaluated afresh.
+// locked synchronously (waiting for confirmation), and heartbeats say
+// that the Host Conditions do not hold, whatever they are. After it
+// wakes they are evaluated afresh.
 func (o *Orchestrator) SetSuspended(suspended bool) {
+	o.suspendEpoch.Add(1)
 	o.suspended.Store(suspended)
 	if suspended {
 		o.mu.Lock()
@@ -329,14 +333,20 @@ func (o *Orchestrator) SetSuspended(suspended bool) {
 			pods = append(pods, p)
 		}
 		o.mu.Unlock()
+		var wg sync.WaitGroup
 		for _, p := range pods {
 			p.mu.Lock()
 			carrier := p.carrier
 			p.mu.Unlock()
 			if carrier != nil {
-				carrier.Judge(sandbox.CarrierJudgement{Open: false, Held: false})
+				wg.Add(1)
+				go func(c Carrier) {
+					defer wg.Done()
+					c.Lock()
+				}(carrier)
 			}
 		}
+		wg.Wait()
 	}
 	o.BeatNow()
 }
@@ -369,7 +379,10 @@ func (o *Orchestrator) BeatNow() {
 // exit address or any but it, which those are.
 func (o *Orchestrator) heartbeat(p *pod, opts StartOptions) sandbox.Heartbeat {
 	// While the Mac is going to sleep nothing may pass: what it wakes up
-	// to may be another network.
+	// to may be another network. Snapshot suspendEpoch before reading
+	// host state and re-verify afterwards so a suspend/wake transition
+	// mid-heartbeat always fails closed.
+	epoch := o.suspendEpoch.Load()
 	met := !o.suspended.Load() && (opts.ConditionsMet == nil || opts.ConditionsMet())
 	// A pair the gatekeeper has not seen ends the lease.
 	p.mu.Lock()
@@ -386,9 +399,9 @@ func (o *Orchestrator) heartbeat(p *pod, opts StartOptions) sandbox.Heartbeat {
 			}
 			switch {
 			case ifc.AnyExitAddressButPhysical:
-				// The Interface in use is the way out that is expected
-				// to lead elsewhere: it is not one of this Mac's
-				// physical Interfaces.
+				// The Interface in use is expected to be a Virtual Interface
+				// leading elsewhere; the Host Watchdog fails closed if it is
+				// itself a Physical Interface.
 				h.PhysicalExitAddresses, h.PhysicalExitKnown = opts.PhysicalExits(inUse.Interface)
 			case ifc.PhysicalExitAddress:
 				// Every one of this Mac's physical Interfaces counts,
@@ -396,6 +409,11 @@ func (o *Orchestrator) heartbeat(p *pod, opts StartOptions) sandbox.Heartbeat {
 				h.PhysicalExitAddresses, h.PhysicalExitKnown = opts.PhysicalExits("")
 			}
 		}
+	}
+	if o.suspended.Load() || o.suspendEpoch.Load() != epoch {
+		h.HostConditionsMet = false
+		h.PhysicalExitAddresses = nil
+		h.PhysicalExitKnown = false
 	}
 	return h
 }
@@ -703,10 +721,33 @@ func GatekeeperHostConfig(resolver netip.Addr) *container.HostConfig {
 	}
 }
 
+// workstationMaskedPaths preserves Docker's default masked paths while
+// hiding additional VM/host hardware and kernel inventory paths.
+var workstationMaskedPaths = []string{
+	"/proc/asound",
+	"/proc/acpi",
+	"/proc/interrupts",
+	"/proc/kcore",
+	"/proc/keys",
+	"/proc/latency_stats",
+	"/proc/timer_list",
+	"/proc/timer_stats",
+	"/proc/sched_debug",
+	"/proc/scsi",
+	"/sys/firmware",
+	"/sys/devices/virtual/powercap",
+	"/sys/devices/virtual/dmi",
+	"/proc/device-tree",
+	"/proc/kallsyms",
+	"/proc/modules",
+	"/proc/diskstats",
+	"/proc/partitions",
+}
+
 // WorkstationHostConfig returns the Docker host config for a sandbox's
 // workstation: joined to its gatekeeper's network namespace, all
-// capabilities dropped, no published ports, a read-only root, and the
-// sandbox's mounts and resource limits.
+// capabilities dropped, no published ports, a read-only root, masked
+// hardware/kernel paths, and the sandbox's mounts and resource limits.
 func WorkstationHostConfig(cfg sandbox.Config, gatekeeperID string, packs []pack.Manifest, sharedFolder string) *container.HostConfig {
 	pids := int64(workstationPids)
 	return &container.HostConfig{
@@ -714,6 +755,7 @@ func WorkstationHostConfig(cfg sandbox.Config, gatekeeperID string, packs []pack
 		CapDrop:        []string{"ALL"},
 		SecurityOpt:    []string{"no-new-privileges"},
 		ReadonlyRootfs: true,
+		MaskedPaths:    slices.Clone(workstationMaskedPaths),
 		ShmSize:        int64(cfg.Resources.ShmMB) << 20,
 		Mounts:         workstationMounts(cfg.ID, packs, sharedFolder),
 		RestartPolicy:  container.RestartPolicy{Name: container.RestartPolicyDisabled},
@@ -975,13 +1017,21 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 	}
 
 	// The Carrier, on the Mac, takes the stream from here on.
-	carrierConfig := sandbox.CarrierConfig{Resolver: resolver.String()}
+	carrierConfig := sandbox.CarrierConfig{
+		Resolver:       resolver.String(),
+		InterfaceExits: map[string][]string{},
+	}
 	for _, ifc := range cfg.AllowedInterfaces {
 		carrierConfig.AllowedInterfaces = append(carrierConfig.AllowedInterfaces, ifc.Name)
-		carrierConfig.ExpectedExitAddresses = append(carrierConfig.ExpectedExitAddresses, ifc.ExpectedExitAddresses...)
+		if len(ifc.ExpectedExitAddresses) > 0 {
+			carrierConfig.InterfaceExits[ifc.Name] = append([]string(nil), ifc.ExpectedExitAddresses...)
+		}
 		if ifc.StandInAddresses {
 			carrierConfig.StandInInterfaces = append(carrierConfig.StandInInterfaces, ifc.Name)
 		}
+	}
+	if len(carrierConfig.InterfaceExits) == 0 {
+		carrierConfig.InterfaceExits = nil
 	}
 	carrier, err := opts.Carry(carrierConfig, packets,
 		func(report sandbox.CarrierReport) {
@@ -1009,7 +1059,7 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 	p.carrier = carrier
 	p.mu.Unlock()
 	if o.suspended.Load() {
-		carrier.Judge(sandbox.CarrierJudgement{Open: false, Held: false})
+		carrier.Lock()
 	}
 
 	if err := o.verifyGatekeeper(ctx, gk, first.RulesetHash, "lo", sandbox.TUNDevice); err != nil {
@@ -1200,9 +1250,18 @@ func (o *Orchestrator) followGatekeeper(ctx context.Context, p *pod, gatekeeperI
 			p.mu.Unlock()
 			close(said)
 			if carrier != nil {
-				j := sandbox.CarrierJudgement{Open: r.Gate.Open, LeaseFor: r.Gate.LeaseFor, Held: r.Gate.Held, Interface: r.Gate.Interface, InterfaceChange: r.Gate.InterfaceChange}
+				j := sandbox.CarrierJudgement{
+					Open:                  r.Gate.Open,
+					LeaseFor:              r.Gate.LeaseFor,
+					Held:                  r.Gate.Held,
+					Interface:             r.Gate.Interface,
+					InterfaceChange:       r.Gate.InterfaceChange,
+					Locks:                 r.Gate.Locks,
+					ExitAddress:           r.Gate.ExitAddress,
+					PhysicalExitAddresses: r.Gate.PhysicalExitAddresses,
+				}
 				if o.suspended.Load() {
-					j = sandbox.CarrierJudgement{Open: false, Held: false}
+					j = sandbox.CarrierJudgement{Open: false, Held: false, Locks: r.Gate.Locks}
 				}
 				carrier.Judge(j)
 			}

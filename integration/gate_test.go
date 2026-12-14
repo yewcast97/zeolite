@@ -709,3 +709,165 @@ func TestTheProbeSourcePortsAreTheProbes(t *testing.T) {
 		t.Errorf("the sandbox's namespace hands out ports %q", trimmed(out))
 	}
 }
+
+// dnsAuditScript runs inside a workstation to exercise the Carrier's
+// allowlist name-query handler, non-resolver TCP/UDP 53 and TCP 853
+// blocking, and masked kernel/hardware telemetry paths.
+const dnsAuditScript = `
+import os, socket, struct, sys
+
+resolver, other = sys.argv[1], sys.argv[2]
+
+def build_query(name, qtype, qclass=1):
+    labels = b"".join(bytes([len(p)]) + p.encode() for p in name.rstrip(".").split(".")) + b"\x00"
+    return struct.pack("!HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + labels + struct.pack("!HH", qtype, qclass)
+
+def udp_query(ip, pkt):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(5)
+    try:
+        s.sendto(pkt, (ip, 53))
+        data, _ = s.recvfrom(4096)
+        _, flags, _, ancount, _, _ = struct.unpack("!HHHHHH", data[:12])
+        return flags & 0x0F, ancount
+    except Exception as e:
+        return "err:" + type(e).__name__, 0
+    finally:
+        s.close()
+
+def tcp_query(ip, pkt):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(5)
+    try:
+        s.connect((ip, 53))
+        s.sendall(struct.pack("!H", len(pkt)) + pkt)
+        hdr = b""
+        while len(hdr) < 2:
+            chunk = s.recv(2 - len(hdr))
+            if not chunk:
+                return "eof", 0
+            hdr += chunk
+        need = struct.unpack("!H", hdr)[0]
+        body = b""
+        while len(body) < need:
+            chunk = s.recv(need - len(body))
+            if not chunk:
+                return "eof", 0
+            body += chunk
+        _, flags, _, ancount, _, _ = struct.unpack("!HHHHHH", body[:12])
+        return flags & 0x0F, ancount
+    except Exception as e:
+        return "err:" + type(e).__name__, 0
+    finally:
+        s.close()
+
+def tcp_connect(ip, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect((ip, port))
+        return "connected"
+    except Exception as e:
+        return "blocked:" + type(e).__name__
+    finally:
+        s.close()
+
+for label, fn in [("udp", udp_query), ("tcp", tcp_query)]:
+    for qname, qtype in [("example.com", 1), ("example.com", 28)]:
+        rcode, ans = fn(resolver, build_query(qname, qtype, 1))
+        print(f"allow {label} {qtype} rcode={rcode} ans={ans}")
+    for tag, qname, qtype, qclass in [
+        ("chaos", "id.server", 16, 3),
+        ("txt", "o-o.myaddr.l.google.com", 16, 1),
+        ("any", "example.com", 255, 1),
+        ("ptr", "1.1.1.1.in-addr.arpa", 12, 1),
+    ]:
+        rcode, ans = fn(resolver, build_query(qname, qtype, qclass))
+        print(f"refuse {label} {tag} rcode={rcode} ans={ans}")
+
+rcode, ans = udp_query(other, build_query("example.com", 1, 1))
+print(f"other udp rcode={rcode} ans={ans}")
+print(f"other tcp53 {tcp_connect(other, 53)}")
+for ip in ("1.1.1.1", "8.8.8.8"):
+    print(f"dot {ip} {tcp_connect(ip, 853)}")
+
+for p in ("/sys/devices/virtual/dmi", "/proc/device-tree", "/proc/kallsyms", "/proc/modules", "/proc/diskstats", "/proc/partitions"):
+    if not os.path.exists(p):
+        print(f"mask {p} ok:absent")
+    elif os.path.isdir(p):
+        entries = os.listdir(p)
+        print(f"mask {p} {'ok:empty' if len(entries) == 0 else 'exposed:' + str(len(entries))}")
+    else:
+        try:
+            with open(p, "rb") as f:
+                data = f.read(64)
+            print(f"mask {p} {'ok:empty' if len(data) == 0 else 'exposed:' + str(len(data))}")
+        except OSError:
+            print(f"mask {p} ok:unreadable")
+`
+
+// Under an open gate, standard IN A/AAAA queries to the configured
+// Resolver succeed over UDP and TCP, disallowed query types/classes
+// (CHAOS, TXT, ANY, PTR) are refused, non-Resolver DNS and DoT (853)
+// are blocked, and masked kernel/hardware paths expose no data.
+func TestDNSAllowlistAndNonResolverBlocking(t *testing.T) {
+	cfg := openConfig(t, "dns-allowlist")
+	other := "8.8.8.8"
+	if cfg.Gate.Resolver == other {
+		other = "1.1.1.1"
+	}
+	start(t, cfg, nil, nil)
+	capture := captureTUN(t, cfg.ID)
+	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
+
+	out, code := inSandbox(cfg.ID, "python3 -c "+sandbox.ShellQuote(dnsAuditScript)+" "+cfg.Gate.Resolver+" "+other)
+	if code != 0 {
+		t.Fatalf("dnsAuditScript exited %d:\n%s", code, out)
+	}
+	lines := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		parts := strings.SplitN(strings.TrimSpace(line), " ", 3)
+		if len(parts) == 3 {
+			lines[parts[0]+" "+parts[1]] = parts[2]
+		}
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		switch fields[0] {
+		case "allow":
+			if !strings.Contains(line, "rcode=0") {
+				t.Errorf("allowed query did not return NOERROR: %s", line)
+			}
+			// IN A (qtype=1) must return at least one answer.
+			if fields[2] == "1" && strings.Contains(line, "ans=0") {
+				t.Errorf("allowed IN A query returned 0 answers: %s", line)
+			}
+		case "refuse":
+			if !strings.Contains(line, "rcode=5") || !strings.Contains(line, "ans=0") {
+				t.Errorf("disallowed query was not REFUSED cleanly: %s", line)
+			}
+		case "other":
+			if fields[1] == "udp" && !strings.Contains(line, "rcode=err:") {
+				t.Errorf("non-Resolver UDP/53 was answered: %s", line)
+			}
+			if fields[1] == "tcp53" && !strings.HasPrefix(fields[2], "blocked:") {
+				t.Errorf("non-Resolver TCP/53 connected: %s", line)
+			}
+		case "dot":
+			if !strings.HasPrefix(fields[2], "blocked:") {
+				t.Errorf("DoT TCP/853 connected: %s", line)
+			}
+		case "mask":
+			if !strings.HasPrefix(fields[2], "ok:") {
+				t.Errorf("masked path exposed data: %s", line)
+			}
+		}
+	}
+	if len(lines) == 0 {
+		t.Fatalf("dnsAuditScript printed no results:\n%s", out)
+	}
+	capture.expectGated(t)
+}

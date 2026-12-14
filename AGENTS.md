@@ -6,16 +6,19 @@ Work in English: code, comments, UI copy, docs and commit messages.
 
 ## Maintainability rules
 
-### Naming and concepts
-- One word per thing. A thing has the same name in code, UI copy and docs, and a name means one thing. Keep a glossary that lists each term, its meaning and the synonyms never to use.
-- A name says what the thing is. Use the term the domain already has before coining one. Never name something for its history (`legacy`, `old`, `new`, `v2`).
-- One mechanism per job. A second cache, abstraction or code path covering the same ground is a defect: extend the existing one or replace it.
-- Build nothing for needs that don't exist yet. Pick the simplest single mechanism that is correct, and generalize when the second real case arrives.
+### Naming and domain
+- One word per thing. A concept keeps the same name across code, UI copy, and docs, and each name means one thing. Maintain canonical terms and banned synonyms in `docs/glossary.md`.
+- A name says what the thing is. Use established domain terms before coining new ones. Never name internal code for its history (`legacy`, `old`, `new`, `v2`).
 
-### Structure
-- Dependencies point one way, from the edge towards the core. The core never imports what calls it.
-- A folder groups code by the rule that governs it (what it talks to, what it writes, what job it does) and is named for that rule. No catch-all folders (`utils/`, `lib/`, `shared/`, `misc/`).
-- No layout is frozen. Every refactor re-sorts what it touches: move a module to the folder whose rule governs it, rename or split a folder whose job changed, delete an emptied one.
+### Mechanisms and abstraction
+- One mechanism per job. A second cache, wrapper, or code path covering the same ground is a defect: extend or replace the existing one instead of adding a parallel path.
+- Build nothing for needs that don't exist yet. Write the simplest direct mechanism that works, and generalize only when a second or third real case makes the shared shape obvious.
+
+### Structure and dependencies
+- Dependencies point inward, from edges (UI, entrypoints, persistence, external I/O) toward the core (domain model and business rules). The core never imports outer layers.
+- A folder groups code by a single clear responsibility or domain capability and is named for it. Never create catch-all folders (`utils/`, `lib/`, `shared/`, `helpers/`, `common/`, `misc/`).
+- No layout is frozen. When refactoring code whose responsibility has shifted, move or rename what you touch to match its governing rule and delete emptied folders, keeping structural moves scoped to the current task rather than reorganizing unrelated modules.
+
 
 ## How the rules apply here
 

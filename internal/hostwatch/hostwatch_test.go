@@ -1,6 +1,7 @@
 package hostwatch
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -152,7 +153,9 @@ func TestForgetDoesNotBlockWhileReadingSSIDs(t *testing.T) {
 		t.Fatal("Forget blocked while readSSIDs was running")
 	}
 	close(release)
-	<-done
+	if <-done {
+		t.Error("in-flight Met across Forget returned true with pre-sleep SSID")
+	}
 
 	// The pre-Forget reading was discarded, so the next Met reads afresh.
 	if !w.Met([]sandbox.HostCondition{{Kind: sandbox.WiFiSSID, Value: "AfterWake"}}) {
@@ -208,8 +211,10 @@ func TestThisMacsInterfaces(t *testing.T) {
 			t.Errorf("%s is offered twice", ifc.Name)
 		}
 		seen[ifc.Name] = true
-		if ifi, err := net.InterfaceByName(ifc.Name); err != nil || len(ipv4Addrs(*ifi)) == 0 {
-			t.Errorf("%s is offered with no IPv4 address (%v)", ifc.Name, err)
+		if ifi, err := net.InterfaceByName(ifc.Name); err != nil {
+			t.Errorf("%s is offered but could not be inspected (%v)", ifc.Name, err)
+		} else if addrs, addrErr := ipv4AddrsOf(func(i net.Interface) ([]net.Addr, error) { return i.Addrs() }, *ifi); addrErr != nil || len(addrs) == 0 {
+			t.Errorf("%s is offered with no IPv4 address (%v)", ifc.Name, addrErr)
 		}
 	}
 	if len(got) == 0 {
@@ -229,7 +234,8 @@ func hasActiveNonLoopbackIPv4(t *testing.T) bool {
 		t.Fatal(err)
 	}
 	for _, ifi := range all {
-		if ifi.Flags&net.FlagUp != 0 && ifi.Flags&net.FlagLoopback == 0 && len(ipv4Addrs(ifi)) > 0 && (strings.HasPrefix(ifi.Name, "en") || ifi.Flags&net.FlagPointToPoint != 0) {
+		addrs, _ := ipv4AddrsOf(func(i net.Interface) ([]net.Addr, error) { return i.Addrs() }, ifi)
+		if ifi.Flags&net.FlagUp != 0 && ifi.Flags&net.FlagLoopback == 0 && len(addrs) > 0 && (strings.HasPrefix(ifi.Name, "en") || ifi.Flags&net.FlagPointToPoint != 0) {
 			return true
 		}
 	}
@@ -267,5 +273,27 @@ VLAN Configurations
 	}
 	if len(parsePorts("networksetup: something went wrong\n")) != 0 {
 		t.Error("titles were read from what is no listing")
+	}
+}
+
+// An Addrs() failure on any active (Up) interface causes
+// readSeenInterfacesFrom to fail closed instead of silently dropping
+// that interface from the physical exit baseline.
+func TestReadSeenInterfacesFailsClosedOnAddrError(t *testing.T) {
+	ifaces := []net.Interface{
+		{Name: "en0", Index: 11, Flags: net.FlagUp, HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}},
+		{Name: "en5", Index: 14, Flags: net.FlagUp, HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 2}},
+	}
+	_, err := readSeenInterfacesFrom(
+		func() ([]net.Interface, error) { return ifaces, nil },
+		func(ifi net.Interface) ([]net.Addr, error) {
+			if ifi.Name == "en5" {
+				return nil, errors.New("sysctl: interrupted")
+			}
+			return []net.Addr{&net.IPNet{IP: net.IPv4(192, 168, 1, 20), Mask: net.CIDRMask(24, 32)}}, nil
+		},
+	)
+	if err == nil {
+		t.Fatal("readSeenInterfacesFrom swallowed an Addrs() error on an Up interface")
 	}
 }

@@ -44,9 +44,13 @@ const (
 	// bodyLimit is more than any address takes.
 	bodyLimit = 64
 	// lookupEvery is how often the addresses of a probe URL's name are
-	// looked up again, and lookupTimeout bounds one such lookup: long
-	// enough for the resolver to be asked a second time.
+	// looked up again at most, minNameTTL and maxNameAge bound DNS TTL
+	// caching and hard expiration when refreshes fail, and lookupTimeout
+	// bounds one such lookup: long enough for the resolver to be asked a
+	// second time.
 	lookupEvery   = time.Minute
+	minNameTTL    = 10 * time.Second
+	maxNameAge    = 5 * time.Minute
 	lookupTimeout = 15 * time.Second
 	// dnsRetryAfter is how long a UDP query waits before retrying once.
 	dnsRetryAfter = 2 * time.Second
@@ -76,8 +80,10 @@ type Control = func(network, address string, c syscall.RawConn) error
 // its change count advances, what was kept is dropped and any background
 // lookup in flight is canceled and its result discarded.
 type dialer struct {
-	// lookup returns the IPv4 addresses of a name.
-	lookup func(ctx context.Context, name string) ([]netip.Addr, error)
+	// lookup returns the IPv4 addresses of a name. Tests may set lookup
+	// alone; production code also sets lookupTTL to honor record TTLs.
+	lookup    func(ctx context.Context, name string) ([]netip.Addr, error)
+	lookupTTL func(ctx context.Context, name string) ([]netip.Addr, time.Duration, error)
 	// connect opens a TCP connection.
 	connect func(ctx context.Context, to netip.AddrPort) (net.Conn, error)
 	now     func() time.Time
@@ -145,6 +151,11 @@ type knownName struct {
 	// looked is when they were looked up, or when a lookup to replace
 	// them last began.
 	looked time.Time
+	// refreshEvery is how long before a background refresh starts.
+	refreshEvery time.Duration
+	// expires is the hard deadline after which an unrefreshed entry is
+	// discarded instead of reused indefinitely.
+	expires time.Time
 }
 
 func newDialer(resolver netip.Addr, control Control) *dialer {
@@ -157,6 +168,9 @@ func newDialer(resolver netip.Addr, control Control) *dialer {
 		lookup: func(ctx context.Context, name string) ([]netip.Addr, error) {
 			return lookupIPv4(ctx, name, dialResolver)
 		},
+		lookupTTL: func(ctx context.Context, name string) ([]netip.Addr, time.Duration, error) {
+			return lookupIPv4TTL(ctx, name, dialResolver)
+		},
 		connect: func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
 			d := net.Dialer{Control: control, Timeout: HoldTimeout}
 			return d.DialContext(ctx, "tcp4", to.String())
@@ -165,24 +179,37 @@ func newDialer(resolver netip.Addr, control Control) *dialer {
 	}
 }
 
+func (d *dialer) lookupWithTTL(ctx context.Context, name string) ([]netip.Addr, time.Duration, error) {
+	if d.lookupTTL != nil {
+		return d.lookupTTL(ctx, name)
+	}
+	addrs, err := d.lookup(ctx, name)
+	return addrs, lookupEvery, err
+}
+
 var errWrongDNSReply = errors.New("unexpected DNS reply")
 
 // lookupIPv4 queries the configured resolver directly for IPv4 (A)
 // records of name using dnsmessage over dialResolver, never consulting
 // /etc/hosts or the system resolver.
 func lookupIPv4(ctx context.Context, name string, dialResolver func(ctx context.Context, network string) (net.Conn, error)) ([]netip.Addr, error) {
+	addrs, _, err := lookupIPv4TTL(ctx, name, dialResolver)
+	return addrs, err
+}
+
+func lookupIPv4TTL(ctx context.Context, name string, dialResolver func(ctx context.Context, network string) (net.Conn, error)) ([]netip.Addr, time.Duration, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	// Rooted, so that no search domain is tried.
 	fqdn := strings.TrimSuffix(name, ".") + "."
 	qname, err := dnsmessage.NewName(fqdn)
 	if err != nil {
-		return nil, fmt.Errorf("invalid DNS name %q: %w", name, err)
+		return nil, 0, fmt.Errorf("invalid DNS name %q: %w", name, err)
 	}
 	var idBytes [2]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	id := binary.BigEndian.Uint16(idBytes[:])
 	msg := dnsmessage.Message{
@@ -198,7 +225,7 @@ func lookupIPv4(ctx context.Context, name string, dialResolver func(ctx context.
 	}
 	query, err := msg.Pack()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	deadline := time.Now().Add(HoldTimeout)
@@ -206,26 +233,26 @@ func lookupIPv4(ctx context.Context, name string, dialResolver func(ctx context.
 		deadline = d
 	}
 
-	addrs, truncated, err := exchangeDNSUDP(ctx, dialResolver, query, id, qname, deadline)
+	addrs, ttl, truncated, err := exchangeDNSUDP(ctx, dialResolver, query, id, qname, deadline)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if truncated {
-		addrs, err = exchangeDNSTCP(ctx, dialResolver, query, id, qname, deadline)
+		addrs, ttl, err = exchangeDNSTCP(ctx, dialResolver, query, id, qname, deadline)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if len(addrs) == 0 {
-		return nil, fmt.Errorf("no IPv4 address for %s", name)
+		return nil, 0, fmt.Errorf("no IPv4 address for %s", name)
 	}
-	return addrs, nil
+	return addrs, ttl, nil
 }
 
-func exchangeDNSUDP(ctx context.Context, dialResolver func(ctx context.Context, network string) (net.Conn, error), query []byte, id uint16, qname dnsmessage.Name, deadline time.Time) ([]netip.Addr, bool, error) {
+func exchangeDNSUDP(ctx context.Context, dialResolver func(ctx context.Context, network string) (net.Conn, error), query []byte, id uint16, qname dnsmessage.Name, deadline time.Time) ([]netip.Addr, time.Duration, bool, error) {
 	conn, err := dialResolver(ctx, "udp4")
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() {
@@ -236,7 +263,7 @@ func exchangeDNSUDP(ctx context.Context, dialResolver func(ctx context.Context, 
 	buf := make([]byte, 4096)
 	for attempt := range 2 {
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		attemptDeadline := deadline
 		if attempt == 0 {
@@ -245,40 +272,40 @@ func exchangeDNSUDP(ctx context.Context, dialResolver func(ctx context.Context, 
 			}
 		}
 		if err := conn.SetDeadline(attemptDeadline); err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		if _, err := conn.Write(query); err != nil {
 			if ctx.Err() != nil {
-				return nil, false, ctx.Err()
+				return nil, 0, false, ctx.Err()
 			}
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		for {
 			n, err := conn.Read(buf)
 			if err != nil {
 				if ctx.Err() != nil {
-					return nil, false, ctx.Err()
+					return nil, 0, false, ctx.Err()
 				}
 				var ne net.Error
 				if attempt == 0 && errors.As(err, &ne) && ne.Timeout() && time.Now().Before(deadline) {
 					break
 				}
-				return nil, false, err
+				return nil, 0, false, err
 			}
-			addrs, truncated, err := parseDNSReply(id, qname, buf[:n])
+			addrs, ttl, truncated, err := parseDNSReply(id, qname, buf[:n])
 			if errors.Is(err, errWrongDNSReply) {
 				continue
 			}
-			return addrs, truncated, err
+			return addrs, ttl, truncated, err
 		}
 	}
-	return nil, false, context.DeadlineExceeded
+	return nil, 0, false, context.DeadlineExceeded
 }
 
-func exchangeDNSTCP(ctx context.Context, dialResolver func(ctx context.Context, network string) (net.Conn, error), query []byte, id uint16, qname dnsmessage.Name, deadline time.Time) ([]netip.Addr, error) {
+func exchangeDNSTCP(ctx context.Context, dialResolver func(ctx context.Context, network string) (net.Conn, error), query []byte, id uint16, qname dnsmessage.Name, deadline time.Time) ([]netip.Addr, time.Duration, error) {
 	conn, err := dialResolver(ctx, "tcp4")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() {
@@ -286,67 +313,69 @@ func exchangeDNSTCP(ctx context.Context, dialResolver func(ctx context.Context, 
 	})
 	defer stop()
 	if err := conn.SetDeadline(deadline); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	framed := make([]byte, 2+len(query))
 	binary.BigEndian.PutUint16(framed[:2], uint16(len(query)))
 	copy(framed[2:], query)
 	if _, err := conn.Write(framed); err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	var hdr [2]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	reply := make([]byte, int(binary.BigEndian.Uint16(hdr[:])))
 	if _, err := io.ReadFull(conn, reply); err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
-		return nil, err
+		return nil, 0, err
 	}
-	addrs, _, err := parseDNSReply(id, qname, reply)
-	return addrs, err
+	addrs, ttl, _, err := parseDNSReply(id, qname, reply)
+	return addrs, ttl, err
 }
 
-func parseDNSReply(id uint16, qname dnsmessage.Name, pkt []byte) ([]netip.Addr, bool, error) {
+func parseDNSReply(id uint16, qname dnsmessage.Name, pkt []byte) ([]netip.Addr, time.Duration, bool, error) {
 	var p dnsmessage.Parser
 	hdr, err := p.Start(pkt)
 	if err != nil || !hdr.Response || hdr.ID != id {
-		return nil, false, errWrongDNSReply
+		return nil, 0, false, errWrongDNSReply
 	}
 	q, err := p.Question()
 	if err != nil || q.Type != dnsmessage.TypeA || q.Class != dnsmessage.ClassINET || !strings.EqualFold(q.Name.String(), qname.String()) {
-		return nil, false, errWrongDNSReply
+		return nil, 0, false, errWrongDNSReply
 	}
 	if err := p.SkipAllQuestions(); err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	if hdr.Truncated {
-		return nil, true, nil
+		return nil, 0, true, nil
 	}
 	if hdr.RCode != dnsmessage.RCodeSuccess {
-		return nil, false, fmt.Errorf("DNS lookup failed: %s", hdr.RCode)
+		return nil, 0, false, fmt.Errorf("DNS lookup failed: %s", hdr.RCode)
 	}
 	cnames := map[string]string{}
+	cnameTTLs := map[string]uint32{}
 	records := map[string][]netip.Addr{}
+	recordTTLs := map[string]uint32{}
 	for {
 		ah, err := p.AnswerHeader()
 		if errors.Is(err, dnsmessage.ErrSectionDone) {
 			break
 		}
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		if ah.Class != dnsmessage.ClassINET {
 			if err := p.SkipAnswer(); err != nil {
-				return nil, false, err
+				return nil, 0, false, err
 			}
 			continue
 		}
@@ -355,34 +384,64 @@ func parseDNSReply(id uint16, qname dnsmessage.Name, pkt []byte) ([]netip.Addr, 
 		case dnsmessage.TypeA:
 			r, err := p.AResource()
 			if err != nil {
-				return nil, false, err
+				return nil, 0, false, err
 			}
 			records[owner] = append(records[owner], netip.AddrFrom4(r.A))
+			if cur, ok := recordTTLs[owner]; !ok || ah.TTL < cur {
+				recordTTLs[owner] = ah.TTL
+			}
 		case dnsmessage.TypeCNAME:
 			r, err := p.CNAMEResource()
 			if err != nil {
-				return nil, false, err
+				return nil, 0, false, err
 			}
 			cnames[owner] = strings.ToLower(r.CNAME.String())
+			if cur, ok := cnameTTLs[owner]; !ok || ah.TTL < cur {
+				cnameTTLs[owner] = ah.TTL
+			}
 		default:
 			if err := p.SkipAnswer(); err != nil {
-				return nil, false, err
+				return nil, 0, false, err
 			}
 		}
 	}
 	var addrs []netip.Addr
+	var minTTL uint32
+	hasTTL := false
+	noteTTL := func(v uint32) {
+		if !hasTTL || v < minTTL {
+			minTTL = v
+			hasTTL = true
+		}
+	}
 	cur := strings.ToLower(qname.String())
 	for range 16 {
 		if found := records[cur]; len(found) > 0 {
 			addrs = append(addrs, found...)
+			noteTTL(recordTTLs[cur])
 		}
 		next, ok := cnames[cur]
 		if !ok || next == cur {
 			break
 		}
+		noteTTL(cnameTTLs[cur])
 		cur = next
 	}
-	return addrs, false, nil
+	ttl := lookupEvery
+	if hasTTL {
+		ttl = clampNameTTL(time.Duration(minTTL) * time.Second)
+	}
+	return addrs, ttl, false, nil
+}
+
+func clampNameTTL(ttl time.Duration) time.Duration {
+	if ttl < minNameTTL {
+		return minNameTTL
+	}
+	if ttl > maxNameAge {
+		return maxNameAge
+	}
+	return ttl
 }
 
 // enterScopeLocked resets cached names and cancels any in-flight
@@ -429,32 +488,37 @@ func (d *dialer) addresses(ctx context.Context, name asked) ([]netip.Addr, error
 		d.scopeCtx, d.scopeCancel = context.WithCancel(context.Background())
 	}
 	gen, scopeCtx := d.gen, d.scopeCtx
+	now := d.now()
 	if known := d.names[name]; known != nil {
-		if d.now().Sub(known.looked) >= lookupEvery {
-			// One lookup at a time, and the probe does not wait for it.
-			known.looked = d.now()
-			go d.lookAgain(scopeCtx, gen, name)
+		if !now.Before(known.expires) {
+			delete(d.names, name)
+		} else {
+			if now.Sub(known.looked) >= known.refreshEvery {
+				// One lookup at a time, and the probe does not wait for it.
+				known.looked = now
+				go d.lookAgain(scopeCtx, gen, name)
+			}
+			addrs := known.addrs
+			d.mu.Unlock()
+			return addrs, nil
 		}
-		addrs := known.addrs
-		d.mu.Unlock()
-		return addrs, nil
 	}
 	d.mu.Unlock()
-	addrs, err := d.lookup(ctx, name.name)
+	addrs, ttl, err := d.lookupWithTTL(ctx, name.name)
 	if err == nil {
-		d.keep(gen, name, addrs)
+		d.keep(gen, name, addrs, ttl)
 	}
 	return addrs, err
 }
 
 // lookAgain replaces what is kept of a name with what a lookup finds.
 // If the lookup fails or the Interface in use changed meanwhile, what
-// is kept stays (or was already dropped).
+// is kept stays until its hard expiry (or was already dropped).
 func (d *dialer) lookAgain(scopeCtx context.Context, gen uint64, name asked) {
 	ctx, cancel := context.WithTimeout(scopeCtx, lookupTimeout)
 	defer cancel()
-	if addrs, err := d.lookup(ctx, name.name); err == nil {
-		d.keep(gen, name, addrs)
+	if addrs, ttl, err := d.lookupWithTTL(ctx, name.name); err == nil {
+		d.keep(gen, name, addrs, ttl)
 	}
 }
 
@@ -462,7 +526,7 @@ func (d *dialer) lookAgain(scopeCtx context.Context, gen uint64, name asked) {
 // asks so connects to, provided the Interface in use has not changed
 // since the lookup began. A name found at none is not kept: the next
 // probe looks it up.
-func (d *dialer) keep(gen uint64, name asked, addrs []netip.Addr) {
+func (d *dialer) keep(gen uint64, name asked, addrs []netip.Addr, ttl time.Duration) {
 	var kept []netip.Addr
 	for _, a := range addrs {
 		if sandbox.CarriesTo(a, name.standIns) {
@@ -472,6 +536,15 @@ func (d *dialer) keep(gen uint64, name asked, addrs []netip.Addr) {
 	if addrs = kept; len(addrs) == 0 {
 		return
 	}
+	ttl = clampNameTTL(ttl)
+	refresh := min(lookupEvery, ttl)
+	hardTTL := max(2*ttl, 30*time.Second)
+	if ttl >= lookupEvery {
+		hardTTL = max(2*ttl, 2*lookupEvery)
+	}
+	if hardTTL > maxNameAge {
+		hardTTL = maxNameAge
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if gen != d.gen {
@@ -480,7 +553,13 @@ func (d *dialer) keep(gen uint64, name asked, addrs []netip.Addr) {
 	if d.names == nil {
 		d.names = map[asked]*knownName{}
 	}
-	d.names[name] = &knownName{addrs: addrs, looked: d.now()}
+	now := d.now()
+	d.names[name] = &knownName{
+		addrs:        addrs,
+		looked:       now,
+		refreshEvery: refresh,
+		expires:      now.Add(hardTTL),
+	}
 }
 
 // dial is an http.Transport's DialContext.

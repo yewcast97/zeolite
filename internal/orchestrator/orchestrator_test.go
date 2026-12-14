@@ -622,12 +622,20 @@ func TestBeatNow(t *testing.T) {
 type recordingCarrier struct {
 	mu         sync.Mutex
 	judgements []sandbox.CarrierJudgement
+	locks      int
 	stopped    int
 }
 
 func (c *recordingCarrier) Judge(j sandbox.CarrierJudgement) {
 	c.mu.Lock()
 	c.judgements = append(c.judgements, j)
+	c.mu.Unlock()
+}
+
+func (c *recordingCarrier) Lock() {
+	c.mu.Lock()
+	c.locks++
+	c.judgements = append(c.judgements, sandbox.CarrierJudgement{Open: false, Held: false})
 	c.mu.Unlock()
 }
 
@@ -838,5 +846,22 @@ func TestFirstLineWriter(t *testing.T) {
 	long.Close()
 	if line, ok := <-long.line; !ok || line != "aaaaaaaa" {
 		t.Errorf("over-cap EOF gave %q (%v), want aaaaaaaa", line, ok)
+	}
+}
+
+func TestWorkstationHostConfigMasksHostTelemetryPaths(t *testing.T) {
+	cfg := sandbox.NewConfig("s1", "work")
+	hc := WorkstationHostConfig(cfg, "gk-container-id", nil, "")
+	for _, path := range []string{
+		"/sys/devices/virtual/dmi",
+		"/proc/device-tree",
+		"/proc/kallsyms",
+		"/proc/modules",
+		"/proc/diskstats",
+		"/proc/partitions",
+	} {
+		if !slices.Contains(hc.MaskedPaths, path) {
+			t.Errorf("WorkstationHostConfig MaskedPaths missing %s: %v", path, hc.MaskedPaths)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package carrier
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -672,5 +673,95 @@ func TestACarrierIgnoresSIGPIPEWhenItsPacketStreamBreaks(t *testing.T) {
 	}
 	if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 		t.Fatalf("Carrier was killed by signal %v (stderr: %s); must ignore SIGPIPE", ws.Signal(), stderr.String())
+	}
+}
+
+// adjustQueuedJudgement deducts queue delay from LeaseFor and fails
+// closed if the lease expired while queued.
+func TestAdjustQueuedJudgementDeductsElapsed(t *testing.T) {
+	j := sandbox.CarrierJudgement{Open: true, LeaseFor: 2 * time.Second, Interface: "en0", InterfaceChange: 1}
+	got := adjustQueuedJudgement(j, 700*time.Millisecond)
+	if !got.Open || got.LeaseFor != 1300*time.Millisecond {
+		t.Errorf("after 700ms elapsed: got %+v, want Open=true LeaseFor=1.3s", got)
+	}
+	expired := adjustQueuedJudgement(j, 2*time.Second)
+	if expired.Open || expired.LeaseFor != 0 {
+		t.Errorf("after 2s elapsed: got %+v, want Open=false LeaseFor=0", expired)
+	}
+}
+
+// Lock synchronously sends a lock judgement with an Ack and waits for
+// the Carrier to echo that Ack on its reports pipe.
+func TestCarrierLockWaitsForAck(t *testing.T) {
+	controlRead, controlWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controlRead.Close()
+	reportsRead, reportsWrite, err := os.Pipe()
+	if err != nil {
+		controlWrite.Close()
+		t.Fatal(err)
+	}
+	defer reportsWrite.Close()
+
+	st := newStream()
+	toCarrierR, toCarrierW := io.Pipe()
+	defer toCarrierR.Close()
+	fromCarrierR, fromCarrierW := io.Pipe()
+	defer fromCarrierW.Close()
+
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	c := &Carrier{
+		cmd:        cmd,
+		control:    controlWrite,
+		stream:     st,
+		stopGrace:  100 * time.Millisecond,
+		ackWaiters: map[uint64]chan struct{}{},
+		wakeup:     make(chan struct{}, 1),
+		done:       make(chan struct{}),
+	}
+	go c.run([]byte(`{"allowedInterfaces":["lo0"],"resolver":"1.1.1.1"}`+"\n"), st, toCarrierW, fromCarrierR, bytes.NewReader(nil), reportsRead, Events{})
+	t.Cleanup(c.Stop)
+
+	acked := make(chan struct{})
+	go func() {
+		sc := bufio.NewScanner(controlRead)
+		if !sc.Scan() {
+			return
+		}
+		for sc.Scan() {
+			var j sandbox.CarrierJudgement
+			if json.Unmarshal(sc.Bytes(), &j) == nil && j.Ack != 0 {
+				line, _ := json.Marshal(sandbox.CarrierReport{Ack: j.Ack})
+				_, _ = reportsWrite.Write(append(line, '\n'))
+				close(acked)
+				return
+			}
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		c.Lock()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Carrier.Lock did not return after Ack")
+	}
+	select {
+	case <-acked:
+	default:
+		t.Error("Carrier.Lock returned before Ack was written")
 	}
 }

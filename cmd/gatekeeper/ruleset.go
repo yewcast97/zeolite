@@ -107,7 +107,8 @@ func rulesetWith(cfg sandbox.GatekeeperConfig, resolver netip.Addr, standIns boo
 	w("    meta mark %#x counter name rejected reject", markProbe)
 	w("    oifname \"lo\" fib daddr type local accept")
 	w("    meta l4proto { tcp, udp } th sport %d-%d counter name rejected reject", sandbox.ProbeSourcePortFirst, sandbox.ProbeSourcePortLast)
-	w("    oifname %q ip daddr %s udp dport 53 meta mark @open counter name passed accept", sandbox.TUNDevice, resolver)
+	w("    oifname %q ip daddr %s meta l4proto { tcp, udp } th dport 53 meta mark @open counter name passed accept", sandbox.TUNDevice, resolver)
+	w("    meta l4proto tcp th dport { 53, 853 } counter name rejected reject with tcp reset")
 	w("    oifname %q ip daddr != @nonpublic4 meta l4proto tcp meta mark @open counter name passed accept", sandbox.TUNDevice)
 	if standIns {
 		w("    oifname %q ip daddr @standin meta l4proto tcp meta mark @open counter name passed accept", sandbox.TUNDevice)

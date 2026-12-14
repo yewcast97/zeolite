@@ -4984,21 +4984,19 @@ func TestTheWindowAtItsSmallest(t *testing.T) {
 	}
 }
 
-// A Hold is one switch of the network in a sandbox's Setup: on in a new
-// sandbox, off in one that was saved without, and either's to change,
-// with what it costs said behind its glyph. The Card of a sandbox whose
+// A Hold is one switch of the network in a sandbox's Setup: off in a
+// new sandbox, on when saved with one, and either's to change, with
+// what it costs said behind its glyph. The Card of a sandbox whose
 // gate is locked while its Hold lasts says so, in the app's own words.
 func TestAHoldInTheSetup(t *testing.T) {
 	fresh := gated("s1", "Research")
-	if !fresh.Gate.Hold || !newDraft(fresh, nil).hold.Peek() {
-		t.Error("a new sandbox's gate keeps no Hold, or its form shows none")
+	if fresh.Gate.Hold || newDraft(fresh, nil).hold.Peek() {
+		t.Error("a new sandbox's gate keeps a Hold by default, or its form shows one")
 	}
-	// A sandbox that was saved without a Hold keeps none until asked.
 	cfg := fresh
-	cfg.Gate.Hold = false
 	d := newDraft(cfg, nil)
 	if d.hold.Peek() {
-		t.Error("the form of a sandbox that was saved without a Hold shows one")
+		t.Error("the form of a sandbox without a Hold shows one")
 	}
 	d.hold.Set(true)
 	back, errs := d.config(cfg)
