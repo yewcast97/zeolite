@@ -24,7 +24,7 @@ func waitLockedFor(t *testing.T, id string, reason sandbox.LockReason, timeout t
 
 func TestSleepLocksEveryGate(t *testing.T) {
 	cfg := lockedConfig("sleep", "Sleep")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitLockedFor(t, cfg.ID, sandbox.LockProbeUnanswered, 20*time.Second)
 
 	// The Mac says it is going to sleep: the gate is told so without
@@ -42,7 +42,7 @@ func TestSleepLocksEveryGate(t *testing.T) {
 func TestWorkstationIsolation(t *testing.T) {
 	cfg := lockedConfig("isolation", "Isolation")
 	cfg.Clock = sandbox.ClockPolicy{Timezone: "Asia/Tokyo"}
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 
 	check := func(what, script, want string) {
@@ -98,7 +98,7 @@ func TestWorkstationIsolation(t *testing.T) {
 
 func TestGatekeeperLossEndsTheSandbox(t *testing.T) {
 	cfg := lockedConfig("gk-loss", "Gatekeeper loss")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 
 	// Docker must not bring a dead gatekeeper back, and the workstation
@@ -118,7 +118,7 @@ func TestGatekeeperLossEndsTheSandbox(t *testing.T) {
 
 func TestWorkstationLossEndsTheSandbox(t *testing.T) {
 	cfg := lockedConfig("ws-loss", "Workstation loss")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 
 	if out, _ := docker("inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", orchestrator.WorkstationContainer(cfg.ID)); trimmed(out) != "no" {
@@ -136,7 +136,7 @@ func TestWorkstationLossEndsTheSandbox(t *testing.T) {
 
 func TestOrphansAreRemovedAtLaunch(t *testing.T) {
 	cfg := lockedConfig("orphan", "Orphan")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 
 	tmp := tmpVolume(t, cfg.ID)
@@ -204,7 +204,7 @@ func TestNoSandboxStartsBehindAnotherBackstop(t *testing.T) {
 	defer cancel()
 	freshHome(t, cfg.ID)
 	t.Cleanup(func() { orch.Stop(context.Background(), cfg.ID) })
-	err := orch.Start(ctx, cfg, nil, orchestrator.StartOptions{Carry: carry(t, cfg.ID)})
+	err := orch.Start(ctx, cfg, orchestrator.StartOptions{Carry: carry(t, cfg.ID)})
 	if err == nil || !strings.Contains(err.Error(), "backstop") {
 		t.Fatalf("with a changed backstop, starting a sandbox gave %v, want a refusal that names the backstop", err)
 	}
@@ -219,7 +219,7 @@ func TestNoSandboxStartsBehindAnotherBackstop(t *testing.T) {
 	if err := orch.LoadBackstop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := orch.Start(ctx, cfg, nil, orchestrator.StartOptions{Carry: carry(t, cfg.ID)}); err != nil {
+	if err := orch.Start(ctx, cfg, orchestrator.StartOptions{Carry: carry(t, cfg.ID)}); err != nil {
 		t.Fatalf("after the backstop was reloaded: %v", err)
 	}
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)

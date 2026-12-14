@@ -305,7 +305,7 @@ func TestACPBridgeKeepsAnAgentToItsSharedFolder(t *testing.T) {
 	_, folder := aSharedFolder(t, "test-acp-bridge")
 	cfg := lockedConfig("acp-bridge", "ACP")
 	cfg.SharedFolder, cfg.ACPBridge = "test-acp-bridge", true
-	startWith(t, cfg, nil, orchestrator.StartOptions{SharedFolder: folder})
+	startWith(t, cfg, orchestrator.StartOptions{SharedFolder: folder})
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	baseline := processes(t, cfg.ID)
 	swept := func(after string) {
@@ -508,7 +508,7 @@ func TestACPBridgeKeepsAnAgentToItsSharedFolder(t *testing.T) {
 	}
 	without := cfg
 	without.ACPBridge = false
-	startAgain(t, without, nil, orchestrator.StartOptions{SharedFolder: folder})
+	startAgain(t, without, orchestrator.StartOptions{SharedFolder: folder})
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	c = startBridge(t, cfg, cfg.ID, "opencode")
 	if status := c.ended(20 * time.Second); status != 1 || !strings.Contains(c.said.String(), "was not started with an ACP Bridge") {
@@ -562,7 +562,7 @@ func TestACPBridgeExperiment(t *testing.T) {
 	cfg := openConfig(t, "acp-experiment")
 	cfg.Resources.MemoryMB = 6144
 	cfg.SharedFolder, cfg.ACPBridge = "test-acp-experiment", true
-	startWith(t, cfg, nil, orchestrator.StartOptions{SharedFolder: folder, Link: serveLink(cfg.ID, nil, nil, nil)})
+	startWith(t, cfg, orchestrator.StartOptions{SharedFolder: folder, Link: serveLink(cfg.ID, nil, nil, nil)})
 	noteLocks(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
 	redact := newRedactor(map[string]string{key: "the API key"})
@@ -783,7 +783,7 @@ var acpProgramsSnapshotMu sync.Mutex
 // ACP Bridge experiments do not repeat those npm downloads.
 func acpProgramsSnapshotPath(t *testing.T) string {
 	t.Helper()
-	tag := strings.NewReplacer(":", "-", "/", "-").Replace(workstationImage(t, nil))
+	tag := strings.NewReplacer(":", "-", "/", "-").Replace(workstationImage(t))
 	return filepath.Join(os.TempDir(), "zeolite-integration-acp-npm-"+tag+".tar")
 }
 
@@ -881,7 +881,7 @@ func TestACPBridgeExperimentOfEveryKnownAgent(t *testing.T) {
 	cfg := openConfig(t, "acp-agents")
 	cfg.Resources.MemoryMB = 6144
 	cfg.SharedFolder, cfg.ACPBridge = "test-acp-agents", true
-	startWith(t, cfg, nil, orchestrator.StartOptions{SharedFolder: folder, Link: serveLink(cfg.ID, nil, nil, nil)})
+	startWith(t, cfg, orchestrator.StartOptions{SharedFolder: folder, Link: serveLink(cfg.ID, nil, nil, nil)})
 	noteLocks(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
 	installed := ensureKnownAgentsInstalled(t, cfg.ID)

@@ -83,7 +83,7 @@ func TestVirtualInterfaceExitAddress(t *testing.T) {
 	cfg.Clock.Timezone = sandbox.TimezoneAuto
 	cfg.Clock.TimezoneProbeURL = publicTimezoneURL
 	port, connections := macListener(t)
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	noteLocks(t, cfg.ID)
 	capture := captureTUN(t, cfg.ID)
 
@@ -287,7 +287,7 @@ func TestVirtualInterfaceTwoSandboxesOnTwoInterfaces(t *testing.T) {
 	physicalExit := physicalExitAddress(t)
 	a, b := virtualInterfaceConfig(iface, "virtual-two-a"), physicalOpenConfig(t, "virtual-two-b")
 	for _, cfg := range []sandbox.Config{a, b} {
-		start(t, cfg, nil, nil)
+		start(t, cfg, nil)
 		noteLocks(t, cfg.ID)
 	}
 	for _, cfg := range []sandbox.Config{a, b} {
@@ -343,7 +343,7 @@ func TestVirtualInterfaceLostUnderADownload(t *testing.T) {
 	iface := theVirtualInterface(t)
 	physical := physicalExitAddress(t)
 	cfg := virtualInterfaceConfig(iface, "virtual-lost")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	noteLocks(t, cfg.ID)
 	capture := captureTUN(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
@@ -404,7 +404,7 @@ func TestVirtualInterfaceLostUnderADownload(t *testing.T) {
 func TestVirtualInterfaceFallbackAndReturn(t *testing.T) {
 	iface := theVirtualInterface(t)
 	cfg, physical, physicalExit := virtualThenPhysical(t, iface, "virtual-fallback")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	noteLocks(t, cfg.ID)
 	capture := captureTUN(t, cfg.ID)
 	on := func(iface, exit string) func() bool {
@@ -477,7 +477,7 @@ func TestVirtualInterfaceDivertedUnderADownload(t *testing.T) {
 	iface := theVirtualInterface(t)
 	physical := physicalExitAddress(t)
 	cfg := virtualInterfaceConfig(iface, "virtual-diverted")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	noteLocks(t, cfg.ID)
 	capture := captureTUN(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
@@ -553,7 +553,7 @@ func TestVirtualInterfaceAnyExitAddressButPhysical(t *testing.T) {
 	watchdog := hostwatch.New()
 	watchdog.OnPhysicalExitChange(orch.BeatNow)
 	gate := cfg.Gate
-	startWith(t, cfg, nil, orchestrator.StartOptions{
+	startWith(t, cfg, orchestrator.StartOptions{
 		PhysicalExits: func(beside string) ([]string, bool) { return watchdog.PhysicalExitAddresses(beside, gate) },
 	})
 	noteLocks(t, cfg.ID)
@@ -665,7 +665,7 @@ func TestVirtualInterfaceThisMacsPhysicalExitAddress(t *testing.T) {
 	watchdog := hostwatch.New()
 	watchdog.OnPhysicalExitChange(orch.BeatNow)
 	gate := cfg.Gate
-	startWith(t, cfg, nil, orchestrator.StartOptions{
+	startWith(t, cfg, orchestrator.StartOptions{
 		PhysicalExits: func(beside string) ([]string, bool) { return watchdog.PhysicalExitAddresses(beside, gate) },
 	})
 	capture := captureTUN(t, cfg.ID)
@@ -736,7 +736,7 @@ func TestVirtualInterfaceThisMacsPhysicalExitAddress(t *testing.T) {
 func TestVirtualInterfaceSilentUnderADownload(t *testing.T) {
 	iface := theVirtualInterface(t)
 	cfg, _, physicalExit := virtualThenPhysical(t, iface, "virtual-silent")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	noteLocks(t, cfg.ID)
 	capture := captureTUN(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)

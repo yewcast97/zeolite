@@ -46,12 +46,12 @@ func installAgent(t *testing.T, sandboxID string) {
 }
 
 // An agent its user installed by hand is started by its name, in a
-// Terminal Session, with no restart and no pack. Before it is installed
+// Terminal Session, with no restart. Before it is installed
 // it is not there: the app puts no agent in a workstation. No model is
 // asked anything.
 func TestAnAgentInstalledByHandIsStarted(t *testing.T) {
 	cfg := openConfig(t, "agent")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
 
 	for _, a := range sandbox.KnownAgents {
@@ -265,7 +265,7 @@ func TestAgentExperiment(t *testing.T) {
 	}
 
 	port, connections := macListener(t)
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	noteLocks(t, cfg.ID)
 	capture := captureTUN(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
@@ -369,7 +369,7 @@ func TestDeepSeekAdversarialHardeningExperiment(t *testing.T) {
 	}
 
 	port, connections := macListener(t)
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	noteLocks(t, cfg.ID)
 	capture := captureTUN(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)

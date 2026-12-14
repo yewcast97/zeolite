@@ -24,7 +24,6 @@ import (
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/sandboximage"
 )
@@ -60,8 +59,6 @@ type pod struct {
 	// sharedFolder is the Shared Folder the workstation mounts, as its
 	// path on the Mac, empty for none.
 	sharedFolder string
-	// daemonPacks are the enabled packs that run a DaemonProcess.
-	daemonPacks map[string]bool
 	// mcpServers are the MCP servers configured for this sandbox.
 	mcpServers map[string]bool
 	// stop ends the pod's goroutines and its heartbeat stream.
@@ -179,29 +176,27 @@ type StartOptions struct {
 	// Without it the sandbox has no Link: nothing in its workstation
 	// then asks anything of the app.
 	Link func(stream io.ReadWriteCloser)
+	// WorkstationImage overrides the default workstation image when
+	// non-nil; integration build tests use it to observe an uncached
+	// image build step through the sandbox's gate.
+	WorkstationImage *sandboximage.Image
 }
 
 // Start creates and starts a sandbox. It returns once the workstation
 // runs; the gate's state follows in Updates.
-func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pack.Manifest, opts StartOptions) (err error) {
+func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, opts StartOptions) (err error) {
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return errs[0]
 	}
 	if o.cpus > 0 && cfg.Resources.CPUs > float64(o.cpus) {
 		return fmt.Errorf("the sandbox asks for %g CPUs, and the VM has %d", cfg.Resources.CPUs, o.cpus)
 	}
-	daemonPacks := map[string]bool{}
-	mcpServers := map[string]bool{sandbox.StateServer: true}
+	mcpServers := map[string]bool{
+		sandbox.StateServer:   true,
+		sandbox.BrowserServer: true,
+	}
 	if cfg.HostTools.Enabled {
 		mcpServers[sandbox.HostToolServer] = true
-	}
-	for _, m := range packs {
-		if m.DaemonProcess != nil {
-			daemonPacks[m.Name] = true
-		}
-		if m.MCPBridge != nil {
-			mcpServers[m.MCPBridge.Name] = true
-		}
 	}
 
 	o.mu.Lock()
@@ -220,7 +215,6 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 	p := &pod{
 		cfg:          cfg,
 		sharedFolder: opts.SharedFolder,
-		daemonPacks:  daemonPacks,
 		mcpServers:   mcpServers,
 		stop:         stop,
 		startDone:    make(chan struct{}),
@@ -265,9 +259,14 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 	if err := o.verifyBackstop(startCtx); err != nil {
 		return err
 	}
-	workstationImage, err := sandboximage.Workstation(o.arch, packs)
-	if err != nil {
-		return err
+	var workstationImage sandboximage.Image
+	if opts.WorkstationImage != nil {
+		workstationImage = *opts.WorkstationImage
+	} else {
+		workstationImage, err = sandboximage.Workstation(o.arch)
+		if err != nil {
+			return err
+		}
 	}
 	// What an earlier run of this sandbox left, if anything.
 	if err := o.removeContainersByName(startCtx, cfg.ID); err != nil {
@@ -295,7 +294,7 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 	}
 	// The workstation is created against that gatekeeper, in the
 	// namespace it joins.
-	if err := o.startWorkstation(startCtx, podCtx, p, workstationImage.Tag, timezone, packs); err != nil {
+	if err := o.startWorkstation(startCtx, podCtx, p, workstationImage.Tag, timezone); err != nil {
 		return err
 	}
 	if opts.Link != nil {
@@ -757,7 +756,7 @@ var workstationMaskedPaths = []string{
 // workstation: joined to its gatekeeper's network namespace, all
 // capabilities dropped, no published ports, a read-only root, masked
 // hardware/kernel paths, and the sandbox's mounts and resource limits.
-func WorkstationHostConfig(cfg sandbox.Config, gatekeeperID string, packs []pack.Manifest, sharedFolder string) *container.HostConfig {
+func WorkstationHostConfig(cfg sandbox.Config, gatekeeperID, sharedFolder string) *container.HostConfig {
 	pids := int64(workstationPids)
 	return &container.HostConfig{
 		NetworkMode:    container.NetworkMode(namespaceOf(gatekeeperID)),
@@ -766,7 +765,7 @@ func WorkstationHostConfig(cfg sandbox.Config, gatekeeperID string, packs []pack
 		ReadonlyRootfs: true,
 		MaskedPaths:    slices.Clone(workstationMaskedPaths),
 		ShmSize:        int64(cfg.Resources.ShmMB) << 20,
-		Mounts:         workstationMounts(cfg.ID, packs, sharedFolder),
+		Mounts:         workstationMounts(cfg.ID, sharedFolder),
 		RestartPolicy:  container.RestartPolicy{Name: container.RestartPolicyDisabled},
 		LogConfig:      logConfig,
 		Resources: container.Resources{
@@ -1342,26 +1341,20 @@ func gateStatus(t sandbox.GateTelemetry) sandbox.Status {
 
 // workstationMounts are what a workstation mounts beyond its image and
 // its memory: the sandbox's Home, which Docker makes, with the sandbox's
-// label, where it is not there; its /tmp; the packs' volumes, which it
-// only reads; and the Shared Folder the sandbox is given, where it is
-// given one.
+// label, where it is not there; its /tmp; and the Shared Folder the
+// sandbox is given, where it is given one.
 //
 // /tmp is a volume with no name, on the VM's disk: Docker makes one
 // with each workstation, empty and with the owner and the mode of the
 // image's /tmp, and removes it with that workstation. Programs run from
 // it, as they do from the Home.
-func workstationMounts(sandboxID string, packs []pack.Manifest, sharedFolder string) []mount.Mount {
+func workstationMounts(sandboxID, sharedFolder string) []mount.Mount {
 	label := func() *mount.VolumeOptions {
 		return &mount.VolumeOptions{Labels: map[string]string{labelSandbox: sandboxID}}
 	}
 	mounts := []mount.Mount{
 		{Type: mount.TypeVolume, Source: HomeVolume(sandboxID), Target: sandbox.HomePath, VolumeOptions: label()},
 		{Type: mount.TypeVolume, Target: sandbox.TmpPath, VolumeOptions: label()},
-	}
-	for _, m := range packs {
-		for _, v := range m.RuntimeLayer.Volumes {
-			mounts = append(mounts, mount.Mount{Type: mount.TypeVolume, Source: v.Name, Target: v.Path, ReadOnly: true})
-		}
 	}
 	if sharedFolder != "" {
 		// A bind, not a volume: Docker refuses it where the folder is not
@@ -1428,7 +1421,7 @@ func (s endsWithItsSandbox) Read(p []byte) (int, error) {
 }
 
 // startWorkstation creates and starts the container the agent works in.
-func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, image, timezone string, packs []pack.Manifest) error {
+func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, image, timezone string) error {
 	cfg, sharedFolder := p.cfg, p.sharedFolder
 	// That the workstation mounts a Shared Folder is the supervisor's to
 	// know: where it mounts none, an empty folder one left in the Home
@@ -1444,17 +1437,6 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 	registries := sandbox.RegistryEnvironment()
 	for _, name := range slices.Sorted(maps.Keys(registries)) {
 		env = append(env, name+"="+registries[name])
-	}
-	for _, m := range packs {
-		for k, v := range m.RuntimeLayer.Env {
-			env = append(env, k+"="+v)
-		}
-		if d := m.DaemonProcess; d != nil {
-			supervisor.Daemons = append(supervisor.Daemons, sandbox.Daemon{Pack: m.Name, Command: d.Command, ReadinessPort: d.ReadinessPort})
-		}
-		if b := m.MCPBridge; b != nil {
-			supervisor.MCPServers = append(supervisor.MCPServers, sandbox.MCPServer{Name: b.Name, Command: b.Command, Env: b.Env})
-		}
 	}
 	supervisorJSON, _ := json.Marshal(supervisor)
 	env = append(env, sandbox.SupervisorConfigEnv+"="+string(supervisorJSON))
@@ -1475,7 +1457,7 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 			Env:    env,
 			Labels: workstationLabels(cfg, o.instanceName()),
 		},
-		HostConfig: WorkstationHostConfig(cfg, gk, packs, sharedFolder),
+		HostConfig: WorkstationHostConfig(cfg, gk, sharedFolder),
 	})
 	if err != nil {
 		if sharedFolder != "" && strings.Contains(err.Error(), sharedFolder) {
@@ -1560,19 +1542,9 @@ func (o *Orchestrator) sanitizeWorkstationStatus(p *pod, raw sandbox.Workstation
 	if t, err := time.Parse(time.RFC3339, raw.Clock); err == nil {
 		clean.Clock = t.Format(time.RFC3339)
 	}
-	if len(raw.Daemons) > 0 && len(p.daemonPacks) > 0 {
-		seen := make(map[string]bool, len(p.daemonPacks))
-		for _, d := range raw.Daemons {
-			if !p.daemonPacks[d.Pack] || seen[d.Pack] {
-				continue
-			}
-			seen[d.Pack] = true
-			clean.Daemons = append(clean.Daemons, sandbox.DaemonState{
-				Pack:  strings.Clone(d.Pack),
-				Ready: d.Ready,
-				Error: sanitizeDaemonError(d.Ready, d.Error),
-			})
-		}
+	clean.Browser = sandbox.BrowserState{
+		Ready: raw.Browser.Ready,
+		Error: sanitizeBrowserError(raw.Browser.Ready, raw.Browser.Error),
 	}
 	if len(raw.Sessions) > 0 {
 		seen := map[string]bool{}
@@ -1613,9 +1585,9 @@ func (o *Orchestrator) sanitizeWorkstationStatus(p *pod, raw sandbox.Workstation
 	return clean
 }
 
-// sanitizeDaemonError maps an untrusted daemon error string strictly to
+// sanitizeBrowserError maps an untrusted browser error string strictly to
 // fixed app-owned phrases.
-func sanitizeDaemonError(ready bool, raw string) string {
+func sanitizeBrowserError(ready bool, raw string) string {
 	if ready {
 		return ""
 	}

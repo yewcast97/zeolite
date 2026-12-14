@@ -152,12 +152,18 @@ func enterSessionDir(from string) bool {
 	return os.Chdir(filepath.Join(procDir, strconv.Itoa(rec.pid), "cwd")) == nil
 }
 
-// withoutEnv returns a copy of env with entries named key removed.
-func withoutEnv(env []string, key string) []string {
-	prefix := key + "="
+// withoutEnv returns a copy of env with entries named by any of keys removed.
+func withoutEnv(env []string, keys ...string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
-		if !strings.HasPrefix(entry, prefix) {
+		drop := false
+		for _, key := range keys {
+			if strings.HasPrefix(entry, key+"=") {
+				drop = true
+				break
+			}
+		}
+		if !drop {
 			out = append(out, entry)
 		}
 	}

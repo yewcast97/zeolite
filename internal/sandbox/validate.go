@@ -34,7 +34,6 @@ const (
 	FieldCPUs              Field = "resources.cpus"
 	FieldMemory            Field = "resources.memoryMB"
 	FieldShm               Field = "resources.shmMB"
-	FieldPacks             Field = "packs"
 	FieldSharedFolder      Field = "sharedFolder"
 	FieldHostTools         Field = "hostTools"
 	FieldACPBridge         Field = "acpBridge"
@@ -172,16 +171,6 @@ func (c Config) Validate() []FieldError {
 	// the VM's disk, and are not.
 	if c.Resources.MemoryMB < c.Resources.ShmMB+512 {
 		add(FieldMemory, "Memory must exceed /dev/shm (which counts toward memory) by at least 512 MB")
-	}
-
-	seen := map[string]bool{}
-	for _, p := range c.Packs {
-		if p == "" {
-			add(FieldPacks, "A Capability Pack has no name")
-		} else if seen[p] {
-			add(FieldPacks, "Capability Pack %q is listed twice", p)
-		}
-		seen[p] = true
 	}
 
 	if c.SharedFolder != "" && !ValidSharedFolderName(c.SharedFolder) {

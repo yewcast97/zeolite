@@ -40,7 +40,6 @@ import (
 	"zeolite/internal/carrier"
 	"zeolite/internal/hostwatch"
 	"zeolite/internal/orchestrator"
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/sandboximage"
 )
@@ -321,9 +320,9 @@ func inLoginShell(id, script string) (string, int) {
 }
 
 // start starts a sandbox, and stops it when the test ends.
-func start(t *testing.T, cfg sandbox.Config, packs []pack.Manifest, conditionsMet func() bool) {
+func start(t *testing.T, cfg sandbox.Config, conditionsMet func() bool) {
 	t.Helper()
-	startWith(t, cfg, packs, orchestrator.StartOptions{ConditionsMet: conditionsMet})
+	startWith(t, cfg, orchestrator.StartOptions{ConditionsMet: conditionsMet})
 }
 
 // theCarrier is the Carrier's program, put on the disk once for the
@@ -385,31 +384,32 @@ func freshHome(t *testing.T, sandboxID string) {
 
 // startWith is start with everything a sandbox can be given, on an
 // empty Home. A sandbox that is given no Carrier gets the real one.
-func startWith(t *testing.T, cfg sandbox.Config, packs []pack.Manifest, opts orchestrator.StartOptions) {
+func startWith(t *testing.T, cfg sandbox.Config, opts orchestrator.StartOptions) {
 	t.Helper()
 	freshHome(t, cfg.ID)
-	startAgain(t, cfg, packs, opts)
+	startAgain(t, cfg, opts)
 }
 
 // startAgain starts a sandbox on the Home it has, as the app starts one
 // that was stopped, and stops it when the test ends. The image of its
 // workstation is built first where it is not there, by a sandbox whose
 // gate opens: the test's own may be one whose gate never does.
-func startAgain(t *testing.T, cfg sandbox.Config, packs []pack.Manifest, opts orchestrator.StartOptions) {
+func startAgain(t *testing.T, cfg sandbox.Config, opts orchestrator.StartOptions) {
 	t.Helper()
-	built(t, packs)
-	startUnbuilt(t, cfg, packs, opts)
+	if opts.WorkstationImage == nil {
+		built(t)
+	}
+	startUnbuilt(t, cfg, opts)
 }
 
-// workstationImage is the tag of the image of a workstation with these
-// packs, in the test daemon.
-func workstationImage(t *testing.T, packs []pack.Manifest) string {
+// workstationImage is the tag of the workstation's image in the test daemon.
+func workstationImage(t *testing.T) string {
 	t.Helper()
 	arch, code := docker("version", "--format", "{{.Server.Arch}}")
 	if code != 0 {
 		t.Fatalf("asking the test daemon for its architecture: %s", arch)
 	}
-	image, err := sandboximage.Workstation(trimmed(arch), packs)
+	image, err := sandboximage.Workstation(trimmed(arch))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,21 +417,23 @@ func workstationImage(t *testing.T, packs []pack.Manifest) string {
 }
 
 // builderConfig configures the temporary builder sandbox that populates
-// Docker's workstation image cache for built(t, packs).
+// Docker's workstation image cache for built(t).
 func builderConfig(t *testing.T) sandbox.Config {
 	t.Helper()
-	return openConfig(t, "builder")
+	cfg := openConfig(t, "builder")
+	cfg.Gate.Hold = true
+	return cfg
 }
 
-// built makes sure the image of a workstation with these packs is
-// there. An image is built by way of its sandbox's gate, so a sandbox
-// whose gate never opens builds none: where the image is not there, a
-// sandbox whose gate opens is started for it, and stopped. A test of a
-// gate that stays locked then needs the internet only when its image is
-// new, and skips where there is none.
-func built(t *testing.T, packs []pack.Manifest) {
+// built makes sure the workstation's image is there. An image is built
+// by way of its sandbox's gate, so a sandbox whose gate never opens
+// builds none: where the image is not there, a sandbox whose gate opens
+// is started for it, and stopped. A test of a gate that stays locked
+// then needs the internet only when its image is new, and skips where
+// there is none.
+func built(t *testing.T) {
 	t.Helper()
-	tag := workstationImage(t, packs)
+	tag := workstationImage(t)
 	if _, code := docker("image", "inspect", tag); code == 0 {
 		return
 	}
@@ -439,7 +441,7 @@ func built(t *testing.T, packs []pack.Manifest) {
 	const tries = 3
 	for try := 1; ; try++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		err := orch.Start(ctx, cfg, packs, orchestrator.StartOptions{Carry: carry(t, cfg.ID)})
+		err := orch.Start(ctx, cfg, orchestrator.StartOptions{Carry: carry(t, cfg.ID)})
 		cancel()
 		orch.Stop(context.Background(), cfg.ID)
 		if removeErr := orch.RemoveHome(context.Background(), cfg.ID); removeErr != nil {
@@ -456,19 +458,18 @@ func built(t *testing.T, packs []pack.Manifest) {
 	}
 }
 
-// ensureWorkstationBaseCached ensures the base workstation image AND its
+// ensureWorkstationBaseCached ensures the workstation image AND its
 // intermediate apt-get layer are present in Docker's local build cache.
 // On Docker 29 with the containerd image store, `docker rmi` without
 // --no-prune can remove the untagged intermediate apt-get layer while
-// leaving the final base image tagged (showing <missing> in history),
-// forcing pack builds to re-run the 430 MB Debian apt-get step. When
-// that intermediate layer is missing and the base image is unused, we
-// rebuild the base image once via builderConfig so pack-build tests run
-// only the pack's own step.
+// leaving the final image tagged (showing <missing> in history). When
+// that intermediate layer is missing and the image is unused, we
+// rebuild the workstation image once via builderConfig so derived build
+// tests run only their own step.
 func ensureWorkstationBaseCached(t *testing.T) {
 	t.Helper()
-	built(t, nil)
-	baseTag := workstationImage(t, nil)
+	built(t)
+	baseTag := workstationImage(t)
 	out, code := docker("history", "--no-trunc", "--format", "{{.ID}}\t{{.CreatedBy}}", baseTag)
 	if code != 0 {
 		return
@@ -484,13 +485,13 @@ func ensureWorkstationBaseCached(t *testing.T) {
 		return
 	}
 	if _, rmiCode := docker("rmi", baseTag); rmiCode == 0 {
-		built(t, nil)
+		built(t)
 	}
 }
 
 // startUnbuilt is startAgain without the image built first: the
 // sandbox builds its own, by way of its own gate, where it is not there.
-func startUnbuilt(t *testing.T, cfg sandbox.Config, packs []pack.Manifest, opts orchestrator.StartOptions) {
+func startUnbuilt(t *testing.T, cfg sandbox.Config, opts orchestrator.StartOptions) {
 	t.Helper()
 	updates.setStandIns(cfg.ID, len(cfg.AllowedInterfaces) > 0 && cfg.AllowedInterfaces[0].StandInAddresses)
 	if opts.Carry == nil {
@@ -499,7 +500,7 @@ func startUnbuilt(t *testing.T, cfg sandbox.Config, packs []pack.Manifest, opts 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	t.Cleanup(func() { orch.Stop(context.Background(), cfg.ID) })
-	if err := orch.Start(ctx, cfg, packs, opts); err != nil {
+	if err := orch.Start(ctx, cfg, opts); err != nil {
 		t.Fatalf("starting %s: %v", cfg.Name, err)
 	}
 }

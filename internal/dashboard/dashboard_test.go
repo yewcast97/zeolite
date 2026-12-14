@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -23,7 +22,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/viewport"
 )
@@ -31,7 +29,6 @@ import (
 // fakeBackend stands in for Docker and the rest of the app.
 type fakeBackend struct {
 	mu      sync.Mutex
-	packs   []pack.Manifest
 	saved   [][]sandbox.Config
 	started []sandbox.Config
 	stopped []string
@@ -95,8 +92,6 @@ type fakeBackend struct {
 	closeErr error
 }
 
-func (b *fakeBackend) Packs() []pack.Manifest { return b.packs }
-
 // Interfaces are the interfaces of the fake Mac.
 func (b *fakeBackend) Interfaces() []Interface {
 	return []Interface{
@@ -107,16 +102,7 @@ func (b *fakeBackend) Interfaces() []Interface {
 }
 
 func (b *fakeBackend) Validate(cfg sandbox.Config) []sandbox.FieldError {
-	errs := cfg.Validate()
-	for _, name := range cfg.Packs {
-		if !slices.ContainsFunc(b.packs, func(m pack.Manifest) bool { return m.Name == name }) {
-			errs = append(errs, sandbox.FieldError{
-				Field:   sandbox.FieldPacks,
-				Message: fmt.Sprintf("there is no Capability Pack named %q", name),
-			})
-		}
-	}
-	return errs
+	return cfg.Validate()
 }
 
 func (b *fakeBackend) Save(configs []sandbox.Config) error {
@@ -290,7 +276,7 @@ func (b *fakeBackend) notifyBrowsersLocked(sandboxID string) {
 	}
 }
 
-func (b *fakeBackend) OpenBrowser(sandboxID string, p pack.Manifest) (BrowserConn, error) {
+func (b *fakeBackend) OpenBrowser(sandboxID string) (BrowserConn, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.tabsErr != nil {
@@ -298,7 +284,6 @@ func (b *fakeBackend) OpenBrowser(sandboxID string, p pack.Manifest) (BrowserCon
 	}
 	c := &fakeBrowserConn{
 		sandboxID: sandboxID,
-		pack:      p,
 		backend:   b,
 		notify:    make(chan struct{}, 1),
 		closed:    make(chan struct{}),
@@ -314,7 +299,7 @@ func (b *fakeBackend) openedBrowsers() []*fakeBrowserConn {
 	return append([]*fakeBrowserConn(nil), b.browsers...)
 }
 
-func (b *fakeBackend) OpenViewport(sandboxID string, _ pack.Manifest, tab string) (ViewportStream, error) {
+func (b *fakeBackend) OpenViewport(sandboxID, tab string) (ViewportStream, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	tabs := b.tabsForLocked(sandboxID)
@@ -401,7 +386,6 @@ func (b *fakeBackend) browseFor(sandboxID string, tabs ...viewport.BrowserTab) {
 
 type fakeBrowserConn struct {
 	sandboxID string
-	pack      pack.Manifest
 	backend   *fakeBackend
 	notify    chan struct{}
 	closed    chan struct{}
@@ -731,9 +715,8 @@ type harness struct {
 	minimums [][2]int
 }
 
-func newHarness(t *testing.T, configs []sandbox.Config, packs ...pack.Manifest) *harness {
+func newHarness(t *testing.T, configs []sandbox.Config) *harness {
 	h := &harness{t: t, backend: &fakeBackend{
-		packs:   packs,
 		runtime: Runtime{SharedFolderRoot: "/Users/Shared/zeolite/shared.noindex"},
 	}, queue: make(chan func(), 512)}
 	// What goroutines send to the main thread waits here until the test,
@@ -980,12 +963,12 @@ func (h *harness) runs(ids ...string) {
 	})
 }
 
-// ready has the workstation of a sandbox say that a pack's daemon
+// ready has the workstation of a sandbox say that its Web Test Browser
 // accepts connections.
-func (h *harness) ready(id string, m pack.Manifest) {
+func (h *harness) ready(id string) {
 	h.t.Helper()
 	status := h.d.view(id).workstation
-	status.Daemons = []sandbox.DaemonState{{Pack: m.Name, Ready: true}}
+	status.Browser = sandbox.BrowserState{Ready: true}
 	h.d.Apply(sandbox.Update{SandboxID: id, Workstation: &status})
 	h.settle("a frame", func() bool { return true })
 }
@@ -1035,13 +1018,11 @@ func (h *harness) vpClose() {
 	}
 }
 
-// Labels of the Header's browser control and the standalone Viewport window's
-// controls.
+// Labels of the standalone Viewport window's controls.
 const (
-	showBrowserLabel = "Show Web Test Browser"
-	viewportLabel    = "Viewport"
-	addressLabel     = "Address"
-	tabsLabel        = "Browser Tabs"
+	viewportLabel = "Viewport"
+	addressLabel  = "Address"
+	tabsLabel     = "Browser Tabs"
 )
 
 // connOf is the connection of the session a Pane of a sandbox shows.
@@ -1182,17 +1163,9 @@ func gated(id, name string) sandbox.Config {
 	return cfg
 }
 
-// browserWaits is what the viewport of browserPack's pack says until its
-// daemon is ready.
+// browserWaits is what the Viewport window says until the Web Test Browser
+// is ready.
 const browserWaits = "Waiting for Web Test Browser to be ready…"
-
-func browserPack(t *testing.T) pack.Manifest {
-	m, err := pack.Parse([]byte("name: web-test-browser\ntitle: Web Test Browser\ndescription: Headless Chromium.\ndaemonProcess: {command: [chromium], readinessPort: 9222}\nviewportStream: {type: cdp_screencast, port: 9222}\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return m
-}
 
 func TestEmptyDashboardOffersANewSandbox(t *testing.T) {
 	h := newHarness(t, nil)
@@ -1315,39 +1288,6 @@ func TestSetupShowsErrorsOnTheirFieldsAndRefusesToSave(t *testing.T) {
 	}
 	if !h.tt.HasText("Saved.") || h.tt.HasText("Not saved: see the fields marked above.") {
 		t.Errorf("after a good save the form shows %q", h.tt.Texts())
-	}
-}
-
-// A saved config referencing a missing Capability Pack keeps that pack
-// checked in Setup so saving an unrelated field surfaces the missing-pack
-// error instead of silently dropping it; unchecking it lets the user save.
-func TestSetupRetainsMissingCapabilityPackUntilUnchecked(t *testing.T) {
-	browser := browserPack(t)
-	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name, "custom-missing"}
-	h := newHarness(t, []sandbox.Config{cfg}, browser)
-	saves := h.backend.saveCount()
-
-	if !h.tt.HasText("custom-missing") {
-		t.Fatalf("missing Capability Pack not shown in Setup: %q", h.tt.Texts())
-	}
-	h.replace("Name", "Renamed")
-	h.click("Save")
-	if !h.tt.HasText(`there is no Capability Pack named "custom-missing"`) || !h.tt.HasText("Not saved: see the fields marked above.") {
-		t.Fatalf("saving with a missing pack did not show validation error: %q", h.tt.Texts())
-	}
-	if h.backend.saveCount() != saves || !slices.Contains(h.d.configs[0].Packs, "custom-missing") {
-		t.Fatalf("missing pack was silently dropped or saved: saves=%d packs=%v", h.backend.saveCount(), h.d.configs[0].Packs)
-	}
-
-	// Unchecking the missing pack removes it and allows saving.
-	h.click("custom-missing")
-	h.click("Save")
-	h.settle("saved after unchecking missing pack", func() bool {
-		return h.backend.saveCount() == saves+1 && h.tt.HasText("Saved.")
-	})
-	if got := h.backend.lastSaved()[0]; got.Name != "Renamed" || !slices.Equal(got.Packs, []string{browser.Name}) {
-		t.Errorf("saved config = %+v", got)
 	}
 }
 
@@ -1600,7 +1540,7 @@ func TestTheTimezoneIsChosenAmongThoseOffered(t *testing.T) {
 		return len(s) == 1 && s[0].Clock == sandbox.ClockPolicy{Timezone: sandbox.TimezoneAuto, TimezoneProbeURL: "https://probe.example.com/timezone"}
 	})
 	// Shown again, it is still that of the exit address.
-	if again := newDraft(h.backend.lastSaved()[0], nil); again.timezone.Peek() != timezoneOfExit {
+	if again := newDraft(h.backend.lastSaved()[0]); again.timezone.Peek() != timezoneOfExit {
 		t.Errorf("a sandbox saved with the exit address's timezone shows %q", again.timezone.Peek())
 	}
 }
@@ -1914,16 +1854,14 @@ func TestMCPCallsAreListed(t *testing.T) {
 }
 
 func TestViewportIsPacedByTheView(t *testing.T) {
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h := newHarness(t, []sandbox.Config{cfg})
 	h.backend.browse(viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"})
 	h.d.view("s1").running = cfg
 	h.runs("s1")
 	// A running sandbox shows its Panes and opens no browser connection until
 	// the user opens the standalone Viewport window.
-	h.ready("s1", browser)
+	h.ready("s1")
 	for range 5 {
 		h.settle("a frame", func() bool { return true })
 	}
@@ -1984,32 +1922,14 @@ func TestViewportIsPacedByTheView(t *testing.T) {
 	}
 }
 
-// A pack that has no Viewport Stream gives the Header no browser control.
-func TestAPackWithoutAStreamHasNoControl(t *testing.T) {
-	plain, err := pack.Parse([]byte("name: linter\ntitle: Linter\nmcpBridge: {name: lint, command: [x]}\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := gated("s1", "Research")
-	cfg.Packs = []string{"linter"}
-	h := newHarness(t, []sandbox.Config{cfg}, plain)
-	h.d.view("s1").running = cfg
-	h.runs("s1")
-	if h.tt.HasText("Linter") || !h.tt.HasText("Pane 1") {
-		t.Errorf("a pack without a stream shows %q", h.tt.Texts())
-	}
-}
-
 // A running sandbox shows its Sandbox Terminal, which fills its page beside
-// the sidebar. Where a pack has a Viewport Stream, one control sits in the
-// Header (and none in any Pane strip).
+// the sidebar, and offers the Web Test Browser control in the Header (and
+// none in any Pane strip).
 func TestARunningSandboxShowsItsTerminal(t *testing.T) {
-	browser := browserPack(t)
-	plain, with := gated("s1", "Research"), gated("s2", "Scraper")
-	with.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{plain, with}, browser)
+	first, second := gated("s1", "Research"), gated("s2", "Scraper")
+	h := newHarness(t, []sandbox.Config{first, second})
 	h.tt.Resize(1280, 900)
-	h.d.view("s2").running = with
+	h.d.view("s2").running = second
 	h.runs("s1", "s2")
 	whole := func(name string) {
 		t.Helper()
@@ -2025,57 +1945,22 @@ func TestARunningSandboxShowsItsTerminal(t *testing.T) {
 		if !ok1 || !ok2 || cards.X >= pane.X || pane.X > h.d.sidebarWidth.Peek()+8 || pane.X+pane.W < 1279 || pane.Y > headerHeight+2 || pane.Y+pane.H < 899 {
 			t.Errorf("the sidebar is at %+v and Pane 1 of %s at %+v: %q", cards, name, pane, h.tt.Texts())
 		}
+		show, ok := h.tt.Find(showBrowserLabel)
+		stop, ok2 := h.tt.Find("Stop")
+		if !ok || !ok2 || show.Y+show.H > headerHeight+1 || show.X >= stop.X {
+			t.Fatalf("the Header browser control for %s is at %+v (Stop at %+v), want inside Header before Stop: %q", name, show, stop, h.tt.Texts())
+		}
+		if _, inPane := h.tt.Find("Show Web Test Browser in Pane 1"); inPane {
+			t.Errorf("a Pane strip still offers a browser control: %q", h.tt.Texts())
+		}
 	}
 	whole("Research")
-	if _, ok := h.tt.Find(showBrowserLabel); ok {
-		t.Errorf("a sandbox without a Viewport Stream offers one: %q", h.tt.Texts())
+	if h.d.viewport != nil || h.tt.HasText(browserWaits) {
+		t.Errorf("a browser shows before the Header control was clicked")
 	}
 
 	h.click("Scraper")
 	whole("Scraper")
-	show, ok := h.tt.Find(showBrowserLabel)
-	stop, ok2 := h.tt.Find("Stop")
-	if !ok || !ok2 || show.Y+show.H > headerHeight+1 || show.X >= stop.X {
-		t.Fatalf("the Header browser control is at %+v (Stop at %+v), want inside Header before Stop: %q", show, stop, h.tt.Texts())
-	}
-	if _, inPane := h.tt.Find("Show Web Test Browser in Pane 1"); inPane {
-		t.Errorf("a Pane strip still offers a browser control: %q", h.tt.Texts())
-	}
-	if h.d.viewport != nil || h.tt.HasText(browserWaits) {
-		t.Errorf("a browser shows before the Header control was clicked")
-	}
-}
-
-// Even when multiple browser packs are enabled, the Header offers a single
-// standalone browser control for the sandbox's first CDP stream pack.
-func TestHeaderOffersOneBrowserControl(t *testing.T) {
-	browser := browserPack(t)
-	second, err := pack.Parse([]byte("name: second-browser\ntitle: Second Browser\ndescription: Headless Chromium.\ndaemonProcess: {command: [chromium], readinessPort: 9333}\nviewportStream: {type: cdp_screencast, port: 9333}\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name, second.Name}
-	h := newHarness(t, []sandbox.Config{cfg}, browser, second)
-	h.tt.Resize(1280, 900)
-	v := h.d.view("s1")
-	v.running = cfg
-	h.runs("s1")
-	h.backend.browse(viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"})
-	status := sandbox.WorkstationStatus{Daemons: []sandbox.DaemonState{{Pack: browser.Name, Ready: true}, {Pack: second.Name, Ready: true}}}
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &status})
-	h.settle("ready", func() bool { return true })
-
-	if _, ok := h.tt.Find(showBrowserLabel); !ok {
-		t.Fatalf("Header missing %q: %q", showBrowserLabel, h.tt.Texts())
-	}
-	if _, ok := h.tt.Find("Show Second Browser"); ok {
-		t.Fatalf("Header offered a second browser button: %q", h.tt.Texts())
-	}
-	vw := h.showBrowser()
-	h.settle("Viewport opens first pack", func() bool {
-		return vw.pack.Name == browser.Name && vw.bitmap.Peek() != nil
-	})
 }
 
 // The window's own title bar is hidden: the Header and the sidebar make
@@ -2109,7 +1994,7 @@ func TestHeaderMakesRoomForTheWindowsControls(t *testing.T) {
 // their Wall is asked only where there are some.
 func TestHostToolsInTheSetup(t *testing.T) {
 	cfg := gated("s1", "Research")
-	d := newDraft(cfg, nil)
+	d := newDraft(cfg)
 	if d.hostTools.Peek() || d.hostGPU.Peek() || d.hostMacName.Peek() {
 		t.Errorf("a new sandbox's form gives it Host Tools: %+v", d)
 	}
@@ -2125,7 +2010,7 @@ func TestHostToolsInTheSetup(t *testing.T) {
 	if len(errs) != 0 || !reflect.DeepEqual(back.HostTools, sandbox.HostTools{Enabled: true, GPU: true}) || len(back.Validate()) != 0 {
 		t.Errorf("in a Shared Folder the sandbox is given %+v (%v, %v)", back.HostTools, errs, back.Validate())
 	}
-	if again := newDraft(back, nil); !again.hostTools.Peek() || !again.hostGPU.Peek() || again.hostMacName.Peek() {
+	if again := newDraft(back); !again.hostTools.Peek() || !again.hostGPU.Peek() || again.hostMacName.Peek() {
 		t.Errorf("a sandbox given Host Tools shows %+v", again)
 	}
 	// Without Host Tools nothing is added to a Wall.
@@ -2200,7 +2085,7 @@ func TestHostToolsInTheSetup(t *testing.T) {
 // and what it does not keep out is said behind its glyph.
 func TestACPBridgeInTheSetup(t *testing.T) {
 	cfg := gated("s1", "Research")
-	d := newDraft(cfg, nil)
+	d := newDraft(cfg)
 	if d.acpBridge.Peek() {
 		t.Errorf("a new sandbox's form gives it an ACP Bridge: %+v", d)
 	}
@@ -2215,7 +2100,7 @@ func TestACPBridgeInTheSetup(t *testing.T) {
 	if len(errs) != 0 || !back.ACPBridge || len(back.Validate()) != 0 {
 		t.Errorf("in a Shared Folder the sandbox's ACP Bridge is %v (%v, %v)", back.ACPBridge, errs, back.Validate())
 	}
-	if again := newDraft(back, nil); !again.acpBridge.Peek() {
+	if again := newDraft(back); !again.acpBridge.Peek() {
 		t.Errorf("a sandbox given an ACP Bridge shows %+v", again)
 	}
 	// It is the sandbox's with or without Host Tools.
@@ -2321,7 +2206,7 @@ func TestACPBridgeInTheSetup(t *testing.T) {
 // Tools.
 func TestAllowedApplicationsInTheSetup(t *testing.T) {
 	cfg := gated("s1", "Research")
-	d := newDraft(cfg, nil)
+	d := newDraft(cfg)
 	if len(d.applications.Peek()) != 0 {
 		t.Errorf("a new sandbox's form gives it applications: %+v", d.applications.Peek())
 	}
@@ -2333,7 +2218,7 @@ func TestAllowedApplicationsInTheSetup(t *testing.T) {
 	if want := (sandbox.HostTools{Enabled: true, Applications: []string{"Blender.app", "Xcode.app"}}); len(errs) != 0 || !reflect.DeepEqual(back.HostTools, want) || len(back.Validate()) != 0 {
 		t.Errorf("the form gives the sandbox %+v (%v, %v)", back.HostTools, errs, back.Validate())
 	}
-	if again := newDraft(back, nil); len(again.applications.Peek()) != 2 || again.applications.Peek()[0].name.Peek() != "Blender.app" || again.applications.Peek()[1].name.Peek() != "Xcode.app" {
+	if again := newDraft(back); len(again.applications.Peek()) != 2 || again.applications.Peek()[0].name.Peek() != "Blender.app" || again.applications.Peek()[1].name.Peek() != "Xcode.app" {
 		t.Errorf("a sandbox given two applications shows %+v", again.applications.Peek())
 	}
 	// Without Host Tools the sandbox has none of them.
@@ -2422,7 +2307,7 @@ func TestAllowedApplicationsInTheSetup(t *testing.T) {
 // where the folder is and who else has it said beside it.
 func TestASharedFolderInTheSetup(t *testing.T) {
 	cfg := gated("s1", "Research")
-	d := newDraft(cfg, nil)
+	d := newDraft(cfg)
 	if d.folderChoice.Peek() != sharedFolderNone || d.sharedFolder() != "" {
 		t.Errorf("a new sandbox's form gives it the Shared Folder %q (%q)", d.sharedFolder(), d.folderChoice.Peek())
 	}
@@ -2435,7 +2320,7 @@ func TestASharedFolderInTheSetup(t *testing.T) {
 	if len(errs) != 0 || back.SharedFolder != "research" {
 		t.Errorf("a new folder's name reads back as %q (%v)", back.SharedFolder, errs)
 	}
-	if again := newDraft(back, nil); again.folderChoice.Peek() != "research" || again.newFolder.Peek() != "" {
+	if again := newDraft(back); again.folderChoice.Peek() != "research" || again.newFolder.Peek() != "" {
 		t.Errorf("a sandbox given a Shared Folder shows the choice %q", again.folderChoice.Peek())
 	}
 	// A new folder with no name is not none: it is asked for.
@@ -2820,7 +2705,7 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.113.7", "198.51.100.9"}},
 		{Name: "en0", AnyExitAddress: true},
 	}
-	d := newDraft(cfg, nil)
+	d := newDraft(cfg)
 	if ifcs := d.interfaces.Peek(); len(ifcs) != 2 || ifcs[0].exits.Peek() != "203.0.113.7, 198.51.100.9" || ifcs[0].expect.Peek() != expectListed || ifcs[1].expect.Peek() != expectAny {
 		t.Fatalf("the rows are %+v, %+v", ifcs[0], ifcs[1])
 	}
@@ -2835,7 +2720,7 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.113.7"}},
 		{Name: "en0", AnyExitAddress: true},
 	}
-	rows := newDraft(three, nil)
+	rows := newDraft(three)
 	if got := rows.interfaces.Peek()[0].expect.Peek() + "|" + rows.interfaces.Peek()[1].expect.Peek() + "|" + rows.interfaces.Peek()[2].expect.Peek(); got != "Any non-physical|Listed addresses|Any exit address" {
 		t.Fatalf("the rows expect %s", got)
 	}
@@ -2855,7 +2740,7 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	}
 	// A new sandbox has one row to type in, which is no Interface until
 	// something is typed.
-	fresh := newDraft(sandbox.NewConfig("s9", "Fresh"), nil)
+	fresh := newDraft(sandbox.NewConfig("s9", "Fresh"))
 	if len(fresh.interfaces.Peek()) != 1 {
 		t.Fatalf("a new sandbox's form has %d rows", len(fresh.interfaces.Peek()))
 	}
@@ -3027,10 +2912,8 @@ func TestAnInterfaceIsChosenByWhatTheSystemCallsIt(t *testing.T) {
 // its state alone while it does not run, and while it runs its gate and
 // its workstation.
 func TestTheCardSaysTheGatesFacts(t *testing.T) {
-	browser := browserPack(t)
 	gate := gated("s1", "Research")
-	gate.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{gate, gated("s2", "Idle"), gated("s3", "Broken")}, browser)
+	h := newHarness(t, []sandbox.Config{gate, gated("s2", "Idle"), gated("s3", "Broken")})
 	h.tt.Resize(1280, 900)
 	if facts := h.facts("Research"); facts != "State|STOPPED" {
 		t.Errorf("a stopped sandbox's Card says %s", facts)
@@ -3042,9 +2925,9 @@ func TestTheCardSaysTheGatesFacts(t *testing.T) {
 
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.113.7"}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", InterfaceChange: 1, ExitAddress: "203.0.113.7", ProbeLatency: 83 * time.Millisecond, PacketsPassed: 4211, PacketsRejected: 3}})
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "2026-11-18T09:30:00Z", Daemons: []sandbox.DaemonState{{Pack: browser.Name, Error: "chromium exited"}}}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "2026-11-18T09:30:00Z", Browser: sandbox.BrowserState{Error: "chromium exited"}}})
 	h.tt.Frame()
-	const want = "State|GATE OPEN [203.0.113.7]|Interface|en0|Exit address|203.0.113.7|Expected|203.0.113.7|Probe latency|83 ms|Packets|4211 passed, 3 rejected|Sandbox clock|2026-11-18T09:30:00Z|web-test-browser|not ready"
+	const want = "State|GATE OPEN [203.0.113.7]|Interface|en0|Exit address|203.0.113.7|Expected|203.0.113.7|Probe latency|83 ms|Packets|4211 passed, 3 rejected|Sandbox clock|2026-11-18T09:30:00Z|Web Test Browser|not ready"
 	if facts := h.facts("Research"); facts != want {
 		t.Errorf("a running sandbox's Card says\n%s\nwant\n%s", facts, want)
 	}
@@ -3069,14 +2952,12 @@ func TestTheCardSaysTheGatesFacts(t *testing.T) {
 }
 
 // A forged WorkstationStatus cannot inject arbitrary words into Card facts,
-// Header glyphs, or Pane strips; only RFC3339 clocks, known agents, enabled
-// packs, and app-owned daemon phrases are shown. MCP call summaries are
+// Header glyphs, or Pane strips; only RFC3339 clocks, known agents, and
+// app-owned browser status phrases are shown. MCP call summaries are
 // single-line sanitized and dropped entries are cleared from the backing array.
 func TestForgedWorkstationStatusWritesNoWordsToTheWindow(t *testing.T) {
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h := newHarness(t, []sandbox.Config{cfg})
 	h.tt.Resize(1280, 900)
 	v := h.d.view("s1")
 	v.running = cfg
@@ -3088,14 +2969,11 @@ func TestForgedWorkstationStatusWritesNoWordsToTheWindow(t *testing.T) {
 		Sessions: []sandbox.SessionState{
 			{ID: heldID, Agent: "forged-agent-words"},
 		},
-		Daemons: []sandbox.DaemonState{
-			{Pack: "Exit address", Error: "forged-exit-verified"},
-			{Pack: browser.Name, Error: "forged-daemon-words"},
-		},
+		Browser: sandbox.BrowserState{Error: "forged-browser-words"},
 	}})
 	h.tt.Frame()
 
-	forged := []string{"forged-clock-words", "forged-agent-words", "forged-exit-verified", "forged-daemon-words"}
+	forged := []string{"forged-clock-words", "forged-agent-words", "forged-browser-words"}
 	texts := strings.Join(h.tt.Texts(), "\n")
 	for _, bad := range forged {
 		if strings.Contains(texts, bad) {
@@ -3115,14 +2993,14 @@ func TestForgedWorkstationStatusWritesNoWordsToTheWindow(t *testing.T) {
 	if !strings.Contains(joinedFacts, "Sandbox clock=…") {
 		t.Errorf("invalid clock did not fall back to ellipsis: %s", joinedFacts)
 	}
-	if !strings.Contains(joinedFacts, browser.Name+"=not ready") {
-		t.Errorf("forged daemon error did not map to app-owned wording: %s", joinedFacts)
+	if !strings.Contains(joinedFacts, sandbox.BrowserTitle+"=not ready") {
+		t.Errorf("forged browser error did not map to app-owned wording: %s", joinedFacts)
 	}
 	if len(v.agentSessions()) != 0 {
 		t.Errorf("unknown agent created %d Agent Sessions", len(v.agentSessions()))
 	}
 
-	// Known app-owned daemon phrases map cleanly without leaking exit details.
+	// Known app-owned browser phrases map cleanly without leaking exit details.
 	for in, want := range map[string]string{
 		"it did not start":              "it did not start",
 		"it exited":                     "it exited",
@@ -3130,8 +3008,8 @@ func TestForgedWorkstationStatusWritesNoWordsToTheWindow(t *testing.T) {
 		"not accepting connections yet": "not accepting connections yet",
 		"anything else":                 "not ready",
 	} {
-		if got := daemonStatus(sandbox.DaemonState{Error: in}); got != want {
-			t.Errorf("daemonStatus(%q) = %q, want %q", in, got, want)
+		if got := browserStatus(sandbox.BrowserState{Error: in}); got != want {
+			t.Errorf("browserStatus(%q) = %q, want %q", in, got, want)
 		}
 	}
 
@@ -3290,7 +3168,7 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 func TestThisMacsPhysicalExitAddressIsExpected(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: "en0", PhysicalExitAddress: true}}
-	rows := newDraft(cfg, nil)
+	rows := newDraft(cfg)
 	if got := rows.interfaces.Peek()[0].expect.Peek(); got != expectPhysical {
 		t.Fatalf("a way out that expects this Mac's physical exit address shows %q", got)
 	}
@@ -4563,27 +4441,24 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 }
 
 // A link that a sandbox's user Command-clicks in a Pane is never opened
-// by this Mac. A web address, as it was printed, where the sandbox has a
-// ready browser (and enough memory, or its Viewport window is already
-// shown), opens in a new Browser Tab in the standalone Viewport window
-// without dividing Panes. Without the key nothing happens. Anything else
-// that was clicked, a web address while the browser is unavailable or
-// memory is nearly full, and every link of a sandbox that has no browser,
-// goes to this Mac's clipboard, and the Pane's strip says so for a
-// moment. The address reaches the browser, and is in the window only
-// where the browser's own words are: the Address Bar.
+// by this Mac. A web address, as it was printed, while the sandbox's Web
+// Test Browser is ready (and enough memory, or its Viewport window is
+// already shown), opens in a new Browser Tab in the standalone Viewport
+// window without dividing Panes. Without the key nothing happens. Anything
+// else that was clicked, or a web address while the browser is not ready
+// or memory is nearly full, goes to this Mac's clipboard, and the Pane's
+// strip says so for a moment. The address reaches the browser, and is in
+// the window only where the browser's own words are: the Address Bar.
 func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Plain")}, browser)
+	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Unready")})
 	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	v := h.d.view("s1")
 	v.running = cfg
 	h.runs("s1")
-	h.ready("s1", browser)
+	h.ready("s1")
 
 	// prints fills the first lines of a Pane of the sandbox shown with
 	// one hyperlink, whose words say nothing of where it leads, and click
@@ -4753,16 +4628,16 @@ func TestALinkOpensInTheSandboxsBrowser(t *testing.T) {
 	asked = len(h.backend.linksOpened())
 	thisMac()
 
-	// A sandbox without a browser: its link goes to the clipboard too.
+	// A sandbox whose Web Test Browser is not ready: its link goes to the clipboard too.
 	h.d.selected.Set("s2")
 	h.runs("s2")
 	h.settle("the other sandbox's shell", func() bool { return h.d.view("s2").panes[0].session != nil })
 	h.tt.SetClipboard("")
 	prints(0, next)
 	click(ui.Super, 0)
-	h.settle("the link of a sandbox without a browser to be copied", func() bool { return h.tt.Clipboard() == next })
+	h.settle("the link of a sandbox whose browser is not ready to be copied", func() bool { return h.tt.Clipboard() == next })
 	if got := h.backend.linksOpened(); len(got) != asked || len(h.d.view("s2").panes) != 1 {
-		t.Errorf("a sandbox without a browser had %q opened in one", got[asked:])
+		t.Errorf("a sandbox whose browser is not ready had %q opened in one", got[asked:])
 	}
 	thisMac()
 
@@ -5016,10 +4891,8 @@ func TestCardsKeepTheSidebarsKeys(t *testing.T) {
 // terminal with room to work in.
 func TestTheWindowAtItsSmallest(t *testing.T) {
 	const width, height = MinWindowWidth, MinWindowHeight
-	browser := browserPack(t)
 	cfg := gated("s1", "A sandbox with quite a long name")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Scraper")}, browser)
+	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Scraper")})
 	h.tt.Resize(width, height)
 	v := h.d.view("s1")
 	v.running = cfg
@@ -5084,11 +4957,11 @@ func TestTheWindowAtItsSmallest(t *testing.T) {
 // gate is locked while its Hold lasts says so, in the app's own words.
 func TestAHoldInTheSetup(t *testing.T) {
 	fresh := gated("s1", "Research")
-	if fresh.Gate.Hold || newDraft(fresh, nil).hold.Peek() {
+	if fresh.Gate.Hold || newDraft(fresh).hold.Peek() {
 		t.Error("a new sandbox's gate keeps a Hold by default, or its form shows one")
 	}
 	cfg := fresh
-	d := newDraft(cfg, nil)
+	d := newDraft(cfg)
 	if d.hold.Peek() {
 		t.Error("the form of a sandbox without a Hold shows one")
 	}
@@ -5097,7 +4970,7 @@ func TestAHoldInTheSetup(t *testing.T) {
 	if len(errs) != 0 || !back.Gate.Hold || len(back.Validate()) != 0 {
 		t.Fatalf("a form with a Hold makes %+v (%v, %v)", back.Gate, errs, back.Validate())
 	}
-	if again := newDraft(back, nil); !again.hold.Peek() {
+	if again := newDraft(back); !again.hold.Peek() {
 		t.Error("a sandbox whose gate keeps a Hold shows none")
 	}
 
@@ -5152,16 +5025,14 @@ func TestAHoldInTheSetup(t *testing.T) {
 // before the Address Bar, and the keys that go back and forward in a
 // history do the same while the frames have the keyboard.
 func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h := newHarness(t, []sandbox.Config{cfg})
 	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	h.d.view("s1").running = cfg
 	h.runs("s1")
-	h.ready("s1", browser)
+	h.ready("s1")
 	vw := h.showBrowser()
 	h.settle("the first frame", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil })
 	stream := h.backend.opens()[0]
@@ -5265,16 +5136,14 @@ func TestTheViewportTakesWhatIsTypedAndGoesBackAndForward(t *testing.T) {
 // the Viewport window's own clipboard. Close Browser Tab closes the one shown
 // on the persistent BrowserConn, opening a blank tab first if it is the last.
 func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h := newHarness(t, []sandbox.Config{cfg})
 	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	h.d.view("s1").running = cfg
 	h.runs("s1")
-	h.ready("s1", browser)
+	h.ready("s1")
 	vw := h.showBrowser()
 	h.settle("the first frame", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil && vw.address.Peek() == home.Address })
 	stream := h.backend.opens()[0]
@@ -5440,16 +5309,14 @@ func TestTheViewportTakesTheEditMenuAndClosesABrowserTab(t *testing.T) {
 // New Browser Tab, after the Address Bar, opens a blank Browser Tab on the
 // persistent BrowserConn, with keyboard focus in the emptied Address Bar.
 func TestANewBrowserTabIsBlankAndAsksWhereToGo(t *testing.T) {
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h := newHarness(t, []sandbox.Config{cfg})
 	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	h.d.view("s1").running = cfg
 	h.runs("s1")
-	h.ready("s1", browser)
+	h.ready("s1")
 	vw := h.showBrowser()
 	h.settle("the first frame", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil && vw.address.Peek() == home.Address })
 
@@ -5494,16 +5361,14 @@ func init() {
 // has more than one Browser Tab, the event-driven tab strip. Each tab keeps
 // its place in the strip, and one that closes gives way to another.
 func TestTheViewportHasAnAddressBarAndBrowserTabs(t *testing.T) {
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h := newHarness(t, []sandbox.Config{cfg})
 	h.tt.Resize(1280, 900)
 	home := viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"}
 	h.backend.browse(home)
 	h.d.view("s1").running = cfg
 	h.runs("s1")
-	h.ready("s1", browser)
+	h.ready("s1")
 	vw := h.showBrowser()
 	h.settle("the Address Bar to hold the address of the Browser Tab shown", func() bool { return vw.address.Peek() == home.Address && vw.bitmap.Peek() != nil })
 	field, ok1 := h.vpTT.Find(addressLabel)
@@ -5617,7 +5482,7 @@ func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 		{Name: "utun4", AnyExitAddressButPhysical: true, StandInAddresses: true},
 		{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}},
 	}
-	rows := newDraft(cfg, nil)
+	rows := newDraft(cfg)
 	if !rows.interfaces.Peek()[0].standIns.Peek() || rows.interfaces.Peek()[1].standIns.Peek() {
 		t.Fatalf("the rows say %v and %v of stand-in addresses", rows.interfaces.Peek()[0].standIns.Peek(), rows.interfaces.Peek()[1].standIns.Peek())
 	}
@@ -5625,7 +5490,7 @@ func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 		t.Fatalf("the form gives back %+v (%v, %v)", back.AllowedInterfaces, errs, back.Validate())
 	}
 	// A row nothing was chosen in is no Interface, switch or no switch.
-	fresh := newDraft(sandbox.NewConfig("s9", "Fresh"), nil)
+	fresh := newDraft(sandbox.NewConfig("s9", "Fresh"))
 	fresh.interfaces.Peek()[0].standIns.Set(true)
 	if back, _ := fresh.config(sandbox.NewConfig("s9", "Fresh")); len(back.AllowedInterfaces) != 0 {
 		t.Errorf("an empty row with the switch on was read as the Interface %+v", back.AllowedInterfaces)

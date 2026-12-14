@@ -10,7 +10,7 @@ import (
 // HostToolServer is the name of the MCP server by which a sandbox's
 // agent runs Host Tools, and HostToolRun the name of its one tool. The
 // server is named for what it is to an agent, a place where a program
-// runs under macOS. No Capability Pack's server has that name.
+// runs under macOS.
 const (
 	HostToolServer = "macos"
 	HostToolRun    = "run"

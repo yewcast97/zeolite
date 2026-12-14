@@ -184,7 +184,7 @@ func (a *automation) capture(name string) {
 // stopped, started on the Home it had, and destroyed.
 func TestBuiltApp(t *testing.T) {
 	way := openWay(t)
-	built(t, nil)
+	built(t)
 	exit := way.exit
 	key, _ := experimentKey()
 	redact := newRedactor(map[string]string{key: "the API key", exit: "the exit address"})

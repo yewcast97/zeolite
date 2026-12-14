@@ -63,7 +63,7 @@ func startHeld(t *testing.T, id string, conditionsMet func() bool) (*quietStream
 	cfg.Gate.Hold = true
 	var stream *quietStream
 	real := carry(t, cfg.ID)
-	startWith(t, cfg, nil, orchestrator.StartOptions{
+	startWith(t, cfg, orchestrator.StartOptions{
 		ConditionsMet: conditionsMet,
 		Carry: func(c sandbox.CarrierConfig, packets io.ReadWriteCloser, report func(sandbox.CarrierReport), ended func(error)) (orchestrator.Carrier, error) {
 			stream = &quietStream{ReadWriteCloser: packets, frames: bufio.NewReaderSize(packets, 1<<16)}

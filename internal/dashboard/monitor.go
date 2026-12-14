@@ -2,14 +2,12 @@ package dashboard
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -30,7 +28,7 @@ func (v *sandboxView) terminalView() {
 				stateGlyphs[sandbox.StateStarting].view(stateColor(t, sandbox.StateStarting), stateCell)
 				ui.Row().Style(s.Gap(t.Space(1)), s.Align(s.Center)).Children(func() {
 					ui.Text("Starting…").Style(s.TextColor(t.TextMuted))
-					info("starting", "Building the image for a new set of Capability Packs can take several minutes.")
+					info("starting", "Building the workstation image for the first time can take several minutes.")
 				})
 			})
 		},
@@ -142,30 +140,25 @@ func (v *sandboxView) facts() []fact {
 	if parsed, err := time.Parse(time.RFC3339, v.workstation.Clock); err == nil {
 		clock = parsed.Format(time.RFC3339)
 	}
-	facts = append(facts, fact{"Sandbox clock", clock})
-	seenPacks := map[string]bool{}
-	for _, d := range v.workstation.Daemons {
-		if !slices.Contains(v.running.Packs, d.Pack) || seenPacks[d.Pack] {
-			continue
-		}
-		seenPacks[d.Pack] = true
-		facts = append(facts, fact{d.Pack, daemonStatus(d)})
-	}
+	facts = append(facts,
+		fact{"Sandbox clock", clock},
+		fact{sandbox.BrowserTitle, browserStatus(v.workstation.Browser)},
+	)
 	return facts
 }
 
-// daemonStatus maps a workstation daemon's reported state strictly to
+// browserStatus maps the workstation's Web Test Browser state strictly to
 // app-owned words so untrusted workstation output never reaches a Card.
-func daemonStatus(d sandbox.DaemonState) string {
-	if d.Ready {
+func browserStatus(b sandbox.BrowserState) string {
+	if b.Ready {
 		return "ready"
 	}
 	switch {
-	case d.Error == "it did not start":
+	case b.Error == "it did not start":
 		return "it did not start"
-	case d.Error == "it exited" || strings.HasPrefix(d.Error, "it exited: "):
+	case b.Error == "it exited" || strings.HasPrefix(b.Error, "it exited: "):
 		return "it exited"
-	case d.Error == "not accepting connections yet":
+	case b.Error == "not accepting connections yet":
 		return "not accepting connections yet"
 	default:
 		return "not ready"
@@ -200,20 +193,6 @@ func latency(d time.Duration) string {
 		return "…"
 	}
 	return fmt.Sprintf("%.0f ms", float64(d)/float64(time.Millisecond))
-}
-
-// streamPacks are the packs the sandbox was started with that have a
-// Viewport Stream, which the standalone Viewport window can show.
-func (v *sandboxView) streamPacks() []pack.Manifest {
-	var out []pack.Manifest
-	for _, name := range v.running.Packs {
-		for _, m := range v.d.backend.Packs() {
-			if m.Name == name && m.ViewportStream.Type != pack.StreamNone {
-				out = append(out, m)
-			}
-		}
-	}
-	return out
 }
 
 func (v *sandboxView) note(text string) {

@@ -87,7 +87,7 @@ func TestVirtualInterfaceDriftToAnAddressThatIsNotExpected(t *testing.T) {
 		}
 		cfg := virtualInterfaceConfig(iface, id)
 		cfg.Gate.Hold = hold
-		start(t, cfg, nil, nil)
+		start(t, cfg, nil)
 		noteLocks(t, id)
 		capture := captureTUN(t, id)
 		waitState(t, id, sandbox.StateGateOpen, 30*time.Second)
@@ -167,7 +167,7 @@ func TestVirtualInterfaceDriftToAnAddressThatIsExpected(t *testing.T) {
 			gate := cfg.Gate
 			opts.PhysicalExits = func(beside string) ([]string, bool) { return watchdog.PhysicalExitAddresses(beside, gate) }
 		}
-		startWith(t, cfg, nil, opts)
+		startWith(t, cfg, opts)
 		noteLocks(t, id)
 		capture := captureTUN(t, id)
 		waitState(t, id, sandbox.StateGateOpen, 30*time.Second)
@@ -253,7 +253,7 @@ func TestVirtualInterfaceAHoldOutlastsAStall(t *testing.T) {
 		}
 		cfg := virtualInterfaceConfig(iface, id)
 		cfg.Gate.Hold = hold
-		start(t, cfg, nil, nil)
+		start(t, cfg, nil)
 		noteLocks(t, id)
 		capture := captureTUN(t, id)
 		waitState(t, id, sandbox.StateGateOpen, 30*time.Second)

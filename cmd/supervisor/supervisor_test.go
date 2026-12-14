@@ -296,11 +296,11 @@ func TestAHomeThatRefusesAFileIsStillPrepared(t *testing.T) {
 	if data, _ := os.ReadFile(filepath.Join(dir, ".claude.json")); string(data) != "// mine\n{}" {
 		t.Errorf("the registry that does not read now holds %q", data)
 	}
-	// Every sandbox has the server by which an agent tells of its
-	// state: the other agents' registries hold it.
+	// Every sandbox has the state server and the Web Test Browser server:
+	// the other agents' registries hold both.
 	for _, written := range []string{filepath.Join(files.ownRegistries, "opencode.json"), filepath.Join(dir, ".codex", "config.toml"), filepath.Join(dir, ".kimi-code", "mcp.json")} {
-		if data, err := os.ReadFile(written); err != nil || !strings.Contains(string(data), "sandbox") {
-			t.Errorf("%s was not written beside the one that failed: %v", filepath.Base(written), err)
+		if data, err := os.ReadFile(written); err != nil || !strings.Contains(string(data), "sandbox") || !strings.Contains(string(data), "browser") {
+			t.Errorf("%s was not written with sandbox and browser beside the one that failed: %v", filepath.Base(written), err)
 		}
 	}
 	for _, never := range []string{"AGENTS.md", "CLAUDE.md"} {
@@ -688,7 +688,7 @@ func TestRunDoesNotTrapSIGTERMAndUsesCanonicalDaemonErrors(t *testing.T) {
 		t.Error("run.go emits non-canonical exit status text on the report stream")
 	}
 
-	d := &daemon{Daemon: sandbox.Daemon{Pack: "browser", ReadinessPort: 1}}
+	d := &daemon{name: sandbox.BrowserTitle, readinessPort: 1}
 	d.set(nil, "it did not start")
 	if got := d.state(); got.Ready || got.Error != "it did not start" {
 		t.Errorf("failed start state = %+v", got)
@@ -696,5 +696,57 @@ func TestRunDoesNotTrapSIGTERMAndUsesCanonicalDaemonErrors(t *testing.T) {
 	d.set(nil, "it exited")
 	if got := d.state(); got.Ready || got.Error != "it exited" {
 		t.Errorf("exited state = %+v", got)
+	}
+}
+
+// The Web Test Browser daemon runs with its home, temp, XDG, and profile
+// directories inside SupervisorDir so neither /workspace nor top-level /tmp
+// is written to by Chromium.
+func TestBrowserDaemonIsolatesFilesUnderSupervisorDir(t *testing.T) {
+	t.Setenv("HOME", sandbox.HomePath)
+	t.Setenv("TMPDIR", sandbox.TmpPath)
+	t.Setenv("XDG_CONFIG_HOME", "/workspace/.config")
+	t.Setenv("XDG_CACHE_HOME", "/workspace/.cache")
+
+	d := newBrowserDaemon()
+	if !strings.HasPrefix(d.dir, browserDir+"/") {
+		t.Errorf("browser working directory = %q, want under %q", d.dir, browserDir)
+	}
+	if d.readinessPort != sandbox.BrowserPort {
+		t.Errorf("browser readinessPort = %d, want %d", d.readinessPort, sandbox.BrowserPort)
+	}
+	gotEnv := map[string]string{}
+	for _, entry := range d.env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			gotEnv[k] = v
+		}
+	}
+	for _, key := range []string{"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"} {
+		if !strings.HasPrefix(gotEnv[key], browserDir+"/") {
+			t.Errorf("browser env %s = %q, want under %q", key, gotEnv[key], browserDir)
+		}
+	}
+	joined := strings.Join(d.command, " ")
+	if len(d.command) == 0 || d.command[0] != "chromium" {
+		t.Errorf("browser command starts with %q, want chromium directly", d.command)
+	}
+	for _, want := range []string{
+		"--user-data-dir=" + browserProfileDir,
+		"--disable-background-networking",
+		"--disable-breakpad",
+		"--remote-debugging-port=9222",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("browser command lacks %q: %s", want, joined)
+		}
+	}
+	ua := browserUserAgent("156.0.7103.59\n")
+	if !strings.Contains(ua, "(KHTML, like Gecko) Chrome/156.0.0.0") || strings.Contains(ua, "Headless") {
+		t.Errorf("browserUserAgent = %q", ua)
+	}
+	withUA := strings.Join(browserCommand(ua), " ")
+	if !strings.Contains(withUA, "--user-agent="+ua) {
+		t.Errorf("browserCommand with UA lacks flag: %s", withUA)
 	}
 }

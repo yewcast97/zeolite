@@ -124,7 +124,7 @@ func TestHostTools(t *testing.T) {
 	cfg.SharedFolder = name
 	cfg.HostTools.Enabled = true
 	served := make(chan error, 1)
-	startWith(t, cfg, nil, orchestrator.StartOptions{
+	startWith(t, cfg, orchestrator.StartOptions{
 		SharedFolder: folder,
 		Link:         serveLink(cfg.ID, tools, &hosttool.Settings{SandboxID: cfg.ID, SharedFolder: folder}, served),
 	})
@@ -222,7 +222,7 @@ func TestHostTools(t *testing.T) {
 	// refuses what its Link carries of them.
 	other := lockedConfig("host-tools-none", "No Host Tools")
 	other.SharedFolder = name
-	startWith(t, other, nil, orchestrator.StartOptions{SharedFolder: folder, Link: serveLink(other.ID, tools, nil, nil)})
+	startWith(t, other, orchestrator.StartOptions{SharedFolder: folder, Link: serveLink(other.ID, tools, nil, nil)})
 	waitState(t, other.ID, sandbox.StateGateLocked, 20*time.Second)
 	if out, _ := inSandbox(other.ID, `cat "$OPENCODE_CONFIG" ~/.claude.json ~/.codex/config.toml`); strings.Contains(out, `macos`) || strings.Count(out, "sandbox") < 3 {
 		t.Errorf("the registries of a sandbox with no Host Tools hold %s", out)
@@ -312,7 +312,7 @@ func TestHostToolExperiment(t *testing.T) {
 		key:    key,
 		redact: newRedactor(map[string]string{key: "the API key", iface.ExitAddress(): "the exit address"}),
 	}
-	startWith(t, cfg, nil, orchestrator.StartOptions{
+	startWith(t, cfg, orchestrator.StartOptions{
 		SharedFolder: folder,
 		Link:         serveLink(cfg.ID, tools, &hosttool.Settings{SandboxID: cfg.ID, SharedFolder: folder, GPU: true}, nil),
 	})
@@ -389,7 +389,7 @@ func TestGodotHeadlessMetalExperiment(t *testing.T) {
 		key:    key,
 		redact: newRedactor(map[string]string{key: "the API key"}),
 	}
-	startWith(t, cfg, nil, orchestrator.StartOptions{
+	startWith(t, cfg, orchestrator.StartOptions{
 		SharedFolder: folder,
 		Link: serveLink(cfg.ID, tools, &hosttool.Settings{
 			SandboxID:    cfg.ID,

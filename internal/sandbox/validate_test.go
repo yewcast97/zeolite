@@ -131,7 +131,6 @@ func TestInvalidFields(t *testing.T) {
 		{"no CPUs", func(c *Config) { c.Resources.CPUs = 0 }, FieldCPUs},
 		{"NaN CPUs", func(c *Config) { c.Resources.CPUs = math.NaN() }, FieldCPUs},
 		{"Inf CPUs", func(c *Config) { c.Resources.CPUs = math.Inf(1) }, FieldCPUs},
-		{"pack twice", func(c *Config) { c.Packs = []string{"web-test-browser", "web-test-browser"} }, FieldPacks},
 		{"a Shared Folder named as a path", func(c *Config) { c.SharedFolder = "../research" }, FieldSharedFolder},
 		{"a Shared Folder with a capital", func(c *Config) { c.SharedFolder = "Research" }, FieldSharedFolder},
 		{"a Shared Folder named as the root's marker", func(c *Config) { c.SharedFolder = ".zeolite-shared-folder-root" }, FieldSharedFolder},

@@ -10,7 +10,6 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -71,7 +70,6 @@ type draft struct {
 
 	cpus, memoryGB, shmGB *ui.Signal[float64]
 
-	packs []*packDraft
 	// folderChoice is what the choice of the sandbox's Shared Folder
 	// shows: a folder's name, or that it is given none, or that a new
 	// one is named; and newFolder the name typed for a new one.
@@ -176,12 +174,7 @@ func (d *draft) addApplication(name string) {
 	d.applications.Set(append(slices.Clone(d.applications.Peek()), row))
 }
 
-type packDraft struct {
-	manifest pack.Manifest
-	enabled  *ui.Signal[bool]
-}
-
-func newDraft(cfg sandbox.Config, packs []pack.Manifest) *draft {
+func newDraft(cfg sandbox.Config) *draft {
 	tz := cfg.Clock.Timezone
 	if tz == sandbox.TimezoneAuto {
 		tz = timezoneOfExit
@@ -229,22 +222,6 @@ func newDraft(cfg sandbox.Config, packs []pack.Manifest) *draft {
 		applications:     ui.NewSignalFunc(apps, slices.Equal),
 		nextApplication:  len(apps),
 		acpBridge:        ui.NewSignal(cfg.ACPBridge),
-	}
-	enabled := map[string]bool{}
-	for _, name := range cfg.Packs {
-		enabled[name] = true
-	}
-	known := make(map[string]bool, len(packs))
-	for _, m := range packs {
-		known[m.Name] = true
-		d.packs = append(d.packs, &packDraft{manifest: m, enabled: ui.NewSignal(enabled[m.Name])})
-	}
-	for _, name := range cfg.Packs {
-		if name == "" || known[name] {
-			continue
-		}
-		known[name] = true
-		d.packs = append(d.packs, &packDraft{manifest: pack.Manifest{Name: name, Title: name}, enabled: ui.NewSignal(true)})
 	}
 	return d
 }
@@ -332,12 +309,6 @@ func (d *draft) config(base sandbox.Config) (sandbox.Config, []sandbox.FieldErro
 		CPUs:     d.cpus.Peek(),
 		MemoryMB: int(math.Round(d.memoryGB.Peek() * mbPerGB)),
 		ShmMB:    int(math.Round(d.shmGB.Peek() * mbPerGB)),
-	}
-	cfg.Packs = nil
-	for _, p := range d.packs {
-		if p.enabled.Peek() {
-			cfg.Packs = append(cfg.Packs, p.manifest.Name)
-		}
 	}
 	cfg.SharedFolder = d.sharedFolderPeek()
 	if d.folderChoice.Peek() == sharedFolderNew && cfg.SharedFolder == "" {
@@ -902,8 +873,3 @@ const (
 	copyCommandFor = "Copy Command for "
 	acpBridgeHelp  = "ACP clients such as Zed can run agents in this Shared Folder. Install the agent and log in using a Terminal Session first. Claude Code and Codex also need claude-agent-acp and codex-acp respectively. Copy a command below and use it to start the agent from the client. Sessions outside this folder are refused. Agents cannot access client files, Mac terminals, client MCP servers or Mac paths outside the folder. No Pane shows these agents. Anything the client fetches or opens uses your Mac’s network directly. This folder contains agent-written files, including editor settings."
 )
-
-// packNote is the explanation behind a pack's info glyph.
-func packNote(m pack.Manifest) string {
-	return strings.TrimSpace(m.Description)
-}

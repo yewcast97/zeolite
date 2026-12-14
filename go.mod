@@ -10,7 +10,6 @@ require (
 	github.com/egoist/mygo v1.0.0-beta.13
 	github.com/moby/moby/api v1.56.1
 	github.com/moby/moby/client v0.6.2
-	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/image v0.46.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0

@@ -1,7 +1,8 @@
 // Package viewport reads Viewport Streams: frames out of, and input
-// into, the display of a Capability Pack's daemon. It knows nothing of
-// the dashboard that shows them or of Docker, which carries its
-// connections: it is given a way to connect and returns images.
+// into, the display of a sandbox's Web Test Browser over the Chrome
+// DevTools Protocol. It knows nothing of the dashboard that shows them
+// or of Docker, which carries its connections: it is given a way to
+// connect and returns images.
 package viewport
 
 import (

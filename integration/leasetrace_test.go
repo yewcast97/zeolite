@@ -74,7 +74,7 @@ func TestLeaseTrace(t *testing.T) {
 				ran.since = time.Time{}
 			}
 		})
-		start(t, kept, nil, nil)
+		start(t, kept, nil)
 		var until time.Time
 		updates.tapGate(cfg.ID, func(at time.Time, gate sandbox.GateTelemetry) {
 			if !gate.Open || gate.LeaseFor <= 0 {
@@ -89,7 +89,7 @@ func TestLeaseTrace(t *testing.T) {
 				mu.Unlock()
 			}
 		})
-		start(t, cfg, nil, nil)
+		start(t, cfg, nil)
 	}
 	for _, cfg := range ways {
 		waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)

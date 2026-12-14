@@ -12,26 +12,23 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/viewport"
 )
 
-// browsing is a harness whose first sandbox, Research, runs with the test's
-// browser ready, which lists the Browser Tabs given, in a window of a size.
-func browsing(t *testing.T, width, height int, tabs ...viewport.BrowserTab) (*harness, *sandboxView, pack.Manifest) {
+// browsing is a harness whose first sandbox, Research, runs with the Web Test
+// Browser ready, which lists the Browser Tabs given, in a window of a size.
+func browsing(t *testing.T, width, height int, tabs ...viewport.BrowserTab) (*harness, *sandboxView) {
 	t.Helper()
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Plain")}, browser)
+	h := newHarness(t, []sandbox.Config{cfg, gated("s2", "Unready")})
 	h.tt.Resize(float32(width), float32(height))
 	h.backend.browse(tabs...)
 	v := h.d.view("s1")
 	v.running = cfg
 	h.runs("s1")
-	h.ready("s1", browser)
-	return h, v, browser
+	h.ready("s1")
+	return h, v
 }
 
 var (
@@ -110,7 +107,7 @@ func TestForkPaneInheritsSourceSessionWorkingDirectory(t *testing.T) {
 // repeat clicks, and closing the window stops connections while leaving
 // Chromium's Browser Tabs open.
 func TestHeaderBrowserOpensSingleStandaloneWindowAndKeepsTerminalSessions(t *testing.T) {
-	h, v, _ := browsing(t, 1280, 900, homeTab)
+	h, v := browsing(t, 1280, 900, homeTab)
 	shell := h.connOf("s1", 0)
 
 	if _, inPane := h.tt.Find("Show Web Test Browser in Pane 1"); inPane {
@@ -169,19 +166,15 @@ func TestHeaderBrowserOpensSingleStandaloneWindowAndKeepsTerminalSessions(t *tes
 }
 
 // The single open Viewport window follows d.selected across sandboxes, ignores
-// Shared Folder rows, stops connections on stopped or non-browser sandboxes,
+// Shared Folder rows, stops connections on stopped or unready sandboxes,
 // and closes when the currently followed running sandbox stops.
 func TestViewportWindowFollowsSelectedSandbox(t *testing.T) {
-	browser := browserPack(t)
 	s1 := gated("s1", "Alpha")
-	s1.Packs = []string{browser.Name}
 	s2 := gated("s2", "Beta")
-	s2.Packs = []string{browser.Name}
 	s3 := gated("s3", "Gamma")
-	s3.Packs = []string{browser.Name}
-	s4 := gated("s4", "Plain")
+	s4 := gated("s4", "Unready")
 
-	h := newHarness(t, []sandbox.Config{s1, s2, s3, s4}, browser)
+	h := newHarness(t, []sandbox.Config{s1, s2, s3, s4})
 	h.backend.folders = []string{"shared"}
 	h.backend.browseFor("s1", viewport.BrowserTab{ID: "a1", Title: "Alpha Home", Address: "https://alpha.example/"})
 	h.backend.browseFor("s2", viewport.BrowserTab{ID: "b1", Title: "Beta Home", Address: "https://beta.example/"})
@@ -190,8 +183,8 @@ func TestViewportWindowFollowsSelectedSandbox(t *testing.T) {
 	h.d.view("s2").running = s2
 	h.d.view("s3").running = s3
 	h.runs("s1", "s2", "s4")
-	h.ready("s1", browser)
-	h.ready("s2", browser)
+	h.ready("s1")
+	h.ready("s2")
 	h.d.listSharedFolders()
 	h.settle("Shared Folders listed", func() bool { return len(h.d.folders) == 1 })
 
@@ -241,31 +234,32 @@ func TestViewportWindowFollowsSelectedSandbox(t *testing.T) {
 
 	// Starting Gamma shows "Waiting for Web Test Browser to be ready…", then connects once ready.
 	h.runs("s3")
-	h.settle("Gamma waiting for daemon", func() bool {
+	h.settle("Gamma waiting for browser", func() bool {
 		return vw.isRunning && h.vpTT.HasText("Waiting for Web Test Browser to be ready…")
 	})
-	h.ready("s3", browser)
+	h.ready("s3")
 	h.settle("Gamma connected", func() bool {
 		return vw.bitmap.Peek() != nil && vw.address.Peek() == "https://gamma.example/"
 	})
 	bcGamma := h.backend.openedBrowsers()[2]
 
-	// Selecting running non-browser s4 (Plain) closes Gamma's connections and shows notice.
+	// Selecting running s4 (Unready, whose browser is not ready yet) closes
+	// Gamma's connections and waits without opening a browser connection.
 	browsersBefore := len(h.backend.openedBrowsers())
 	h.d.selected.Set("s4")
-	h.settle("Plain shows no browser", func() bool {
-		return vw.sandboxID == "s4" && h.vpTT.HasText("Plain has no browser") && chanClosed(bcGamma.closed)
+	h.settle("Unready waits for browser", func() bool {
+		return vw.sandboxID == "s4" && h.vpTT.HasText("Waiting for Web Test Browser to be ready…") && chanClosed(bcGamma.closed)
 	})
 	if len(h.backend.openedBrowsers()) != browsersBefore {
-		t.Fatalf("opened a browser connection for non-browser sandbox Plain")
+		t.Fatalf("opened a browser connection for unready sandbox")
 	}
-	if h.vpWin.title != "Plain" {
-		t.Fatalf("Plain title = %q, want Plain", h.vpWin.title)
+	if h.vpWin.title != "Unready — Web Test Browser" {
+		t.Fatalf("Unready title = %q, want Unready — Web Test Browser", h.vpWin.title)
 	}
 
-	// Stopping Plain (which was running while followed) closes the Viewport window.
+	// Stopping Unready (which was running while followed) closes the Viewport window.
 	h.d.Apply(sandbox.Update{SandboxID: "s4", Status: &sandbox.Status{State: sandbox.StateStopped}})
-	h.settle("Viewport closed on Plain stop", func() bool { return h.d.viewport == nil })
+	h.settle("Viewport closed on Unready stop", func() bool { return h.d.viewport == nil })
 }
 
 // The Header browser button is dimmed with a reason when the daemon is not
@@ -289,28 +283,26 @@ func TestHeaderBrowserControlIsDimmedAndSaysWhy(t *testing.T) {
 		}
 	}
 
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h := newHarness(t, []sandbox.Config{cfg})
 	h.tt.Resize(1280, 900)
 	h.backend.browse(homeTab)
 	h.d.view("s1").running = cfg
 	h.runs("s1")
 
-	// 1. Daemon not ready.
+	// 1. Browser not ready.
 	if told := h.told(showBrowserLabel); !strings.Contains(told, "Web Test Browser is not ready yet") {
 		t.Errorf("not ready tooltip = %q", told)
 	}
 	h.click(showBrowserLabel)
 	h.settle("no Viewport when not ready", func() bool { return true })
 	if h.d.viewport != nil {
-		t.Fatal("opened Viewport while daemon was not ready")
+		t.Fatal("opened Viewport while browser was not ready")
 	}
 
 	// 2. Ready, but memory at 85%.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{
-		Daemons:     []sandbox.DaemonState{{Pack: browser.Name, Ready: true}},
+		Browser:     sandbox.BrowserState{Ready: true},
 		MemoryUsed:  85 << 20,
 		MemoryLimit: 100 << 20,
 	}})
@@ -326,7 +318,7 @@ func TestHeaderBrowserControlIsDimmedAndSaysWhy(t *testing.T) {
 
 	// 3. Memory drops below 85% -> opens cleanly.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{
-		Daemons:     []sandbox.DaemonState{{Pack: browser.Name, Ready: true}},
+		Browser:     sandbox.BrowserState{Ready: true},
 		MemoryUsed:  84 << 20,
 		MemoryLimit: 100 << 20,
 	}})
@@ -336,12 +328,12 @@ func TestHeaderBrowserControlIsDimmedAndSaysWhy(t *testing.T) {
 
 	// 4. Memory spikes to 95% while already showing s1 -> button stays enabled to focus window.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{
-		Daemons:     []sandbox.DaemonState{{Pack: browser.Name, Ready: true}},
+		Browser:     sandbox.BrowserState{Ready: true},
 		MemoryUsed:  95 << 20,
 		MemoryLimit: 100 << 20,
 	}})
 	h.settle("high memory applied", func() bool { return true })
-	if why := h.d.view("s1").cannotShowBrowser(browser); why != "" {
+	if why := h.d.view("s1").cannotShowBrowser(); why != "" {
 		t.Errorf("button disabled while already showing s1: %q", why)
 	}
 	prev := h.vpWin.focused
@@ -356,7 +348,7 @@ func TestHeaderBrowserControlIsDimmedAndSaysWhy(t *testing.T) {
 // auto-fronting, and a click on the frames fronts it without passing the click
 // into the page.
 func TestAViewportSaysThatItsBrowserTabIsBehind(t *testing.T) {
-	h, _, _ := browsing(t, 1280, 900, homeTab)
+	h, _ := browsing(t, 1280, 900, homeTab)
 	vw := h.showBrowser()
 	h.settle("the browser", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil })
 	stream := h.backend.opens()[0]
@@ -394,7 +386,7 @@ func TestAViewportSaysThatItsBrowserTabIsBehind(t *testing.T) {
 }
 
 func TestAnInactiveTabCanBeBroughtForwardBeforeItsFirstFrame(t *testing.T) {
-	h, _, _ := browsing(t, 1280, 900, homeTab)
+	h, _ := browsing(t, 1280, 900, homeTab)
 	h.backend.mu.Lock()
 	h.backend.ignoreFront = 1
 	h.backend.mu.Unlock()
@@ -415,7 +407,7 @@ func TestAnInactiveTabCanBeBroughtForwardBeforeItsFirstFrame(t *testing.T) {
 // OpenBrowser errors surface inside the Viewport window so it never stays stuck
 // on "Connecting to…", and Try Again recovers once OpenBrowser succeeds.
 func TestBrowserListingErrorShowsInViewportAndRecovers(t *testing.T) {
-	h, _, _ := browsing(t, 1280, 900, homeTab)
+	h, _ := browsing(t, 1280, 900, homeTab)
 	h.backend.mu.Lock()
 	h.backend.tabsErr = errors.New("browser port closed")
 	h.backend.mu.Unlock()
@@ -435,10 +427,8 @@ func TestBrowserListingErrorShowsInViewportAndRecovers(t *testing.T) {
 // Command-clicking a web link copies it without opening the Viewport window or
 // mutating the pane tree when the browser daemon is not ready or memory ≥ 85%.
 func TestOpenLinkFallsBackToClipboardWhenBrowserUnavailableOrMemoryFull(t *testing.T) {
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{cfg}, browser)
+	h := newHarness(t, []sandbox.Config{cfg})
 	h.tt.Resize(1280, 900)
 	h.backend.browse(homeTab)
 	v := h.d.view("s1")
@@ -446,17 +436,17 @@ func TestOpenLinkFallsBackToClipboardWhenBrowserUnavailableOrMemoryFull(t *testi
 	h.runs("s1")
 
 	const link = "https://example.com/sign-in"
-	// Browser daemon not ready yet: copy link, keep single pane, no Viewport window.
+	// Browser not ready yet: copy link, keep single pane, no Viewport window.
 	h.tt.SetClipboard("")
 	v.panes[0].session.openLink(link)
 	h.settle("frame after copy", func() bool { return true })
 	if len(v.panes) != 1 || h.d.viewport != nil || h.tt.Clipboard() != link || len(h.backend.linksOpened()) != 0 {
-		t.Fatalf("while daemon not ready: panes=%d vp=%v clip=%q links=%v", len(v.panes), h.d.viewport, h.tt.Clipboard(), h.backend.linksOpened())
+		t.Fatalf("while browser not ready: panes=%d vp=%v clip=%q links=%v", len(v.panes), h.d.viewport, h.tt.Clipboard(), h.backend.linksOpened())
 	}
 
 	// Browser ready, memory at 85%: copy link, keep single pane, no Viewport window.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{
-		Daemons:     []sandbox.DaemonState{{Pack: browser.Name, Ready: true}},
+		Browser:     sandbox.BrowserState{Ready: true},
 		MemoryUsed:  85 << 20,
 		MemoryLimit: 100 << 20,
 	}})
@@ -481,17 +471,14 @@ func TestViewportCloseRunsOffTheMainThreadAndClosesCanceledOpens(t *testing.T) {
 	var mu sync.Mutex
 	var openCount int
 
-	browser := browserPack(t)
 	cfg := gated("s1", "Research")
-	cfg.Packs = []string{browser.Name}
 	base := &fakeBackend{
-		packs:       []pack.Manifest{browser},
 		runtime:     Runtime{SharedFolderRoot: "/Users/Shared/zeolite/shared.noindex"},
 		browserTabs: []viewport.BrowserTab{homeTab},
 	}
 	b := &viewportHookBackend{
 		fakeBackend: base,
-		openViewport: func(id string, p pack.Manifest, tab string) (ViewportStream, error) {
+		openViewport: func(id, tab string) (ViewportStream, error) {
 			mu.Lock()
 			openCount++
 			n := openCount
@@ -547,7 +534,7 @@ func TestViewportCloseRunsOffTheMainThreadAndClosesCanceledOpens(t *testing.T) {
 	v := d.view("s1")
 	v.running = cfg
 	d.Apply(sandbox.Update{SandboxID: "s1", Status: &open})
-	d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Daemons: []sandbox.DaemonState{{Pack: browser.Name, Ready: true}}}})
+	d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Browser: sandbox.BrowserState{Ready: true}}})
 	drain()
 
 	// 1. Open Viewport whose stream.Close blocks; closeStream() returns immediately.
@@ -640,21 +627,21 @@ func (s *blockingCloseStream) Close() error {
 
 type viewportHookBackend struct {
 	*fakeBackend
-	openViewport func(string, pack.Manifest, string) (ViewportStream, error)
+	openViewport func(string, string) (ViewportStream, error)
 }
 
-func (b *viewportHookBackend) OpenViewport(id string, p pack.Manifest, tab string) (ViewportStream, error) {
+func (b *viewportHookBackend) OpenViewport(id, tab string) (ViewportStream, error) {
 	if b.openViewport != nil {
-		return b.openViewport(id, p, tab)
+		return b.openViewport(id, tab)
 	}
-	return b.fakeBackend.OpenViewport(id, p, tab)
+	return b.fakeBackend.OpenViewport(id, tab)
 }
 
 // Resizing the standalone Viewport window sends debounced stream.Resize calls
 // matching the frames box, and bursts of pointer moves coalesce in place while
 // staying strictly ordered around pointer presses and releases.
 func TestViewportResponsiveResizeAndPointerMoveCoalescing(t *testing.T) {
-	h, _, _ := browsing(t, 1280, 900, homeTab)
+	h, _ := browsing(t, 1280, 900, homeTab)
 	vw := h.showBrowser()
 	h.settle("initial frame and resize", func() bool {
 		opens := h.backend.opens()
@@ -718,7 +705,7 @@ func TestViewportFramePacingDistinguishesActiveAndInactiveWindow(t *testing.T) {
 		inactiveFrameInterval = prevInactive
 	})
 
-	h, _, _ := browsing(t, 1280, 900, homeTab)
+	h, _ := browsing(t, 1280, 900, homeTab)
 	vw := h.showBrowser()
 	h.settle("first frame", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil })
 	stream := h.backend.opens()[0]
@@ -758,19 +745,16 @@ func TestViewportFramePacingDistinguishesActiveAndInactiveWindow(t *testing.T) {
 // Switching the standalone Viewport window to another sandbox remounts the
 // body under a fresh key so Address Bar undo history never crosses sandboxes.
 func TestViewportAddressUndoDoesNotCrossSandboxes(t *testing.T) {
-	browser := browserPack(t)
 	s1 := gated("s1", "Alpha")
-	s1.Packs = []string{browser.Name}
 	s2 := gated("s2", "Beta")
-	s2.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{s1, s2}, browser)
+	h := newHarness(t, []sandbox.Config{s1, s2})
 	h.backend.browseFor("s1", homeTab)
 	h.backend.browseFor("s2", docsTab)
 	h.d.view("s1").running = s1
 	h.d.view("s2").running = s2
 	h.runs("s1", "s2")
-	h.ready("s1", browser)
-	h.ready("s2", browser)
+	h.ready("s1")
+	h.ready("s2")
 
 	vw := h.showBrowser()
 	h.settle("Alpha Address Bar loaded", func() bool {
@@ -797,7 +781,7 @@ func TestViewportAddressUndoDoesNotCrossSandboxes(t *testing.T) {
 // Destroying the running sandbox currently shown closes the Viewport window
 // and its connections.
 func TestDestroyRunningSandboxClosesViewportWindow(t *testing.T) {
-	h, _, _ := browsing(t, 1280, 900, homeTab)
+	h, _ := browsing(t, 1280, 900, homeTab)
 	vw := h.showBrowser()
 	h.settle("Viewport running", func() bool { return vw.bitmap.Peek() != nil })
 	bc := h.backend.openedBrowsers()[0]
@@ -836,7 +820,7 @@ func TestStopAndDestroyTransitionOutOfRunningWhileBackendStops(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h, v, _ := browsing(t, 1280, 900, homeTab)
+			h, v := browsing(t, 1280, 900, homeTab)
 			vw := h.showBrowser()
 			h.settle("Viewport running", func() bool { return vw.bitmap.Peek() != nil })
 			bc := h.backend.openedBrowsers()[0]

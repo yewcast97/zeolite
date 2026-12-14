@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/viewport"
 )
@@ -28,24 +27,14 @@ document.getElementById("i").addEventListener("compositionupdate", e => fetch("/
 </script>`
 
 func TestWebTestBrowserViewport(t *testing.T) {
-	catalog, err := pack.NewCatalog()
-	if err != nil {
-		t.Fatal(err)
-	}
-	enabled := catalog.Enabled(sandbox.Config{Packs: []string{"web-test-browser"}})
-	if len(enabled) != 1 {
-		t.Fatal("no web-test-browser pack")
-	}
-	browser := enabled[0]
 	cfg := lockedConfig("browser", "Browser")
-	cfg.Packs = []string{browser.Name}
-	start(t, cfg, []pack.Manifest{browser}, nil)
+	start(t, cfg, nil)
 
-	// The supervisor reports the pack's daemon ready once Chromium
-	// accepts connections on its debugging port.
+	// The supervisor reports the browser ready once Chromium accepts
+	// connections on its debugging port.
 	waitFor(t, 60*time.Second, "Chromium to be ready", func() bool {
 		w, _ := updates.workstationOf(cfg.ID)
-		return len(w.Daemons) == 1 && w.Daemons[0].Pack == browser.Name && w.Daemons[0].Ready
+		return w.Browser.Ready
 	})
 	// The workstation says how much memory it has in use, and how much it
 	// may have, which is what its Setup gives it: the browser's control is
@@ -59,7 +48,7 @@ func TestWebTestBrowserViewport(t *testing.T) {
 		t.Logf("with Chromium ready the workstation has %d MB in use of %d MB", w.MemoryUsed>>20, w.MemoryLimit>>20)
 	}
 	if out, _ := inSandbox(cfg.ID, `cat "$OPENCODE_CONFIG" ~/.claude.json ~/.codex/config.toml`); strings.Count(out, "browser") < 3 || strings.Count(out, "mcp-bridge") < 3 {
-		t.Errorf("the agents' MCP registries do not start the pack's server through the bridge:\n%s", out)
+		t.Errorf("the agents' MCP registries do not start the browser server through the bridge:\n%s", out)
 	}
 
 	// A page served in the sandbox, in place of the blank one.
@@ -94,9 +83,9 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
-		return orch.DialWorkstation(ctx, cfg.ID, browser.ViewportStream.Port)
+		return orch.DialWorkstation(ctx, cfg.ID, sandbox.BrowserPort)
 	}
-	bconn, err := viewport.OpenBrowser(ctx, dial, browser.ViewportStream.Port)
+	bconn, err := viewport.OpenBrowser(ctx, dial, sandbox.BrowserPort)
 	if err != nil {
 		t.Fatalf("opening persistent Browser connection: %v", err)
 	}
@@ -105,14 +94,14 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 	if err != nil || len(initTabs) != 1 || initTabs[0].Address != "http://127.0.0.1:8000/" {
 		t.Fatalf("initial NextTabs = %+v (%v)", initTabs, err)
 	}
-	stream, err := viewport.OpenCDP(ctx, dial, browser.ViewportStream.Port, "")
+	stream, err := viewport.OpenCDP(ctx, dial, sandbox.BrowserPort, "")
 	if err != nil {
 		t.Fatalf("opening the Viewport Stream: %v", err)
 	}
 	defer stream.Close()
 	// listed are the browser's Browser Tabs as it lists them now.
 	listed := func() ([]viewport.BrowserTab, error) {
-		return viewport.Tabs(ctx, dial, browser.ViewportStream.Port)
+		return viewport.Tabs(ctx, dial, sandbox.BrowserPort)
 	}
 
 	frame, err := stream.Next(ctx)
@@ -296,7 +285,7 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 			break
 		}
 	}
-	other, err := viewport.OpenCDP(ctx, dial, browser.ViewportStream.Port, third)
+	other, err := viewport.OpenCDP(ctx, dial, sandbox.BrowserPort, third)
 	if err != nil {
 		t.Fatalf("opening the Viewport Stream of the second Browser Tab: %v", err)
 	}
@@ -310,7 +299,7 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 	corner(other, "the second Browser Tab", func(r, g, b uint32) bool { return g > r && g > b })
 	// And back: in the single Chromium window, bringing the first tab to front
 	// shows the red page still.
-	back, err := viewport.OpenCDP(ctx, dial, browser.ViewportStream.Port, second)
+	back, err := viewport.OpenCDP(ctx, dial, sandbox.BrowserPort, second)
 	if err != nil {
 		t.Fatalf("opening the Viewport Stream of the first Browser Tab again: %v", err)
 	}
@@ -337,7 +326,7 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 		t.Fatal(err)
 	}
 	corner(back, "the first Browser Tab, sent to another page once the second was closed", func(r, g, b uint32) bool { return g > r && g > b })
-	if s, err := viewport.OpenCDP(ctx, dial, browser.ViewportStream.Port, "no-such-tab"); err == nil {
+	if s, err := viewport.OpenCDP(ctx, dial, sandbox.BrowserPort, "no-such-tab"); err == nil {
 		s.Close()
 		t.Error("a stream was opened on a Browser Tab the browser does not have")
 	}
@@ -361,21 +350,11 @@ document.getElementById("i").addEventListener("input", e => fetch("/typed/" + lo
 // Behind() == true and emits no frames (including when playwright-mcp opens a
 // new tab) until Front() brings it forward.
 func TestBackgroundTabsStandBehindAndDrawNothingUntilFronted(t *testing.T) {
-	catalog, err := pack.NewCatalog()
-	if err != nil {
-		t.Fatal(err)
-	}
-	enabled := catalog.Enabled(sandbox.Config{Packs: []string{"web-test-browser"}})
-	if len(enabled) != 1 {
-		t.Fatal("no web-test-browser pack")
-	}
-	browser := enabled[0]
 	cfg := lockedConfig("tabs", "Tabs")
-	cfg.Packs = []string{browser.Name}
-	start(t, cfg, []pack.Manifest{browser}, nil)
+	start(t, cfg, nil)
 	waitFor(t, 60*time.Second, "Chromium to be ready", func() bool {
 		w, _ := updates.workstationOf(cfg.ID)
-		return len(w.Daemons) == 1 && w.Daemons[0].Pack == browser.Name && w.Daemons[0].Ready
+		return w.Browser.Ready
 	})
 	script := `mkdir -p /workspace/site && cat > /workspace/site/index.html <<'PAGE'
 ` + movingPage + `
@@ -388,7 +367,7 @@ sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/`
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	port := browser.ViewportStream.Port
+	port := sandbox.BrowserPort
 	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
 		return orch.DialWorkstation(ctx, cfg.ID, port)
 	}

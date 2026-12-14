@@ -488,8 +488,7 @@ func TestSymlinkedRegistryResolutionIsConfinedToHome(t *testing.T) {
 func TestTheBridgeFindsItsServerByName(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "run", "config.json")
 	cfg := sandbox.SupervisorConfig{
-		MCPServers: []sandbox.MCPServer{{Name: "browser", Command: []string{"mcp-server-playwright", "--cdp-endpoint", "http://127.0.0.1:9222"}, Env: map[string]string{"DEBUG": "1"}}},
-		HostTools:  &sandbox.HostToolsNotice{GPU: true},
+		HostTools: &sandbox.HostToolsNotice{GPU: true},
 	}
 	if err := writeConfig(file, cfg); err != nil {
 		t.Fatal(err)
@@ -498,34 +497,37 @@ func TestTheBridgeFindsItsServerByName(t *testing.T) {
 		t.Errorf("what the supervisor was told is kept as %v (%v)", info, err)
 	}
 	read, err := readConfig(file)
-	if err != nil || len(read.MCPServers) != 1 || read.HostTools == nil || !read.HostTools.GPU {
+	if err != nil || read.HostTools == nil || !read.HostTools.GPU {
 		t.Fatalf("what the supervisor was told reads back as %+v (%v)", read, err)
 	}
-	command, env, err := bridged(read, testSelf, "browser")
-	if err != nil || strings.Join(command, " ") != "mcp-server-playwright --cdp-endpoint http://127.0.0.1:9222" || env["DEBUG"] != "1" {
-		t.Errorf("the pack's server is %q with %v (%v)", command, env, err)
+	command, err := bridged(read, testSelf, "browser")
+	if err != nil || strings.Join(command, " ") != "playwright-mcp --cdp-endpoint http://127.0.0.1:9222" {
+		t.Errorf("the browser server is %q (%v)", command, err)
 	}
-	command, env, err = bridged(read, testSelf, "macos")
-	if err != nil || strings.Join(command, " ") != testSelf+" host-tools" || len(env) != 0 {
-		t.Errorf("the Host Tools' server is %q with %v (%v)", command, env, err)
+	command, err = bridged(read, testSelf, "macos")
+	if err != nil || strings.Join(command, " ") != testSelf+" host-tools" {
+		t.Errorf("the Host Tools' server is %q (%v)", command, err)
 	}
-	// Every sandbox has the server by which an agent tells of its state.
-	if command, env, err := bridged(sandbox.SupervisorConfig{}, testSelf, "sandbox"); err != nil || strings.Join(command, " ") != testSelf+" state" || len(env) != 0 {
-		t.Errorf("the state server is %q with %v (%v)", command, env, err)
+	// Every sandbox has the state server and the Web Test Browser server.
+	if command, err := bridged(sandbox.SupervisorConfig{}, testSelf, "sandbox"); err != nil || strings.Join(command, " ") != testSelf+" state" {
+		t.Errorf("the state server is %q (%v)", command, err)
+	}
+	if command, err := bridged(sandbox.SupervisorConfig{}, testSelf, "browser"); err != nil || strings.Join(command, " ") != "playwright-mcp --cdp-endpoint http://127.0.0.1:9222" {
+		t.Errorf("the browser server without Host Tools is %q (%v)", command, err)
 	}
 	if got := strings.Join(serverNames(read), " "); got != "sandbox browser macos" {
 		t.Errorf("the sandbox's servers are %q", got)
 	}
-	if got := strings.Join(serverNames(sandbox.SupervisorConfig{}), " "); got != "sandbox" {
-		t.Errorf("a sandbox with no pack and no Host Tools has the servers %q", got)
+	if got := strings.Join(serverNames(sandbox.SupervisorConfig{}), " "); got != "sandbox browser" {
+		t.Errorf("a sandbox with no Host Tools has the servers %q", got)
 	}
 	for _, name := range []string{"", "nothing", "browser; id", "../browser"} {
-		if command, _, err := bridged(read, testSelf, name); err == nil {
+		if command, err := bridged(read, testSelf, name); err == nil {
 			t.Errorf("the bridge would start %q for %q", command, name)
 		}
 	}
 	// A sandbox that is given no Host Tools has no such server.
-	if command, _, err := bridged(sandbox.SupervisorConfig{}, testSelf, "macos"); err == nil {
+	if command, err := bridged(sandbox.SupervisorConfig{}, testSelf, "macos"); err == nil {
 		t.Errorf("with no Host Tools the bridge would start %q", command)
 	}
 	if _, err := readConfig(filepath.Join(t.TempDir(), "none.json")); err == nil {

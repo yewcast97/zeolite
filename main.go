@@ -21,7 +21,6 @@ import (
 	"zeolite/internal/dashboard"
 	"zeolite/internal/hosttool"
 	"zeolite/internal/orchestrator"
-	"zeolite/internal/pack"
 	"zeolite/internal/palette"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/sharedfolder"
@@ -281,14 +280,6 @@ func main() {
 	// are the palette's.
 	mygo.Theme.SetSource(mygo.ThemeDark)
 
-	catalog, err := pack.NewCatalog()
-	if err != nil {
-		log.Fatal(err)
-	}
-	for _, err := range catalog.LoadDir(filepath.Join(dirs.data, "packs")) {
-		log.Println("a Capability Pack was left out:", err)
-	}
-
 	// Until the window exists there is nowhere to send news.
 	var win atomic.Pointer[mygo.Window]
 	var board *dashboard.Dashboard
@@ -306,7 +297,7 @@ func main() {
 	// sleep.
 	stay := newAwake(func() func() { return mygo.Power.KeepAwake("A sandbox is running", false) })
 	go stay.run()
-	b := newBackend(dirs.data, dirs.sharedFolder, dirs.hostTool, orchestrator.InstanceForDir(dirs.data), catalog, func(u sandbox.Update) {
+	b := newBackend(dirs.data, dirs.sharedFolder, dirs.hostTool, orchestrator.InstanceForDir(dirs.data), func(u sandbox.Update) {
 		stay.note(u)
 		updates.push(u)
 	})

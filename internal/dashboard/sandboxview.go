@@ -4,7 +4,6 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -84,7 +83,7 @@ func newSandboxView(d *Dashboard, cfg sandbox.Config) *sandboxView {
 		status:    sandbox.Status{State: sandbox.StateStopped},
 		running:   cfg,
 		seenExits: map[string][]string{},
-		draft:     newDraft(cfg, d.backend.Packs()),
+		draft:     newDraft(cfg),
 		treeRev:   ui.NewSignal[uint64](0),
 	}
 }
@@ -175,17 +174,6 @@ func (v *sandboxView) see() bool {
 	return changed
 }
 
-// streamPack returns the sandbox's first enabled pack with a CDP Viewport
-// Stream, if any.
-func (v *sandboxView) streamPack() (pack.Manifest, bool) {
-	for _, m := range v.streamPacks() {
-		if m.ViewportStream.Type == pack.StreamCDP {
-			return m, true
-		}
-	}
-	return pack.Manifest{}, false
-}
-
 // closeLive ends what the sandbox's workstation was showing, as when it
 // stops: its Terminal Sessions with their Panes, and the standalone
 // Viewport window when it was running this sandbox's browser.
@@ -242,30 +230,14 @@ func (v *sandboxView) view() {
 					d.touch()
 				})
 			})
-			// The standalone Viewport control: one per running sandbox with a
-			// browser pack, in the Header.
-			ui.DynamicOn(func() string {
-				d.rev.Get()
-				if !running(v.status.State) {
-					return ""
-				}
-				if m, ok := v.streamPack(); ok {
-					return m.Name
-				}
-				return ""
-			}, func(packName string) {
-				if packName == "" {
-					return
-				}
-				m, ok := v.streamPack()
-				if !ok || m.Name != packName {
-					return
-				}
-				dimmableToggle("show-"+m.Name, glyphViewport, showLabel(m),
-					func() string { return showLabel(m) },
+			// The standalone Viewport control: one per running sandbox, in the
+			// Header.
+			ui.Show(func() bool { d.rev.Get(); return running(v.status.State) }, func() {
+				dimmableToggle("show-browser", glyphViewport, showBrowserLabel,
+					func() string { return showBrowserLabel },
 					func() string {
 						d.rev.Get()
-						return v.cannotShowBrowser(m)
+						return v.cannotShowBrowser()
 					},
 					func() bool {
 						d.rev.Get()

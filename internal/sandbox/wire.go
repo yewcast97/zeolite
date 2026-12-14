@@ -223,11 +223,9 @@ type CarrierReport struct {
 	Ack uint64 `json:"ack,omitempty"`
 }
 
-// SupervisorConfig tells a workstation's supervisor what to run. It
-// travels in the environment variable SupervisorConfigEnv.
+// SupervisorConfig tells a workstation's supervisor what the sandbox is
+// given. It travels in the environment variable SupervisorConfigEnv.
 type SupervisorConfig struct {
-	Daemons    []Daemon    `json:"daemons,omitempty"`
-	MCPServers []MCPServer `json:"mcpServers,omitempty"`
 	// HostTools says that the sandbox is given Host Tools: the
 	// supervisor then registers the server by which the agent runs them,
 	// whose tool says what their Wall was given.
@@ -249,20 +247,6 @@ type HostToolsNotice struct {
 // SupervisorConfigEnv names the variable that holds a SupervisorConfig.
 const SupervisorConfigEnv = "ZEOLITE_SUPERVISOR"
 
-// Daemon is a Capability Pack's DaemonProcess that runs in the sandbox.
-type Daemon struct {
-	Pack          string   `json:"pack"`
-	Command       []string `json:"command"`
-	ReadinessPort int      `json:"readinessPort"`
-}
-
-// MCPServer is a Capability Pack's MCPBridge.
-type MCPServer struct {
-	Name    string            `json:"name"`
-	Command []string          `json:"command"`
-	Env     map[string]string `json:"env,omitempty"`
-}
-
 // SupervisorReport is a line a supervisor writes: exactly one field is set.
 type SupervisorReport struct {
 	Status  *WorkstationStatus `json:"status,omitempty"`
@@ -273,8 +257,8 @@ type SupervisorReport struct {
 type WorkstationStatus struct {
 	// Clock is the time as programs in the sandbox see it: this Mac's,
 	// in RFC 3339 with the timezone of the sandbox's Clock Policy.
-	Clock   string        `json:"clock"`
-	Daemons []DaemonState `json:"daemons,omitempty"`
+	Clock   string       `json:"clock"`
+	Browser BrowserState `json:"browser"`
 	// Sessions are the Terminal Sessions that have a process left, each
 	// with the agent that runs in it, if one does.
 	Sessions []SessionState `json:"sessions,omitempty"`
@@ -299,15 +283,16 @@ type SessionState struct {
 	Agent string `json:"agent,omitempty"`
 }
 
-// DaemonState is whether a pack's daemon is up.
-type DaemonState struct {
-	Pack  string `json:"pack"`
-	Ready bool   `json:"ready"`
+// BrowserState is whether the workstation's Web Test Browser accepts
+// connections on BrowserPort, or why it does not.
+type BrowserState struct {
+	Ready bool `json:"ready"`
 	// Error is why it is not, when the supervisor knows.
 	Error string `json:"error,omitempty"`
 }
 
-// MCPCall is one JSON-RPC message that crossed an MCP bridge.
+// MCPCall is one JSON-RPC message that crossed an MCP bridge (sandbox,
+// browser, or macos).
 type MCPCall struct {
 	Time   time.Time `json:"time"`
 	Server string    `json:"server"`

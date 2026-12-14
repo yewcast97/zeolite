@@ -322,7 +322,6 @@ func copyConfig(cfg sandbox.Config) sandbox.Config {
 	cfg.Gate.ProbeURLs = slices.Clone(cfg.Gate.ProbeURLs)
 	cfg.HostConditions = slices.Clone(cfg.HostConditions)
 	cfg.HostTools.Applications = slices.Clone(cfg.HostTools.Applications)
-	cfg.Packs = slices.Clone(cfg.Packs)
 	return cfg
 }
 

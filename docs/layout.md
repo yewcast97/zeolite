@@ -4,7 +4,6 @@
 main.go, backend.go     the app: wires the pieces behind the dashboard's Backend
 acpbridge.go            the same executable as a sandbox's ACP Bridge, when an ACP client starts it as one
 internal/sandbox/       core types: a sandbox's config, its validation, its status, what the containers report
-internal/pack/          Capability Pack manifests and the Pack Catalog; builtin/*.yaml
 internal/orchestrator/  everything that talks to Docker
 internal/sandboximage/  the images' build contexts, with the Linux binaries embedded
 internal/hostwatch/     the Host Watchdog: evaluates Host Conditions on the Mac, and reads this Mac's physical exit addresses
@@ -23,7 +22,7 @@ internal/chargrid/      characters drawn into an image, each in a cell of a grid
 internal/dashboard/     the window: MyGo native UI views and their state
 cmd/gatekeeper/         runs in the gatekeeper container: the ruleset, the probe, the lease
 cmd/tun/                in the gatekeeper's image: makes a sandbox's TUN device and moves its packets
-cmd/supervisor/         PID 1 of the workstation; also the MCP servers `macos` and `sandbox`, their bridge, the workstation's end of the sandbox's Link, and what starts an agent for the sandbox's ACP Bridge
+cmd/supervisor/         PID 1 of the workstation: starts the Web Test Browser, serves the MCP servers `macos` and `sandbox`, bridges `sandbox`/`browser`/`macos`, holds the workstation's end of the sandbox's Link, and starts an agent for the sandbox's ACP Bridge
 cmd/carrier/            runs on the Mac, one for a sandbox: carries its traffic on sockets bound to an interface; with the Carrier Wall
 cmd/appicon/            draws resources/icon.png: a zeolite's cage in ASCII art, in the palette's colors
 cmd/masthead/           draws docs/masthead.gif, the README's Masthead: the cage turning, and the app's name in italic letters made of characters that tremble
@@ -40,4 +39,4 @@ The terminal is MyGo's terminal plugin, which loads Ghostty's `libghostty-vt`. `
 
 Each sandbox has a **Home**, a Docker volume in the VM named `zeolite-<id>-home`, which its workstation mounts at `/workspace`. Destroy deletes it, and nothing else does: `colima delete --data` deletes every Home with the VM's disk, and `docker volume ls --filter label=zeolite.sandbox` on the profile's socket lists Homes (a Home whose sandbox was lost among them) together with any running workstation's unnamed `/tmp` volume.
 
-The app keeps its data in `~/Library/Application Support/zeolite/`: `sandboxes.json` (readable only by you), your own packs in `packs/*.yaml`, and the Carrier's program, which the app writes at launch: `bin/carrier`. The directory itself is yours alone. What agents keep in a Shared Folder lives elsewhere, in `/Users/Shared/zeolite/shared.noindex/`, and beside it, in `/Users/Shared/zeolite/hosttool.noindex/`, what their [Host Tools](host-tools.md) keep, and in its `gpu/` the GPU Shim with the Shell Startup File and the Homebrew Wrappers.
+The app keeps its data in `~/Library/Application Support/zeolite/`: `sandboxes.json` (readable only by you), and the Carrier's program, which the app writes at launch: `bin/carrier`. The directory itself is yours alone. What agents keep in a Shared Folder lives elsewhere, in `/Users/Shared/zeolite/shared.noindex/`, and beside it, in `/Users/Shared/zeolite/hosttool.noindex/`, what their [Host Tools](host-tools.md) keep, and in its `gpu/` the GPU Shim with the Shell Startup File and the Homebrew Wrappers.

@@ -219,7 +219,7 @@ func (o *Orchestrator) RemoveOrphans(ctx context.Context) error {
 // as the Backstop's helper, with more than they have.
 //
 // A workstation's image is built in the namespace of the sandbox it is
-// built for: its steps are a Capability Pack's, and whoever wrote the
+// built for: its steps are the workstation's, and whoever wrote the
 // packages it installs. Docker runs build-step containers with its
 // default capabilities (unlike the workstation itself, which runs with
 // none), while their network is still the sandbox's namespace alone:

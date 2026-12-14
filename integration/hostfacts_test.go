@@ -202,7 +202,7 @@ func foreignAddresses(text string, own netip.Prefix) []string {
 
 func TestSandboxHoldsNoHostFacts(t *testing.T) {
 	cfg := lockedConfig("host-facts", "Host facts")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 
 	// The one address that is the sandbox's own.

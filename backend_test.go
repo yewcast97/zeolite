@@ -14,7 +14,6 @@ import (
 
 	"zeolite/internal/hosttool"
 	"zeolite/internal/orchestrator"
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -76,7 +75,7 @@ func (f *fakeOrchestrator) SetSuspended(suspended bool) {
 
 func (f *fakeOrchestrator) BeatNow() {}
 
-func (f *fakeOrchestrator) Start(ctx context.Context, cfg sandbox.Config, _ []pack.Manifest, opts orchestrator.StartOptions) error {
+func (f *fakeOrchestrator) Start(ctx context.Context, cfg sandbox.Config, opts orchestrator.StartOptions) error {
 	f.mu.Lock()
 	f.startCalls++
 	hook := f.startHook
@@ -137,12 +136,8 @@ func (f *fakeOrchestrator) DialWorkstation(context.Context, string, int) (io.Rea
 
 func newTestBackend(t *testing.T, tell func(sandbox.Update)) *backend {
 	t.Helper()
-	catalog, err := pack.NewCatalog()
-	if err != nil {
-		t.Fatal(err)
-	}
 	root := filepath.Join(t.TempDir(), "zeolite", "shared.noindex")
-	return newBackend(t.TempDir(), root, t.TempDir(), "testinstance", catalog, tell)
+	return newBackend(t.TempDir(), root, t.TempDir(), "testinstance", tell)
 }
 
 // A raised hand over a sandbox's Link is accepted only for a Terminal
@@ -449,7 +444,7 @@ func TestBackendReturnsTrueNilInterfacesOnError(t *testing.T) {
 		t.Errorf("OpenTerminalSession returned non-nil interface %T on error", conn)
 	}
 
-	br, err := b.OpenBrowser("s0a1b2c3d4e", pack.Manifest{ViewportStream: pack.ViewportStream{Port: 9222}})
+	br, err := b.OpenBrowser("s0a1b2c3d4e")
 	if err == nil {
 		t.Fatal("OpenBrowser unexpectedly succeeded")
 	}
@@ -457,7 +452,7 @@ func TestBackendReturnsTrueNilInterfacesOnError(t *testing.T) {
 		t.Errorf("OpenBrowser returned non-nil interface %T on error", br)
 	}
 
-	vp, err := b.OpenViewport("s0a1b2c3d4e", pack.Manifest{ViewportStream: pack.ViewportStream{Port: 9222}}, "")
+	vp, err := b.OpenViewport("s0a1b2c3d4e", "")
 	if err == nil {
 		t.Fatal("OpenViewport unexpectedly succeeded")
 	}

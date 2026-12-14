@@ -12,7 +12,6 @@ import (
 
 	"zeolite/internal/hostwatch"
 	"zeolite/internal/orchestrator"
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -73,8 +72,8 @@ func TestAStandInAddressAnswersByTheTunnelThatHandsItOut(t *testing.T) {
 	unsaid := newConfig("standin-tunnel-unsaid", "By a tunnel, nothing said")
 	unsaid.AllowedInterfaces = []sandbox.AllowedInterface{{Name: tunnel, AnyExitAddress: true}}
 	began := time.Now()
-	start(t, said, nil, nil)
-	start(t, unsaid, nil, nil)
+	start(t, said, nil)
+	start(t, unsaid, nil)
 
 	status := waitState(t, said.ID, sandbox.StateGateOpen, 40*time.Second)
 	if _, err := sandbox.ParsePublicIPv4(status.ExitAddress); err != nil {
@@ -133,17 +132,16 @@ func TestAnImageIsBuiltByAPortBesideATunnelThatAnswersWithStandInAddresses(t *te
 	cfg := newConfig("build-beside-tunnel", "Built by a port, beside a tunnel")
 	cfg.Gate.Resolver = physicalResolver()
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: port, AnyExitAddress: true}}
-	m, nonce := newPack("test-built-beside-a-tunnel", strings.Join([]string{
+	ensureWorkstationBaseCached(t)
+	img, nonce := newTestWorkstationImage(t, "test-built-beside-a-tunnel", strings.Join([]string{
 		"mkdir /built && echo $nonce > /built/nonce",
 		"for i in 1 2 3 4 5; do addr=$(getent ahostsv4 " + standInName + " | head -1 | cut -d' ' -f1); [ -n \"$addr\" ] && break; sleep 2; done; echo \"$addr\" > /built/address",
 		"{ curl -4 -s --retry 4 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' --max-time 30 http://" + standInName + "/debian/dists/bookworm/InRelease > /built/http; true; }",
 	}, " && "))
-	cfg.Packs = []string{m.Name}
-	tag := workstationImage(t, []pack.Manifest{m})
+	tag := img.Tag
 	t.Cleanup(func() { docker("rmi", "--no-prune", tag) })
-	ensureWorkstationBaseCached(t)
 	freshHome(t, cfg.ID)
-	startUnbuilt(t, cfg, []pack.Manifest{m}, orchestrator.StartOptions{})
+	startUnbuilt(t, cfg, orchestrator.StartOptions{WorkstationImage: &img})
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 40*time.Second)
 
 	read := func(file string) string {

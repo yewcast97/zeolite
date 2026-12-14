@@ -63,7 +63,7 @@ func TestGateExpectsAnyExitAddressButPhysical(t *testing.T) {
 	iface := cfg.AllowedInterfaces[0].Name
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: iface, AnyExitAddressButPhysical: true, StandInAddresses: way.standIns}}
 	cfg.Gate.ProbeURLs = []string{way.probeURL}
-	startWith(t, cfg, nil, orchestrator.StartOptions{PhysicalExits: physical.ask})
+	startWith(t, cfg, orchestrator.StartOptions{PhysicalExits: physical.ask})
 	capture := captureTUN(t, cfg.ID)
 
 	// Not known: locked for it, whatever the probe is answered, and
@@ -172,7 +172,7 @@ func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
 	iface := cfg.AllowedInterfaces[0].Name
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: iface, PhysicalExitAddress: true, StandInAddresses: way.standIns}}
 	cfg.Gate.ProbeURLs = []string{way.probeURL}
-	startWith(t, cfg, nil, orchestrator.StartOptions{PhysicalExits: physical.ask})
+	startWith(t, cfg, orchestrator.StartOptions{PhysicalExits: physical.ask})
 	capture := captureTUN(t, cfg.ID)
 
 	// Not known: locked for it, whatever the probe is answered, and
@@ -254,7 +254,7 @@ func TestASandboxAtThisMacsPhysicalExitAddressOpens(t *testing.T) {
 	watchdog := hostwatch.New()
 	watchdog.OnPhysicalExitChange(orch.BeatNow)
 	gate := cfg.Gate
-	startWith(t, cfg, nil, orchestrator.StartOptions{
+	startWith(t, cfg, orchestrator.StartOptions{
 		PhysicalExits: func(beside string) ([]string, bool) { return watchdog.PhysicalExitAddresses(beside, gate) },
 	})
 	noteLocks(t, cfg.ID)
@@ -282,7 +282,7 @@ func TestASandboxAtThisMacsPhysicalExitAddressOpens(t *testing.T) {
 func TestAGateThatListsItsAddressesAsksForNoPhysicalExitAddress(t *testing.T) {
 	physical := &physicalExits{}
 	cfg := openConfig(t, "gate-listed")
-	startWith(t, cfg, nil, orchestrator.StartOptions{PhysicalExits: physical.ask})
+	startWith(t, cfg, orchestrator.StartOptions{PhysicalExits: physical.ask})
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
 	time.Sleep(2 * sandbox.HeartbeatInterval)
 	physical.mu.Lock()

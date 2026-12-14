@@ -3,26 +3,50 @@
 package integration
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"zeolite/internal/orchestrator"
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
+	"zeolite/internal/sandboximage"
 )
 
-// newPack is a Capability Pack whose one build step is new with each
-// run of the tests: no image of it is there, and its step is not one
-// Docker has kept. The step is given the nonce it writes as $nonce.
-func newPack(name, step string) (m pack.Manifest, nonce string) {
+// newTestWorkstationImage builds an uncached workstation image on top of
+// the base workstation image whose one build step is new with each run
+// of the tests: no image of it is there, and its step is not one Docker
+// has kept. The step is given the nonce it writes as $nonce.
+func newTestWorkstationImage(t *testing.T, name, step string) (img sandboximage.Image, nonce string) {
+	t.Helper()
 	nonce = strconv.FormatInt(time.Now().UnixNano(), 36)
-	return pack.Manifest{
-		Name:         name,
-		Title:        name,
-		RuntimeLayer: pack.RuntimeLayer{Run: []string{"nonce=" + nonce + "; " + step}},
+	base := workstationImage(t)
+	var runBuf bytes.Buffer
+	enc := json.NewEncoder(&runBuf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode([]string{"/bin/sh", "-c", "nonce=" + nonce + "; " + step}); err != nil {
+		t.Fatal(err)
+	}
+	dockerfile := fmt.Sprintf("FROM %s\nUSER 0:0\nRUN %sUSER %s\n", base, runBuf.String(), sandboximage.WorkstationUser)
+	var ctxBuf bytes.Buffer
+	tw := tar.NewWriter(&ctxBuf)
+	if err := tw.WriteHeader(&tar.Header{Name: "Dockerfile", Mode: 0o644, Size: int64(len(dockerfile))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte(dockerfile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return sandboximage.Image{
+		Tag:     fmt.Sprintf("zeolite-workstation:%s-%s", name, nonce),
+		Context: ctxBuf.Bytes(),
 	}, nonce
 }
 
@@ -33,8 +57,10 @@ func newPack(name, step string) (m pack.Manifest, nonce string) {
 // refuses the sandbox it refuses them, at once.
 func TestAWorkstationsImageIsBuiltInItsSandboxsNamespace(t *testing.T) {
 	cfg := openConfig(t, "build-ns")
+	cfg.Gate.Hold = true
 	macAddr := macAddressFromVM(t)
-	m, nonce := newPack("test-built-in-namespace", strings.Join([]string{
+	ensureWorkstationBaseCached(t)
+	img, nonce := newTestWorkstationImage(t, "test-built-in-namespace", strings.Join([]string{
 		"mkdir /built && echo $nonce > /built/nonce",
 		"ls /sys/class/net | sort | tr '\\n' ' ' > /built/devices",
 		"grep -v '^#' /etc/resolv.conf | tr '\\n' ';' > /built/resolver",
@@ -43,16 +69,14 @@ func TestAWorkstationsImageIsBuiltInItsSandboxsNamespace(t *testing.T) {
 		// What a step holds that a workstation does not: its capabilities.
 		"grep CapEff /proc/self/status > /built/capabilities",
 	}, " && "))
-	cfg.Packs = []string{m.Name}
-	tag := workstationImage(t, []pack.Manifest{m})
+	tag := img.Tag
 	if _, code := docker("image", "inspect", tag); code == 0 {
 		t.Fatalf("the image %s is there before its sandbox built it", tag)
 	}
 	// Registered before the sandbox's stop, so that it runs after it.
 	t.Cleanup(func() { docker("rmi", "--no-prune", tag) })
-	ensureWorkstationBaseCached(t)
 	freshHome(t, cfg.ID)
-	startUnbuilt(t, cfg, []pack.Manifest{m}, orchestrator.StartOptions{})
+	startUnbuilt(t, cfg, orchestrator.StartOptions{WorkstationImage: &img})
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
 
 	read := func(file string) string {
@@ -83,16 +107,15 @@ func TestAWorkstationsImageIsBuiltInItsSandboxsNamespace(t *testing.T) {
 // sandbox whose gate does not open builds none, and says why.
 func TestASandboxWhoseGateStaysLockedBuildsNoImage(t *testing.T) {
 	cfg := lockedConfig("build-locked", "Locked, with no image")
-	m, _ := newPack("test-built-behind-a-locked-gate", "echo $nonce > /built-nonce")
-	cfg.Packs = []string{m.Name}
-	tag := workstationImage(t, []pack.Manifest{m})
+	img, _ := newTestWorkstationImage(t, "test-built-behind-a-locked-gate", "echo $nonce > /built-nonce")
+	tag := img.Tag
 	t.Cleanup(func() { docker("rmi", "--no-prune", tag) })
 	freshHome(t, cfg.ID)
 	t.Cleanup(func() { orch.Stop(context.Background(), cfg.ID) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	err := orch.Start(ctx, cfg, []pack.Manifest{m}, orchestrator.StartOptions{Carry: carry(t, cfg.ID)})
+	err := orch.Start(ctx, cfg, orchestrator.StartOptions{Carry: carry(t, cfg.ID), WorkstationImage: &img})
 	if err == nil {
 		t.Fatal("a sandbox whose gate stays locked started with an image that was not there: it was built by no way out of the sandbox's")
 	}
@@ -114,11 +137,10 @@ func TestASandboxWhoseGateStaysLockedBuildsNoImage(t *testing.T) {
 // container and no image is left of it.
 func TestABuildEndsWithItsSandbox(t *testing.T) {
 	cfg := openConfig(t, "build-stopped")
-	m, nonce := newPack("test-build-stopped", "sleep 300")
-	cfg.Packs = []string{m.Name}
-	tag := workstationImage(t, []pack.Manifest{m})
-	t.Cleanup(func() { docker("rmi", "--no-prune", tag) })
 	ensureWorkstationBaseCached(t)
+	img, nonce := newTestWorkstationImage(t, "test-build-stopped", "sleep 300")
+	tag := img.Tag
+	t.Cleanup(func() { docker("rmi", "--no-prune", tag) })
 	freshHome(t, cfg.ID)
 	t.Cleanup(func() { orch.Stop(context.Background(), cfg.ID) })
 	containers := func() map[string]bool {
@@ -135,7 +157,7 @@ func TestABuildEndsWithItsSandbox(t *testing.T) {
 	defer cancel()
 	started := make(chan error, 1)
 	go func() {
-		started <- orch.Start(ctx, cfg, []pack.Manifest{m}, orchestrator.StartOptions{Carry: carry(t, cfg.ID)})
+		started <- orch.Start(ctx, cfg, orchestrator.StartOptions{Carry: carry(t, cfg.ID), WorkstationImage: &img})
 	}()
 	// The step runs: a container of the build's, which Docker made.
 	waitFor(t, 4*time.Minute, "the build's step to run", func() bool {

@@ -3,7 +3,7 @@ package dashboard
 import (
 	"time"
 
-	"zeolite/internal/pack"
+	"zeolite/internal/sandbox"
 )
 
 // ViewportWindow is the app's single standalone window showing a sandbox's
@@ -21,8 +21,6 @@ type viewportSnapshot struct {
 	sandboxID   string
 	sandboxName string
 	isRunning   bool
-	hasPack     bool
-	pack        pack.Manifest
 	ready       bool
 }
 
@@ -30,22 +28,14 @@ func (a viewportSnapshot) same(b viewportSnapshot) bool {
 	return a.sandboxID == b.sandboxID &&
 		a.sandboxName == b.sandboxName &&
 		a.isRunning == b.isRunning &&
-		a.hasPack == b.hasPack &&
-		a.pack.Name == b.pack.Name &&
-		a.pack.Title == b.pack.Title &&
-		a.pack.ViewportStream == b.pack.ViewportStream &&
 		a.ready == b.ready
 }
 
-func viewportTitle(sandboxName, packTitle string) string {
-	switch {
-	case sandboxName != "" && packTitle != "":
-		return sandboxName + " — " + packTitle
-	case sandboxName != "":
-		return sandboxName
-	default:
-		return "Viewport"
+func viewportTitle(sandboxName string) string {
+	if sandboxName != "" {
+		return sandboxName + " — " + sandbox.BrowserTitle
 	}
+	return "Viewport"
 }
 
 func (d *Dashboard) viewportSnapshot(id string) (viewportSnapshot, bool) {
@@ -59,11 +49,7 @@ func (d *Dashboard) viewportSnapshot(id string) (viewportSnapshot, bool) {
 	}
 	if v := d.views[id]; v != nil {
 		snap.isRunning = running(v.status.State)
-		if m, ok := v.streamPack(); ok {
-			snap.hasPack = true
-			snap.pack = m
-			snap.ready = snap.isRunning && v.daemonReady(m.Name)
-		}
+		snap.ready = snap.isRunning && v.browserReady()
 	}
 	return snap, true
 }
@@ -80,10 +66,6 @@ func (d *Dashboard) viewportShowing(sandboxID string) bool {
 func (d *Dashboard) openViewport(sandboxID, initialLink string) {
 	v := d.views[sandboxID]
 	if v == nil || !running(v.status.State) {
-		return
-	}
-	m, ok := v.streamPack()
-	if !ok {
 		return
 	}
 	if vw := d.viewport; vw != nil {
@@ -104,7 +86,7 @@ func (d *Dashboard) openViewport(sandboxID, initialLink string) {
 		d.touch()
 		return
 	}
-	if v.cannotShowBrowser(m) != "" || d.openViewportWindow == nil {
+	if v.cannotShowBrowser() != "" || d.openViewportWindow == nil {
 		return
 	}
 	snap, exists := d.viewportSnapshot(sandboxID)
@@ -200,20 +182,21 @@ func nearlyFull(used, limit uint64) bool {
 	return limit > 0 && used >= threshold
 }
 
-// showLabel is what the Header control that opens a pack's browser is called.
-func showLabel(m pack.Manifest) string { return "Show " + m.Title }
+// showBrowserLabel is what the Header control that opens the Web Test
+// Browser is called.
+const showBrowserLabel = "Show " + sandbox.BrowserTitle
 
-// cannotShowBrowser says why the Header control cannot open a pack's browser
-// now, in the app's own words: empty where it can. When the standalone
-// Viewport window already shows this sandbox, the control stays enabled to
-// focus it.
-func (v *sandboxView) cannotShowBrowser(m pack.Manifest) string {
+// cannotShowBrowser says why the Header control cannot open the Web Test
+// Browser now, in the app's own words: empty where it can. When the
+// standalone Viewport window already shows this sandbox, the control
+// stays enabled to focus it.
+func (v *sandboxView) cannotShowBrowser() string {
 	if v.d.viewportShowing(v.id) {
 		return ""
 	}
 	switch {
-	case !v.daemonReady(m.Name):
-		return m.Title + " is not ready yet"
+	case !v.browserReady():
+		return sandbox.BrowserTitle + " is not ready yet"
 	case v.memoryIsNearlyFull():
 		return memoryIsFull
 	}

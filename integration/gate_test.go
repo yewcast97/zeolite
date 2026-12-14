@@ -197,7 +197,7 @@ func expectCut(t *testing.T, done <-chan time.Time, since time.Time, within time
 // sandbox's only packets are its probe's.
 func TestGateStaysLockedWhileItsProbeIsUnanswered(t *testing.T) {
 	cfg := lockedConfig("gate-silent", "Silent")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	capture := captureTUN(t, cfg.ID)
 	waitLockedFor(t, cfg.ID, sandbox.LockProbeUnanswered, 20*time.Second)
 
@@ -256,7 +256,7 @@ func TestGateLockedOnMismatch(t *testing.T) {
 	exit := openExitAddress(t)
 	cfg := openConfig(t, "gate-mismatch")
 	cfg.AllowedInterfaces[0].ExpectedExitAddresses = []string{elsewhere}
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	capture := captureTUN(t, cfg.ID)
 
 	waitLockedFor(t, cfg.ID, sandbox.LockExitAddressMismatch, 30*time.Second)
@@ -295,7 +295,7 @@ func TestGateOpensOnTheExitAddress(t *testing.T) {
 	cfg := openConfig(t, "gate-open")
 	cfg.HostConditions = []sandbox.HostCondition{{Kind: sandbox.WiFiSSID, Value: "Office"}}
 	port, connections := macListener(t)
-	start(t, cfg, nil, conditionsMet)
+	start(t, cfg, conditionsMet)
 	capture := captureTUN(t, cfg.ID)
 
 	status := waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
@@ -418,7 +418,7 @@ func TestTimezoneFollowsTheExitAddress(t *testing.T) {
 	cfg := openConfig(t, "gate-timezone")
 	cfg.Clock.Timezone = sandbox.TimezoneAuto
 	cfg.Clock.TimezoneProbeURL = publicTimezoneURL
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
 
 	tz, _ := inSandbox(cfg.ID, "echo $TZ")
@@ -434,7 +434,7 @@ func TestTimezoneFollowsTheExitAddress(t *testing.T) {
 // sandbox's packets stop, and the sandbox ends.
 func TestGatekeeperKilledMidDownload(t *testing.T) {
 	cfg := openConfig(t, "gate-killed")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	capture := captureTUN(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
 
@@ -476,7 +476,7 @@ func TestGatekeeperKilledMidDownload(t *testing.T) {
 // packets, and not the lack of anyone to move them.
 func TestLeaseExpiresWithTheGatekeeperFrozen(t *testing.T) {
 	cfg := openConfig(t, "gate-frozen")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	capture := captureTUN(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
 
@@ -523,7 +523,7 @@ func carrierConnections(t *testing.T) string {
 // as a lease lasts, lets go of what it held for the sandbox.
 func TestNothingLeavesWithTheGatekeepersContainerPaused(t *testing.T) {
 	cfg := openConfig(t, "gate-paused")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
 
 	_, server := download(t, cfg.ID)
@@ -549,7 +549,7 @@ func TestTheCarrierHoldsNothingAfterALock(t *testing.T) {
 	holds := true
 	cfg := openConfig(t, "gate-let-go")
 	cfg.HostConditions = []sandbox.HostCondition{{Kind: sandbox.WiFiSSID, Value: "Office"}}
-	start(t, cfg, nil, func() bool {
+	start(t, cfg, func() bool {
 		select {
 		case holds = <-met:
 		default:
@@ -577,7 +577,7 @@ func TestTheCarrierHoldsNothingAfterALock(t *testing.T) {
 func TestNoInterfaceLocksTheGate(t *testing.T) {
 	cfg := newConfig("gate-no-interface", "No Interface")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: "nosuch0", AnyExitAddress: true}, {Name: "nosuch1", ExpectedExitAddresses: []string{elsewhere}}}
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	capture := captureTUN(t, cfg.ID)
 	waitLockedFor(t, cfg.ID, sandbox.LockNoInterface, 20*time.Second)
 	if tel := updates.gateOf(cfg.ID); tel.Interface != "" || tel.Open {
@@ -601,7 +601,7 @@ func TestNoInterfaceLocksTheGate(t *testing.T) {
 func TestTheEndOfTunOrTheCarrierEndsThatSandboxAlone(t *testing.T) {
 	a, b, c := lockedConfig("carried-a", "Carried A"), lockedConfig("carried-b", "Carried B"), lockedConfig("carried-c", "Carried C")
 	for _, cfg := range []sandbox.Config{a, b, c} {
-		start(t, cfg, nil, nil)
+		start(t, cfg, nil)
 		waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	}
 	// tun is killed in the first: its device goes, and the sandbox ends.
@@ -675,7 +675,7 @@ func TestTheProbeSourcePortsAreTheProbes(t *testing.T) {
 			targets = append(targets, a.String())
 		}
 	}
-	start(t, openConfig(t, id), nil, nil)
+	start(t, openConfig(t, id), nil)
 	waitState(t, id, sandbox.StateGateOpen, 30*time.Second)
 	from := func(port int, where string) string {
 		out, _ := inSandbox(id, "python3 -c "+sandbox.ShellQuote(fromPortScript)+" "+itoa(port)+" "+where)
@@ -816,7 +816,7 @@ func TestDNSAllowlistAndNonResolverBlocking(t *testing.T) {
 	if cfg.Gate.Resolver == other {
 		other = "1.1.1.1"
 	}
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	capture := captureTUN(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)
 

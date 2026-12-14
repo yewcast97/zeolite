@@ -1,6 +1,5 @@
 // Package sandboximage assembles what Docker needs to build a sandbox's
-// two images: the gatekeeper's, and the workstation's with the layers of
-// the Capability Packs a sandbox enables.
+// two images: the gatekeeper's, and the workstation's.
 //
 // The Linux binaries that run in those images are built from cmd/ by
 // `go generate` and embedded here, so the app carries them.
@@ -20,12 +19,8 @@ import (
 	"embed"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"sort"
-	"strings"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -61,10 +56,11 @@ COPY tun ` + TunPath + `
 ENTRYPOINT ["` + GatekeeperPath + `", "run"]
 `
 
-// The workstation: Node.js and Python for the agent's own work, and what
-// every sandbox needs whatever its packs: the timezones' data for the
-// Clock Policy, socat for the Viewport Stream's connection, and the
-// supervisor.
+// The workstation: Node.js and Python for the agent's own work, the
+// built-in Web Test Browser (Chromium, Latin and CJK fonts, and
+// @playwright/mcp), and what every sandbox needs: the timezones' data
+// for the Clock Policy, socat for the Viewport Stream's connection, and
+// the supervisor.
 //
 // A workstation's user is not root and its root is read-only: what a
 // package of Debian's holds and the image lacks, nothing installs while
@@ -74,6 +70,21 @@ ENTRYPOINT ["` + GatekeeperPath + `", "run"]
 // workstation's architecture; the ssh client, by which git reaches a
 // remote that is named for it; and unzip and xz, which installers and
 // archives ask for.
+//
+// The workstation's root is read-only, so what its user installs goes
+// under the home: npm's global packages are sent there only after
+// @playwright/mcp is installed globally into /usr/local.
+//
+// The supervisor and profile are copied after the apt and npm layers so
+// that rebuilding the supervisor does not invalidate those cached layers.
+//
+// The home is the sandbox's Home, a volume mounted at /workspace. Docker
+// gives an empty volume the owner and the mode of the image's folder it
+// is mounted over, and copies what that folder holds into it: so the
+// last step as root leaves /workspace empty and the agent's.
+//
+// /tmp is a volume too, made with each workstation: the same step
+// leaves the image's empty, and anyone's to write as /tmp is.
 const workstationDockerfile = `FROM node:22-bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -82,24 +93,11 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && userdel --remove node \
  && useradd --uid ` + workstationUID + ` --home-dir ` + sandbox.HomePath + ` --no-create-home --shell /bin/bash agent
-`
-
-// The workstation's root is read-only, so what its user installs goes
-// under the home: npm's global packages are sent there.
-//
-// The supervisor and profile are copied after the packs' layers so that
-// rebuilding the supervisor does not invalidate cached pack layers.
-//
-// The home is the sandbox's Home, a volume mounted at /workspace. Docker
-// gives an empty volume the owner and the mode of the image's folder it
-// is mounted over, and copies what that folder holds into it: so the
-// last step as root leaves /workspace empty and the agent's, after every
-// pack's layer. What a pack wrote there would otherwise be copied into
-// a Home once, and never updated.
-//
-// /tmp is a volume too, made with each workstation: the same step
-// leaves the image's empty, and anyone's to write as /tmp is.
-const workstationDockerfileEnd = `COPY supervisor ` + SupervisorPath + `
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-cjk \
+ && rm -rf /var/lib/apt/lists/*
+RUN npm install --global @playwright/mcp@0.0.85
+COPY supervisor ` + SupervisorPath + `
 COPY profile ` + profilePath + `
 RUN rm -rf ` + sandbox.HomePath + ` && install -d -o ` + workstationUID + ` -g ` + workstationUID + ` -m 0755 ` + sandbox.HomePath + `
 RUN rm -rf ` + sandbox.TmpPath + ` && install -d -m 1777 ` + sandbox.TmpPath + `
@@ -181,58 +179,14 @@ func Gatekeeper(arch string) (Image, error) {
 	return build("zeolite-gatekeeper", gatekeeperDockerfile, contextFile{"gatekeeper", 0o755, binary}, contextFile{"tun", 0o755, tun})
 }
 
-// Workstation returns the workstation's image with the layers of packs.
-// The packs' order does not change the image.
-func Workstation(arch string, packs []pack.Manifest) (Image, error) {
+// Workstation returns the workstation's image for a CPU architecture as
+// Docker names it ("arm64", "amd64").
+func Workstation(arch string) (Image, error) {
 	binary, err := binaries.ReadFile("bin/supervisor-" + normalize(arch))
 	if err != nil {
 		return Image{}, fmt.Errorf("no supervisor built for %s: run `go generate ./internal/sandboximage`", arch)
 	}
-	packs = append([]pack.Manifest(nil), packs...)
-	sort.Slice(packs, func(i, j int) bool { return packs[i].Name < packs[j].Name })
-
-	var b strings.Builder
-	var files []contextFile
-	added := map[string]bool{}
-	b.WriteString(workstationDockerfile)
-	for _, p := range packs {
-		layer := p.RuntimeLayer
-		if len(layer.Packages) == 0 && len(layer.Run) == 0 && len(layer.Files) == 0 {
-			continue
-		}
-		fmt.Fprintf(&b, "# Capability Pack %s\n", p.Name)
-		paths := make([]string, 0, len(layer.Files))
-		for path := range layer.Files {
-			paths = append(paths, path)
-		}
-		sort.Strings(paths)
-		for _, path := range paths {
-			// In the context a file is named by its content, so that two
-			// packs cannot collide, identical contents share one tar entry,
-			// and a changed file changes the tag.
-			content := []byte(layer.Files[path])
-			sum := sha256.Sum256(content)
-			name := "file-" + hex.EncodeToString(sum[:16])
-			if !added[name] {
-				added[name] = true
-				files = append(files, contextFile{name, 0o644, content})
-			}
-			// JSON form of COPY, so spaces and shell characters in the
-			// destination path cannot split or expand.
-			fmt.Fprintf(&b, "COPY %s\n", jsonArray(name, path))
-		}
-		if len(layer.Packages) > 0 {
-			fmt.Fprintf(&b, "RUN apt-get update \\\n && apt-get install -y --no-install-recommends %s \\\n && rm -rf /var/lib/apt/lists/*\n",
-				strings.Join(layer.Packages, " "))
-		}
-		for _, command := range layer.Run {
-			// The JSON form of RUN, so that the command reaches the
-			// shell as the manifest wrote it.
-			fmt.Fprintf(&b, "RUN %s\n", jsonArray("/bin/sh", "-c", command))
-		}
-	}
-	b.WriteString(workstationDockerfileEnd)
-	return build("zeolite-workstation", b.String(), append(files, contextFile{"supervisor", 0o755, binary}, contextFile{"profile", 0o644, []byte(profile)})...)
+	return build("zeolite-workstation", workstationDockerfile, contextFile{"supervisor", 0o755, binary}, contextFile{"profile", 0o644, []byte(profile)})
 }
 
 // contextFile is a file of a build context.
@@ -283,29 +237,4 @@ func normalize(arch string) string {
 		return "amd64"
 	}
 	return arch
-}
-
-// jsonString encodes s as a JSON string without escaping HTML characters,
-// for Dockerfile instructions in JSON form.
-func jsonString(s string) string {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(s)
-	return strings.TrimSuffix(buf.String(), "\n")
-}
-
-// jsonArray encodes words as a JSON array with ", " between elements,
-// for Dockerfile COPY and RUN instructions in JSON form.
-func jsonArray(words ...string) string {
-	var b strings.Builder
-	b.WriteByte('[')
-	for i, w := range words {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(jsonString(w))
-	}
-	b.WriteByte(']')
-	return b.String()
 }

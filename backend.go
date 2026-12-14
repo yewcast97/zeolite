@@ -21,7 +21,6 @@ import (
 	"zeolite/internal/hostwatch"
 	"zeolite/internal/link"
 	"zeolite/internal/orchestrator"
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/sharedfolder"
 	"zeolite/internal/viewport"
@@ -36,7 +35,7 @@ type vmOrchestrator interface {
 	ExposedMacFolders(ctx context.Context, root orchestrator.SharedFolderRoot) ([]string, bool, error)
 	SetSuspended(suspended bool)
 	BeatNow()
-	Start(ctx context.Context, cfg sandbox.Config, packs []pack.Manifest, opts orchestrator.StartOptions) error
+	Start(ctx context.Context, cfg sandbox.Config, opts orchestrator.StartOptions) error
 	Stop(ctx context.Context, sandboxID string)
 	HasSession(sandboxID, sessionID string) bool
 	SharedFolderMounted(path string) bool
@@ -51,10 +50,9 @@ type inflightStart struct {
 }
 
 // backend is what the dashboard runs on: the orchestrator on the Colima
-// profile, the Pack Catalog, the config file, the Host Watchdog and the
-// Shared Folders on this Mac's disk.
+// profile, the config file, the Host Watchdog and the Shared Folders on
+// this Mac's disk.
 type backend struct {
-	catalog  *pack.Catalog
 	store    *configstore.Store
 	watchdog *hostwatch.Watchdog
 	folders  *sharedfolder.Folders
@@ -149,7 +147,7 @@ func withoutUsersRoot(exposed []string, root string) []string {
 	return others
 }
 
-func newBackend(dir, sharedFolderRoot, hostToolRoot, instance string, catalog *pack.Catalog, tell func(sandbox.Update)) *backend {
+func newBackend(dir, sharedFolderRoot, hostToolRoot, instance string, tell func(sandbox.Update)) *backend {
 	folders := sharedfolder.New(sharedFolderRoot)
 	hostTools, noHostTools := hosttool.Install(hostToolRoot)
 	program, noCarrier := carrier.Install(dir)
@@ -158,7 +156,6 @@ func newBackend(dir, sharedFolderRoot, hostToolRoot, instance string, catalog *p
 		noCarrier:      noCarrier,
 		hostTools:      hostTools,
 		noHostTools:    noHostTools,
-		catalog:        catalog,
 		store:          configstore.Open(dir),
 		watchdog:       hostwatch.New(),
 		folders:        folders,
@@ -368,8 +365,6 @@ func (b *backend) beatNow() {
 	}
 }
 
-func (b *backend) Packs() []pack.Manifest { return b.catalog.All() }
-
 // Interfaces lists the interfaces of this Mac a sandbox could leave by
 // now, each with what the system calls its port.
 func (b *backend) Interfaces() []dashboard.Interface {
@@ -403,7 +398,7 @@ func (b *backend) carry(name string) func(sandbox.CarrierConfig, io.ReadWriteClo
 }
 
 func (b *backend) Validate(cfg sandbox.Config) []sandbox.FieldError {
-	return append(cfg.Validate(), b.catalog.Check(cfg)...)
+	return cfg.Validate()
 }
 
 func (b *backend) Save(configs []sandbox.Config) error { return b.store.Save(configs) }
@@ -415,9 +410,9 @@ func (b *backend) Runtime() dashboard.Runtime {
 }
 
 func (b *backend) Start(cfg sandbox.Config) error {
-	// The first start of a set of packs builds their image. Register the
-	// cancel function before connecting or building so Stop can cancel a
-	// hung start immediately.
+	// The first start builds the workstation image. Register the cancel
+	// function before connecting or building so Stop can cancel a hung
+	// start immediately.
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
 	entry := &inflightStart{cancel: cancel}
 	b.mu.Lock()
@@ -454,7 +449,6 @@ func (b *backend) Start(cfg sandbox.Config) error {
 	if err != nil {
 		return err
 	}
-	packs := b.catalog.Enabled(cfg)
 	conditions, gate := cfg.HostConditions, cfg.Gate
 	opts := orchestrator.StartOptions{
 		ConditionsMet: func() bool { return b.watchdog.Met(conditions) },
@@ -494,7 +488,7 @@ func (b *backend) Start(cfg sandbox.Config) error {
 		opts.SharedFolder = b.folders.Path(name)
 	}
 	opts.Link = b.link(cfg, opts.SharedFolder)
-	err = orch.Start(ctx, cfg, packs, opts)
+	err = orch.Start(ctx, cfg, opts)
 	if err != nil && ctx.Err() == nil && isBackstopUnavailable(err) {
 		// The VM may have restarted while the app stayed open: reload
 		// the Backstop and recheck VM mounts, then try once more. A
@@ -515,7 +509,7 @@ func (b *backend) Start(cfg sandbox.Config) error {
 		if cfg.SharedFolder != "" && noShared != "" {
 			return errors.New(noShared)
 		}
-		err = reloaded.Start(ctx, cfg, packs, opts)
+		err = reloaded.Start(ctx, cfg, opts)
 	}
 	return err
 }
@@ -724,36 +718,34 @@ func (b *backend) OpenTerminalSession(sandboxID, fromSessionID string) (dashboar
 	return sess, nil
 }
 
-func (b *backend) OpenBrowser(sandboxID string, p pack.Manifest) (dashboard.BrowserConn, error) {
+func (b *backend) OpenBrowser(sandboxID string) (dashboard.BrowserConn, error) {
 	orch, err := b.orchestrator()
 	if err != nil {
 		return nil, err
 	}
-	port := p.ViewportStream.Port
 	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
-		return orch.DialWorkstation(ctx, sandboxID, port)
+		return orch.DialWorkstation(ctx, sandboxID, sandbox.BrowserPort)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	browser, err := viewport.OpenBrowser(ctx, dial, port)
+	browser, err := viewport.OpenBrowser(ctx, dial, sandbox.BrowserPort)
 	if err != nil {
 		return nil, err
 	}
 	return browser, nil
 }
 
-func (b *backend) OpenViewport(sandboxID string, p pack.Manifest, tab string) (dashboard.ViewportStream, error) {
+func (b *backend) OpenViewport(sandboxID, tab string) (dashboard.ViewportStream, error) {
 	orch, err := b.orchestrator()
 	if err != nil {
 		return nil, err
 	}
-	port := p.ViewportStream.Port
 	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
-		return orch.DialWorkstation(ctx, sandboxID, port)
+		return orch.DialWorkstation(ctx, sandboxID, sandbox.BrowserPort)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	stream, err := viewport.OpenCDP(ctx, dial, port, tab)
+	stream, err := viewport.OpenCDP(ctx, dial, sandbox.BrowserPort, tab)
 	if err != nil {
 		return nil, err
 	}

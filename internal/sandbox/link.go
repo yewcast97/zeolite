@@ -35,7 +35,7 @@ type HandRequest struct {
 
 // StateServer is the name of the MCP server by which a sandbox's agent
 // tells its user of its state, and RaiseHandTool the name of its tool
-// that raises a hand. No Capability Pack's server has that name.
+// that raises a hand.
 const (
 	StateServer   = "sandbox"
 	RaiseHandTool = "raise_hand"

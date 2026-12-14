@@ -23,8 +23,6 @@ type Config struct {
 	Clock     ClockPolicy `json:"clock"`
 	Resources Resources   `json:"resources"`
 
-	// Packs are the names of the enabled Capability Packs.
-	Packs []string `json:"packs,omitempty"`
 	// SharedFolder names the Shared Folder the sandbox is given, empty
 	// for none: a folder of the Mac, mounted in its workstation at
 	// SharedFolderPath. Sandboxes that name the same one mount the same
@@ -60,21 +58,6 @@ type HostTools struct {
 	// run. Of any other the Host Tool Wall says nothing, not even
 	// whether it is there.
 	Applications []string `json:"applications,omitempty"`
-}
-
-// ReservedEnvironment are the variables the app sets for every
-// workstation. A Capability Pack may not set them: that would undo the
-// sandbox's Clock Policy, what its supervisor is told, or where an
-// agent is sent for the sandbox's MCP servers.
-var ReservedEnvironment = reservedEnvironment()
-
-func reservedEnvironment() map[string]bool {
-	reserved := map[string]bool{"TZ": true, SupervisorConfigEnv: true}
-	// Where the app sends an agent for a registry of its own.
-	for variable := range RegistryEnvironment() {
-		reserved[variable] = true
-	}
-	return reserved
 }
 
 var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

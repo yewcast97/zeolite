@@ -24,15 +24,61 @@ import (
 )
 
 // processes counts the processes in a sandbox's workstation, other than
-// the ones the count itself takes.
+// the ones the count itself takes and the browser daemon's process tree.
 func processes(t *testing.T, id string) int {
 	t.Helper()
-	out, code := inSandbox(id, "ls /proc | grep -c '^[0-9]'")
+	const script = `python3 -c '
+import os
+me = os.getpgrp()
+procs = {}
+browser = set()
+browser_pgrps = set()
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    pid = int(name)
+    try:
+        stat = open(f"/proc/{pid}/stat").read()
+        fields = stat[stat.rfind(")") + 2:].split()
+        ppid, pgrp = int(fields[1]), int(fields[2])
+    except OSError:
+        continue
+    procs[pid] = (ppid, pgrp)
+    is_browser = False
+    try:
+        if os.readlink(f"/proc/{pid}/cwd").startswith("/tmp/zeolite/browser"):
+            is_browser = True
+    except OSError:
+        pass
+    if not is_browser:
+        try:
+            env = open(f"/proc/{pid}/environ", "rb").read()
+            if b"HOME=/tmp/zeolite/browser/home\x00" in env:
+                is_browser = True
+        except OSError:
+            pass
+    if is_browser:
+        browser.add(pid)
+        browser_pgrps.add(pgrp)
+changed = True
+while changed:
+    changed = False
+    for pid, (ppid, pgrp) in procs.items():
+        if pid not in browser and (ppid in browser or pgrp in browser_pgrps):
+            browser.add(pid)
+            browser_pgrps.add(pgrp)
+            changed = True
+print(sum(1 for pid, (_, pgrp) in procs.items() if pgrp != me and pid not in browser))
+'`
+	out, code := inSandbox(id, script)
 	if code != 0 {
 		t.Fatalf("counting processes: %s", out)
 	}
-	n, _ := strconv.Atoi(trimmed(out))
-	return n - 3 // sh, ls and grep
+	n, err := strconv.Atoi(trimmed(out))
+	if err != nil {
+		t.Fatalf("counting processes: unexpected output %q: %v", out, err)
+	}
+	return n
 }
 
 // shownTerminal drives a terminal view without a window.
@@ -148,7 +194,7 @@ func atPrompt(text string) bool { return strings.HasSuffix(strings.TrimSpace(tex
 
 func TestSandboxTerminal(t *testing.T) {
 	cfg := lockedConfig("terminal", "Terminal")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	baseline := processes(t, cfg.ID)
 
@@ -300,7 +346,7 @@ func TestSandboxTerminal(t *testing.T) {
 // names.
 func TestWhatIsInstalledByHandIsStartedByItsName(t *testing.T) {
 	cfg := lockedConfig("agent-session", "Agent Session")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	baseline := processes(t, cfg.ID)
 
@@ -356,7 +402,7 @@ const raiseHandCalls = `'{"jsonrpc":"2.0","id":1,"method":"initialize","params":
 // Session there is no hand to raise.
 func TestAnAgentRaisesItsHand(t *testing.T) {
 	cfg := lockedConfig("raise-hand", "Raise a hand")
-	startWith(t, cfg, nil, orchestrator.StartOptions{Link: serveLink(cfg.ID, nil, nil, nil)})
+	startWith(t, cfg, orchestrator.StartOptions{Link: serveLink(cfg.ID, nil, nil, nil)})
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 
 	var rang atomic.Int32
@@ -388,7 +434,7 @@ func TestAnAgentRaisesItsHand(t *testing.T) {
 	if out, _ := inSandbox(cfg.ID, "cat /tmp/raised"); !strings.Contains(out, "The tool `raise_hand` of this server: Draw your user's attention to this session") || strings.Contains(out, "You work in") || strings.Contains(out, "/workspace") {
 		t.Errorf("the server told its client:\n%s", out)
 	}
-	// The call was counted with the MCP calls, as a pack's are.
+	// The call was counted with the MCP calls, as the browser's are.
 	waitFor(t, 5*time.Second, "the call to be reported", func() bool {
 		for _, call := range updates.mcpCallsOf(cfg.ID) {
 			if call.Server == sandbox.StateServer && call.FromAgent && call.Method == "tools/call" {
@@ -424,7 +470,7 @@ func TestAnAgentRaisesItsHand(t *testing.T) {
 // agents' names.
 func TestTheWorkstationSaysWhichAgentRunsInASession(t *testing.T) {
 	cfg := lockedConfig("session-facts", "Session facts")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	standIns := `mkdir -p ~/.local/bin && cd ~/.local/bin &&
 printf '#!/usr/bin/env node\nsetInterval(() => {}, 1000)\n' > claude &&

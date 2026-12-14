@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"zeolite/internal/orchestrator"
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -40,7 +39,7 @@ func tmpVolume(t *testing.T, id string) string {
 
 func TestHomeIsTheAgentsAndOnDisk(t *testing.T) {
 	cfg := lockedConfig("home-own", "Home")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 
 	// The agent's, with the mode of a home directory: Docker gave the
@@ -93,7 +92,7 @@ const newHome = ".claude.json .codex .gemini .grok .kimi-code .omp"
 
 func TestHomeOutlivesStop(t *testing.T) {
 	cfg := lockedConfig("home-stop", "Home over Stop")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	script := "mkdir -p ~/.local/bin ~/.config/agent && printf '#!/bin/sh\\necho kept-agent\\n' > ~/.local/bin/kept-agent && chmod +x ~/.local/bin/kept-agent && echo logged-in > ~/.config/agent/login"
 	if out, code := inSandbox(cfg.ID, script); code != 0 {
@@ -131,7 +130,7 @@ func TestHomeOutlivesStop(t *testing.T) {
 
 	// Started again, it holds what was installed and logged in to, the
 	// login shell finds the executable by its name.
-	startAgain(t, cfg, nil, orchestrator.StartOptions{})
+	startAgain(t, cfg, orchestrator.StartOptions{})
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	if out, _ := inLoginShell(cfg.ID, "kept-agent; cat ~/.config/agent/login"); trimmed(out) != "kept-agent\nlogged-in" {
 		t.Errorf("after a stop and a start the Home gives %q", trimmed(out))
@@ -149,7 +148,7 @@ func TestHomeOutlivesStop(t *testing.T) {
 
 	// Another sandbox has another Home, with none of it.
 	other := lockedConfig("home-other", "Another Home")
-	start(t, other, nil, nil)
+	start(t, other, nil)
 	waitState(t, other.ID, sandbox.StateGateLocked, 20*time.Second)
 	if out, _ := inSandbox(other.ID, "ls ~/.local/bin ~/.config 2>&1; ls -A ~ | wc -l"); strings.Contains(out, "kept-agent") || strings.Contains(out, "agent") {
 		t.Errorf("another sandbox sees %q of this one's Home", trimmed(out))
@@ -172,27 +171,10 @@ func TestHomeOutlivesStop(t *testing.T) {
 		t.Error("deleting one sandbox's Home deleted another's")
 	}
 	// And a start after it is a start on an empty Home.
-	startAgain(t, cfg, nil, orchestrator.StartOptions{})
+	startAgain(t, cfg, orchestrator.StartOptions{})
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	if out, _ := inSandbox(cfg.ID, "ls ~/.local 2>&1"); !strings.Contains(out, "No such file") {
 		t.Errorf("after its Home was deleted the sandbox still holds %q", trimmed(out))
-	}
-}
-
-// What a Capability Pack writes under /workspace when its image is
-// built is not in a sandbox's Home: Docker would copy it into an empty
-// Home once, and never again when the pack changed.
-func TestAPacksFilesAreNotCopiedIntoAHome(t *testing.T) {
-	m, err := pack.Parse([]byte("name: test-writes-home\ntitle: Writes Home\nruntimeLayer:\n  run: ['mkdir -p /workspace/from-pack && echo stale > /workspace/from-pack/file']\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := lockedConfig("home-pack", "Home with a pack")
-	cfg.Packs = []string{m.Name}
-	start(t, cfg, []pack.Manifest{m}, nil)
-	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
-	if out, _ := inSandbox(cfg.ID, "ls -A /workspace | sort | tr '\\n' ' '; stat -c '%u:%g %a' /workspace"); trimmed(out) != newHome+" 1000:1000 755" {
-		t.Errorf("the Home of a sandbox whose pack wrote under /workspace holds %q", trimmed(out))
 	}
 }
 
@@ -203,7 +185,7 @@ func TestALostSharedFolderLeavesNoFolderInTheHome(t *testing.T) {
 	_, path := aSharedFolder(t, "test-home-shared")
 	cfg := lockedConfig("home-shared", "Home and Shared Folder")
 	cfg.SharedFolder = "test-home-shared"
-	startWith(t, cfg, nil, orchestrator.StartOptions{SharedFolder: path})
+	startWith(t, cfg, orchestrator.StartOptions{SharedFolder: path})
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	if out, code := inSandbox(cfg.ID, "grep -c ' /workspace/shared ' /proc/self/mountinfo"); code != 0 || trimmed(out) != "1" {
 		t.Fatalf("the sandbox's Shared Folder is mounted %q times", trimmed(out))
@@ -211,7 +193,7 @@ func TestALostSharedFolderLeavesNoFolderInTheHome(t *testing.T) {
 	orch.Stop(context.Background(), cfg.ID)
 
 	cfg.SharedFolder = ""
-	startAgain(t, cfg, nil, orchestrator.StartOptions{})
+	startAgain(t, cfg, orchestrator.StartOptions{})
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	if out, _ := inSandbox(cfg.ID, "ls -d /workspace/shared 2>&1"); !strings.Contains(out, "No such file") {
 		t.Errorf("a sandbox with no Shared Folder has %q", trimmed(out))
@@ -221,7 +203,7 @@ func TestALostSharedFolderLeavesNoFolderInTheHome(t *testing.T) {
 		t.Fatalf("making a folder in the Home: %s", out)
 	}
 	orch.Stop(context.Background(), cfg.ID)
-	startAgain(t, cfg, nil, orchestrator.StartOptions{})
+	startAgain(t, cfg, orchestrator.StartOptions{})
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	if out, _ := inSandbox(cfg.ID, "cat /workspace/shared/notes"); trimmed(out) != "mine" {
 		t.Errorf("the user's own folder in the Home holds %q after a start", trimmed(out))

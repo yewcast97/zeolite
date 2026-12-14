@@ -226,7 +226,7 @@ var agentsSnapshotMu sync.Mutex
 // experiment tests do not re-download all seven installers from scratch.
 func agentsSnapshotPath(t *testing.T) string {
 	t.Helper()
-	tag := strings.NewReplacer(":", "-", "/", "-").Replace(workstationImage(t, nil))
+	tag := strings.NewReplacer(":", "-", "/", "-").Replace(workstationImage(t))
 	return filepath.Join(os.TempDir(), "zeolite-integration-agents-"+tag+".tar")
 }
 
@@ -325,7 +325,7 @@ func whereInstalled(sandboxID, executable string) string {
 func TestEveryKnownAgentIsInstalledByHand(t *testing.T) {
 	cfg := openConfig(t, "agents-by-hand")
 	cfg.Resources.MemoryMB = 6144
-	startWith(t, cfg, nil, orchestrator.StartOptions{Link: serveLink(cfg.ID, nil, nil, nil)})
+	startWith(t, cfg, orchestrator.StartOptions{Link: serveLink(cfg.ID, nil, nil, nil)})
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
 	capture := captureTUN(t, cfg.ID)
 	if len(agentInstallers) != len(sandbox.KnownAgents) {
@@ -385,7 +385,7 @@ func TestEveryKnownAgentIsInstalledByHand(t *testing.T) {
 	// After a stop and a start each is where it was, with nothing
 	// fetched again.
 	orch.Stop(context.Background(), cfg.ID)
-	startAgain(t, cfg, nil, orchestrator.StartOptions{})
+	startAgain(t, cfg, orchestrator.StartOptions{})
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
 	for executable, where := range installed {
 		if again := whereInstalled(cfg.ID, executable); again != where {
@@ -398,7 +398,7 @@ func TestEveryKnownAgentIsInstalledByHand(t *testing.T) {
 // is not there, and nothing of the sandbox left this Mac but its probes.
 func TestAnInstallerDoesNotPassALockedGate(t *testing.T) {
 	cfg := lockedConfig("agents-locked", "Agents, locked")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	capture := captureTUN(t, cfg.ID)
 

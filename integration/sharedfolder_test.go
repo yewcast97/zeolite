@@ -80,7 +80,7 @@ func startWithSharedFolder(t *testing.T, id, name, sharedFolder, path string) sa
 	t.Helper()
 	cfg := lockedConfig(id, name)
 	cfg.SharedFolder = sharedFolder
-	startWith(t, cfg, nil, orchestrator.StartOptions{SharedFolder: path})
+	startWith(t, cfg, orchestrator.StartOptions{SharedFolder: path})
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 	return cfg
 }

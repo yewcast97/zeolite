@@ -32,7 +32,7 @@ func TestStandInAddressesAreReachedOnlyWhereNamesAreAnsweredWithThem(t *testing.
 	held.Gate.Hold = true
 	unsaid := physicalOpenConfig(t, "standin-unsaid")
 	for _, cfg := range []sandbox.Config{said, held, unsaid} {
-		start(t, cfg, nil, nil)
+		start(t, cfg, nil)
 	}
 	for _, cfg := range []sandbox.Config{said, held, unsaid} {
 		waitState(t, cfg.ID, sandbox.StateGateOpen, 30*time.Second)

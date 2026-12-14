@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"time"
 
 	"zeolite/internal/sandbox"
@@ -28,26 +27,22 @@ func listenMCPCalls() (*net.UnixConn, error) {
 	return net.ListenUnixgram("unixgram", &net.UnixAddr{Name: mcpCallSocket, Net: "unixgram"})
 }
 
-// bridged is the command line of the MCP server of a name, and what is
-// added to its environment: a pack's server as the supervisor was told
-// of it, or this program as the server by which an agent tells its user
-// of its state, or as the one by which it runs Host Tools, where the
-// sandbox is given some. A name the sandbox has no
-// server of is an error: an entry of an agent's registry names nothing
-// else to run.
-func bridged(cfg sandbox.SupervisorConfig, self, name string) (command []string, env map[string]string, err error) {
-	for _, s := range cfg.MCPServers {
-		if s.Name == name && len(s.Command) > 0 {
-			return s.Command, s.Env, nil
-		}
-	}
+// bridged is the command line of the MCP server of a name: this program
+// as the server by which an agent tells its user of its state, the
+// Playwright MCP server for the Web Test Browser, or this program as the
+// server by which an agent runs Host Tools where the sandbox is given
+// some. A name the sandbox has no server of is an error: an entry of an
+// agent's registry names nothing else to run.
+func bridged(cfg sandbox.SupervisorConfig, self, name string) ([]string, error) {
 	switch {
 	case name == sandbox.StateServer:
-		return []string{self, "state"}, nil, nil
+		return []string{self, "state"}, nil
+	case name == sandbox.BrowserServer:
+		return []string{"playwright-mcp", "--cdp-endpoint", fmt.Sprintf("http://127.0.0.1:%d", sandbox.BrowserPort)}, nil
 	case name == sandbox.HostToolServer && cfg.HostTools != nil:
-		return []string{self, "host-tools"}, nil, nil
+		return []string{self, "host-tools"}, nil
 	}
-	return nil, nil, fmt.Errorf("there is no MCP server %q here", name)
+	return nil, fmt.Errorf("there is no MCP server %q here", name)
 }
 
 // mcpBridge runs the sandbox's MCP server of a name, which speaks over
@@ -62,20 +57,12 @@ func mcpBridge(name string) error {
 	if err != nil {
 		return err
 	}
-	command, env, err := bridged(cfg, self, name)
+	command, err := bridged(cfg, self, name)
 	if err != nil {
 		return err
 	}
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Env = os.Environ()
-	names := make([]string, 0, len(env))
-	for name := range env {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		cmd.Env = append(cmd.Env, name+"="+env[name])
-	}
 	cmd.Stderr = os.Stderr
 	toServer, err := cmd.StdinPipe()
 	if err != nil {

@@ -213,7 +213,7 @@ func TestTheGatekeepersImageIsBuiltOnTheVMsNetwork(t *testing.T) {
 // the VM's network, which is the gatekeeper's image's alone.
 func TestAWorkstationsImageIsBuiltInItsSandboxsNamespace(t *testing.T) {
 	f, o := newFakeDocker(t)
-	image, err := sandboximage.Workstation(o.arch, nil)
+	image, err := sandboximage.Workstation(o.arch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestAWorkstationsImageIsBuiltInItsSandboxsNamespace(t *testing.T) {
 // gate is locked nothing is built, and the build begins when it opens.
 func TestAWorkstationsImageWaitsForItsSandboxsGate(t *testing.T) {
 	f, o := newFakeDocker(t)
-	image, err := sandboximage.Workstation(o.arch, nil)
+	image, err := sandboximage.Workstation(o.arch)
 	if err != nil {
 		t.Fatal(err)
 	}

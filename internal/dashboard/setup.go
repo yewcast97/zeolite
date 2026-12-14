@@ -228,20 +228,6 @@ func (v *sandboxView) setupView() {
 					})
 				})
 
-				if len(d.packs) > 0 {
-					ui.Fieldset("Capability Packs", func() {
-						ui.Field("Enabled", func() {
-							ui.Column().Style(s.Gap(t.Space(1))).Children(func() {
-								for _, p := range d.packs {
-									row(p.manifest.Title, packNote(p.manifest), s.Center, func() {
-										ui.Checkbox(p.enabled, p.manifest.Title).Key("pack-" + p.manifest.Name)
-									})
-								}
-							})
-						}).Error(fieldErr(sandbox.FieldPacks))
-					})
-				}
-
 				ui.Field("", func() {
 					ui.Row().Style(s.Gap(t.Space(2.5)), s.Align(s.Center)).Children(func() {
 						ui.PrimaryButton("Save").Key("save").OnClick(func() { v.save() })

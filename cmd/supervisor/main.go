@@ -1,6 +1,6 @@
 // Command supervisor is PID 1 of a sandbox's workstation.
 //
-//	supervisor run                       starts the packs' daemons and reports on them
+//	supervisor run                       prepares the Home, keeps the Web Test Browser running and reports on the workstation
 //	supervisor mcp-bridge <name>         runs the sandbox's MCP server of that name, logging what crosses it
 //	supervisor shell <session-id> [from-session-id]  becomes a login shell, recorded as a Terminal Session
 //	supervisor hangup <session-id>       ends a Terminal Session

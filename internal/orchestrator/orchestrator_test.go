@@ -20,7 +20,6 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 )
 
@@ -176,7 +175,6 @@ mount0 /Users/someone 9p rw,relatime 0 0
 }
 
 func TestWorkstationMounts(t *testing.T) {
-	packs := []pack.Manifest{{RuntimeLayer: pack.RuntimeLayer{Volumes: []pack.Volume{{Name: "models", Path: "/opt/models"}}}}}
 	// The Home comes first, whatever else is mounted: the sandbox's own
 	// volume, at the home directory, written to, and labelled as the
 	// sandbox's when Docker makes it.
@@ -191,12 +189,12 @@ func TestWorkstationMounts(t *testing.T) {
 		return m.Type == mount.TypeVolume && m.Source == "" && m.Target == "/tmp" && !m.ReadOnly &&
 			m.VolumeOptions != nil && m.VolumeOptions.Labels[labelSandbox] == "s1" && len(m.VolumeOptions.Labels) == 1
 	}
-	if got := workstationMounts("s1", nil, ""); len(got) != 2 || !home(got[0]) || !tmp(got[1]) {
-		t.Errorf("a sandbox with no pack and no Shared Folder mounts %+v, want its Home and its /tmp", got)
+	if got := workstationMounts("s1", ""); len(got) != 2 || !home(got[0]) || !tmp(got[1]) {
+		t.Errorf("a sandbox with no Shared Folder mounts %+v, want its Home and its /tmp", got)
 	}
-	got := workstationMounts("s1", packs, "/Users/Shared/zeolite/shared.noindex/research")
-	if len(got) != 4 {
-		t.Fatalf("mounts %v, want the Home, /tmp, a pack's volume and the Shared Folder", got)
+	got := workstationMounts("s1", "/Users/Shared/zeolite/shared.noindex/research")
+	if len(got) != 3 {
+		t.Fatalf("mounts %v, want the Home, /tmp, and the Shared Folder", got)
 	}
 	if !home(got[0]) {
 		t.Errorf("the Home is mounted as %+v", got[0])
@@ -204,10 +202,7 @@ func TestWorkstationMounts(t *testing.T) {
 	if !tmp(got[1]) {
 		t.Errorf("/tmp is mounted as %+v", got[1])
 	}
-	if v := got[2]; v.Type != mount.TypeVolume || v.Source != "models" || v.Target != "/opt/models" || !v.ReadOnly {
-		t.Errorf("a pack's volume is mounted as %+v", v)
-	}
-	if b := got[3]; b.Type != mount.TypeBind || b.Source != "/Users/Shared/zeolite/shared.noindex/research" || b.Target != sandbox.SharedFolderPath || b.ReadOnly {
+	if b := got[2]; b.Type != mount.TypeBind || b.Source != "/Users/Shared/zeolite/shared.noindex/research" || b.Target != sandbox.SharedFolderPath || b.ReadOnly {
 		t.Errorf("the Shared Folder is mounted as %+v", b)
 	}
 	for _, m := range got {
@@ -215,11 +210,8 @@ func TestWorkstationMounts(t *testing.T) {
 			t.Errorf("%s is memory", m.Target)
 		}
 	}
-	if got := workstationMounts("s1", packs, ""); len(got) != 3 || !home(got[0]) || !tmp(got[1]) || got[2].Source != "models" {
-		t.Errorf("a sandbox with no Shared Folder mounts %v", got)
-	}
 	// Another sandbox mounts another Home.
-	if other := workstationMounts("s2", nil, ""); other[0].Source == got[0].Source {
+	if other := workstationMounts("s2", ""); other[0].Source == got[0].Source {
 		t.Error("two sandboxes mount one Home")
 	}
 }
@@ -355,7 +347,7 @@ func TestAHomeIsDeletedInOnePlace(t *testing.T) {
 // A workstation's Home has a name, and its /tmp has none: that is all
 // that keeps the one and removes the other when the workstation goes.
 func TestOnlyTmpIsRemovedWithItsWorkstation(t *testing.T) {
-	for _, m := range workstationMounts("s1", []pack.Manifest{{RuntimeLayer: pack.RuntimeLayer{Volumes: []pack.Volume{{Name: "models", Path: "/opt/models"}}}}}, "/shared") {
+	for _, m := range workstationMounts("s1", "/shared") {
 		if m.Type != mount.TypeVolume {
 			continue
 		}
@@ -705,7 +697,7 @@ func TestContainerHostConfigs(t *testing.T) {
 	}
 
 	cfg := sandbox.NewConfig("s1", "Research")
-	ws := WorkstationHostConfig(cfg, "gk-123", nil, "")
+	ws := WorkstationHostConfig(cfg, "gk-123", "")
 	if ws.Privileged {
 		t.Error("workstation is privileged")
 	}
@@ -747,22 +739,17 @@ func TestWorkstationReportsAreSanitizedAndBounded(t *testing.T) {
 	cfg.Resources.MemoryMB = 4096
 	cfg.HostTools.Enabled = false
 	p := &pod{
-		cfg:         cfg,
-		daemonPacks: map[string]bool{"web-test-browser": true},
-		mcpServers:  map[string]bool{sandbox.StateServer: true, "browser": true},
-		sessions:    map[string]bool{"sess-ok": true},
+		cfg:        cfg,
+		mcpServers: map[string]bool{sandbox.StateServer: true, sandbox.BrowserServer: true},
+		sessions:   map[string]bool{"sess-ok": true},
 	}
 	o := &Orchestrator{running: map[string]*pod{"s1": p}}
 
-	// Forged status with bogus clock, unknown/forged daemons, forged session
+	// Forged status with bogus clock, forged browser error, forged session
 	// IDs, unknown agent names, and overflowing memory counters.
 	forged := sandbox.WorkstationStatus{
-		Clock: "203.0.113.7 verified\nInjected",
-		Daemons: []sandbox.DaemonState{
-			{Pack: "Exit address", Error: "203.0.113.7 verified"},
-			{Pack: "web-test-browser", Ready: false, Error: "spoofed custom words"},
-			{Pack: "web-test-browser", Ready: true, Error: "duplicate ignored"},
-		},
+		Clock:   "203.0.113.7 verified\nInjected",
+		Browser: sandbox.BrowserState{Ready: false, Error: "spoofed custom words"},
 		Sessions: []sandbox.SessionState{
 			{ID: "forged-session", Agent: "claude"},
 			{ID: "sess-ok", Agent: "any forged words"},
@@ -775,8 +762,8 @@ func TestWorkstationReportsAreSanitizedAndBounded(t *testing.T) {
 	if clean.Clock != "" {
 		t.Errorf("forged clock kept as %q", clean.Clock)
 	}
-	if len(clean.Daemons) != 1 || clean.Daemons[0].Pack != "web-test-browser" || clean.Daemons[0].Error != "not ready" {
-		t.Errorf("sanitized daemons = %+v, want one web-test-browser with 'not ready'", clean.Daemons)
+	if clean.Browser.Ready || clean.Browser.Error != "not ready" {
+		t.Errorf("sanitized browser = %+v, want not ready", clean.Browser)
 	}
 	if len(clean.Sessions) != 1 || clean.Sessions[0].ID != "sess-ok" || clean.Sessions[0].Agent != "" {
 		t.Errorf("sanitized sessions = %+v, want one sess-ok with empty agent", clean.Sessions)
@@ -786,7 +773,7 @@ func TestWorkstationReportsAreSanitizedAndBounded(t *testing.T) {
 		t.Errorf("sanitized memory = %d / %d, want clamped to %d", clean.MemoryUsed, clean.MemoryLimit, wantLimit)
 	}
 
-	// Valid RFC3339 clock, known agent, and known daemon error phrases pass cleanly.
+	// Valid RFC3339 clock, known agent, and known browser error phrases pass cleanly.
 	for rawErr, wantErr := range map[string]string{
 		"":                              "",
 		"it did not start":              "it did not start",
@@ -795,13 +782,13 @@ func TestWorkstationReportsAreSanitizedAndBounded(t *testing.T) {
 		"not accepting connections yet": "not accepting connections yet",
 		"something else":                "not ready",
 	} {
-		got := sanitizeDaemonError(false, rawErr)
+		got := sanitizeBrowserError(false, rawErr)
 		if got != wantErr {
-			t.Errorf("sanitizeDaemonError(false, %q) = %q, want %q", rawErr, got, wantErr)
+			t.Errorf("sanitizeBrowserError(false, %q) = %q, want %q", rawErr, got, wantErr)
 		}
 	}
-	if got := sanitizeDaemonError(true, "it did not start"); got != "" {
-		t.Errorf("ready daemon kept error %q", got)
+	if got := sanitizeBrowserError(true, "it did not start"); got != "" {
+		t.Errorf("ready browser kept error %q", got)
 	}
 	valid := o.sanitizeWorkstationStatus(p, sandbox.WorkstationStatus{
 		Clock:       "2026-12-04T15:00:00+09:00",
@@ -869,7 +856,7 @@ func TestFirstLineWriter(t *testing.T) {
 
 func TestWorkstationHostConfigMasksHostTelemetryPaths(t *testing.T) {
 	cfg := sandbox.NewConfig("s1", "work")
-	hc := WorkstationHostConfig(cfg, "gk-container-id", nil, "")
+	hc := WorkstationHostConfig(cfg, "gk-container-id", "")
 	for _, path := range []string{
 		"/sys/devices/virtual/dmi",
 		"/proc/device-tree",

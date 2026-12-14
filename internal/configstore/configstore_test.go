@@ -30,7 +30,6 @@ func TestSaveAndLoad(t *testing.T) {
 	}
 	a.HostConditions = []sandbox.HostCondition{{Kind: sandbox.WiFiSSID, Value: "Office"}}
 	a.Clock = sandbox.ClockPolicy{Timezone: "Europe/Berlin"}
-	a.Packs = []string{"web-test-browser"}
 	a.SharedFolder = "research"
 	b := sandbox.NewConfig("b2", "New")
 	want := []sandbox.Config{a, b}
@@ -60,6 +59,16 @@ func TestSaveAndLoad(t *testing.T) {
 	}
 	if got, _ := s.Load(); len(got) != 0 {
 		t.Errorf("after saving none, loaded %v", got)
+	}
+
+	// Saved configs that still carry the removed packs field load cleanly.
+	withPacks := `[{"id":"s1","name":"Saved","packs":["web-test-browser"],"gate":{"probeURLs":["https://icanhazip.com"],"resolver":"1.1.1.1"},"clock":{"timezone":"UTC"},"resources":{"cpus":2,"memoryMB":4096,"shmMB":2048}}]`
+	if err := os.WriteFile(filepath.Join(dir, "sandboxes.json"), []byte(withPacks), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Open(dir).Load()
+	if err != nil || len(loaded) != 1 || loaded[0].ID != "s1" || loaded[0].Name != "Saved" {
+		t.Errorf("loading saved config with packs field = %+v (%v)", loaded, err)
 	}
 }
 

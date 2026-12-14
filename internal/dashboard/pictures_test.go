@@ -40,10 +40,8 @@ func TestPictures(t *testing.T) {
 	if os.Getenv("ZEOLITE_SHOTS") == "" {
 		t.Skip("ZEOLITE_SHOTS names no folder to save the pictures in")
 	}
-	browser := browserPack(t)
 	research, builder, scraper, broken := gated("s1", "Research"), gated("s2", "Builder"), gated("s3", "Scraper"), gated("s5", "Broken")
-	research.Packs = []string{browser.Name}
-	h := newHarness(t, []sandbox.Config{research, builder, scraper, broken, gated("s6", "New")}, browser)
+	h := newHarness(t, []sandbox.Config{research, builder, scraper, broken, gated("s6", "New")})
 	h.tt.Resize(1280, 820)
 	h.tt.SetScale(2)
 	frame := func() { h.settle("a frame", func() bool { return true }) }
@@ -172,7 +170,7 @@ func TestPictures(t *testing.T) {
 		viewport.BrowserTab{ID: "t1", Title: "Example Domain", Address: "https://example.com/"},
 		viewport.BrowserTab{ID: "t2", Title: "Sign in", Address: "https://accounts.example.com/"},
 	)
-	h.ready("s1", browser)
+	h.ready("s1")
 	shown := h.showBrowser()
 	h.settle("the browser's frames", func() bool { return shown.bitmap.Peek() != nil && len(shown.tabs) == 2 })
 	h.park()

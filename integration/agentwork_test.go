@@ -293,7 +293,7 @@ func TestEveryKnownAgentDoesAJob(t *testing.T) {
 	key := openRouterKey(t)
 	cfg := openConfig(t, "agents-at-work")
 	cfg.Resources.MemoryMB = 6144
-	startWith(t, cfg, nil, orchestrator.StartOptions{Link: serveLink(cfg.ID, nil, nil, nil)})
+	startWith(t, cfg, orchestrator.StartOptions{Link: serveLink(cfg.ID, nil, nil, nil)})
 	noteLocks(t, cfg.ID)
 	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
 	capture := captureTUN(t, cfg.ID)

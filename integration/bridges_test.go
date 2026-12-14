@@ -46,7 +46,7 @@ func attemptFrom(t *testing.T, image string, runArgs []string, host string, port
 func TestOtherBridgesReachNothingPrivate(t *testing.T) {
 	// Any workstation image will do: it has Python.
 	cfg := lockedConfig("bridges", "Bridges")
-	start(t, cfg, nil, nil)
+	start(t, cfg, nil)
 	out, code := docker("inspect", "-f", "{{.Config.Image}}", orchestrator.WorkstationContainer(cfg.ID))
 	image := trimmed(out)
 	if code != 0 || image == "" {

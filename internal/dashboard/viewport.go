@@ -13,18 +13,14 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"zeolite/internal/pack"
+	"zeolite/internal/sandbox"
 	"zeolite/internal/viewport"
 )
 
-// daemonReady reports whether a pack's daemon accepts connections.
-func (v *sandboxView) daemonReady(name string) bool {
-	for _, d := range v.workstation.Daemons {
-		if d.Pack == name {
-			return d.Ready
-		}
-	}
-	return false
+// browserReady reports whether the sandbox's Web Test Browser accepts
+// connections.
+func (v *sandboxView) browserReady() bool {
+	return v.workstation.Browser.Ready
 }
 
 // activeFrameInterval paces screencast frame acknowledgements when the
@@ -86,8 +82,6 @@ type viewportWindow struct {
 	sandboxName string
 	wasRunning  bool
 	isRunning   bool
-	hasPack     bool
-	pack        pack.Manifest
 	ready       bool
 	targetSeq   int
 
@@ -155,13 +149,11 @@ func newViewportWindow(d *Dashboard, snap viewportSnapshot, initialLink string) 
 		behind:      ui.NewSignal(false),
 		chosen:      ui.NewSignal(0),
 		address:     ui.NewSignal(""),
-		sandboxID:   snap.sandboxID,
-		sandboxName: snap.sandboxName,
-		wasRunning:  snap.isRunning,
-		isRunning:   snap.isRunning,
-		hasPack:     snap.hasPack,
-		pack:        snap.pack,
-		ready:       snap.ready,
+		sandboxID:        snap.sandboxID,
+		sandboxName:      snap.sandboxName,
+		wasRunning:       snap.isRunning,
+		isRunning:        snap.isRunning,
+		ready:            snap.ready,
 		wantFront:        true,
 		shown:            make(chan struct{}, 1),
 		wakePace:         make(chan struct{}, 1),
@@ -180,18 +172,12 @@ func (vw *viewportWindow) snap() viewportSnapshot {
 		sandboxID:   vw.sandboxID,
 		sandboxName: vw.sandboxName,
 		isRunning:   vw.isRunning,
-		hasPack:     vw.hasPack,
-		pack:        vw.pack,
 		ready:       vw.ready,
 	}
 }
 
 func (vw *viewportWindow) titleText() string {
-	packTitle := ""
-	if vw.hasPack {
-		packTitle = vw.pack.Title
-	}
-	return viewportTitle(vw.sandboxName, packTitle)
+	return viewportTitle(vw.sandboxName)
 }
 
 func (vw *viewportWindow) touch() {
@@ -348,8 +334,6 @@ func (vw *viewportWindow) applyTarget(snap viewportSnapshot, initialLink string)
 	vw.sandboxName = snap.sandboxName
 	vw.wasRunning = snap.isRunning
 	vw.isRunning = snap.isRunning
-	vw.hasPack = snap.hasPack
-	vw.pack = snap.pack
 	vw.ready = snap.ready
 	vw.targetSeq++
 	seq := vw.targetSeq
@@ -385,17 +369,14 @@ func (vw *viewportWindow) applyTarget(snap viewportSnapshot, initialLink string)
 }
 
 func (vw *viewportWindow) applyUpdate(snap viewportSnapshot) {
-	titleChanged := snap.sandboxName != vw.sandboxName || snap.hasPack != vw.hasPack || snap.pack.Title != vw.pack.Title
-	packChanged := snap.hasPack != vw.hasPack || snap.pack.Name != vw.pack.Name || snap.pack.ViewportStream != vw.pack.ViewportStream
+	titleChanged := snap.sandboxName != vw.sandboxName
 
 	vw.sandboxName = snap.sandboxName
 	vw.isRunning = snap.isRunning
 	vw.wasRunning = vw.wasRunning || snap.isRunning
-	vw.hasPack = snap.hasPack
-	vw.pack = snap.pack
 	vw.ready = snap.ready
 
-	dropped := packChanged || !snap.isRunning || !snap.hasPack || !snap.ready
+	dropped := !snap.isRunning || !snap.ready
 	if dropped {
 		vw.closeConnections()
 		vw.tabs = nil
@@ -441,7 +422,7 @@ func (vw *viewportWindow) queueLink(address string) {
 // reconcile starts the persistent browser connection and active tab stream
 // whenever the followed sandbox is ready and no error pauses retries.
 func (vw *viewportWindow) reconcile() {
-	if !vw.isRunning || !vw.hasPack || !vw.ready || vw.err != "" {
+	if !vw.isRunning || !vw.ready || vw.err != "" {
 		return
 	}
 	if vw.browser == nil && !vw.browserOpening {
@@ -455,12 +436,12 @@ func (vw *viewportWindow) reconcile() {
 func (vw *viewportWindow) openBrowser() {
 	vw.browserOpening = true
 	vw.err = ""
-	d, id, p := vw.d, vw.sandboxID, vw.pack
+	d, id := vw.d, vw.sandboxID
 	ctx, cancel := context.WithCancel(context.Background())
 	vw.browserCtx = ctx
 	vw.browserCancel = cancel
 	go func() {
-		conn, err := d.backend.OpenBrowser(id, p)
+		conn, err := d.backend.OpenBrowser(id)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -578,7 +559,7 @@ func (vw *viewportWindow) otherTab(except string) string {
 func (vw *viewportWindow) openStream() {
 	vw.streamOpening = true
 	vw.err = ""
-	d, id, p, tab, bringFront := vw.d, vw.sandboxID, vw.pack, vw.tab, vw.wantFront
+	d, id, tab, bringFront := vw.d, vw.sandboxID, vw.tab, vw.wantFront
 	vw.wantFront = false
 	vw.sentW, vw.sentH = 0, 0
 	ctx, cancel := context.WithCancel(context.Background())
@@ -587,7 +568,7 @@ func (vw *viewportWindow) openStream() {
 	vw.inputs = inputs
 	vw.clearPendingMove()
 	go func() {
-		stream, err := d.backend.OpenViewport(id, p, tab)
+		stream, err := d.backend.OpenViewport(id, tab)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -763,24 +744,24 @@ func (vw *viewportWindow) shownAddress() string {
 
 // openLink takes a link that the sandbox's user Command-clicked in the
 // session's Pane, and always reports that it did: nothing on this Mac opens
-// a link a session printed. A web address, where the sandbox has a ready
-// browser pack (and enough memory, or its Viewport window is already shown),
-// opens in a new Browser Tab in the standalone Viewport window without
-// dividing Terminal Panes. Anything else goes to this Mac's clipboard and
-// nowhere else. The address is the session's word, the one thing a click
-// takes of what a session printed.
+// a link a session printed. A web address, when the sandbox's Web Test
+// Browser is ready (and memory allows, or its Viewport window is already
+// shown), opens in a new Browser Tab in the standalone Viewport window
+// without dividing Terminal Panes. Anything else goes to this Mac's
+// clipboard and nowhere else. The address is the session's word, the one
+// thing a click takes of what a session printed.
 func (s *session) openLink(link string) bool {
 	v := s.sv
 	from := v.paneOf(s)
 	web := strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://")
-	if m, ok := v.streamPack(); web && ok && from != nil &&
+	if web && from != nil &&
 		(v.d.viewport != nil || v.d.openViewportWindow != nil) &&
-		v.daemonReady(m.Name) && (!v.memoryIsNearlyFull() || v.d.viewportShowing(v.id)) {
+		v.browserReady() && (!v.memoryIsNearlyFull() || v.d.viewportShowing(v.id)) {
 		v.d.post(func() {
 			if !running(v.status.State) || v.paneOf(s) != from {
 				return
 			}
-			if !v.daemonReady(m.Name) || (v.memoryIsNearlyFull() && !v.d.viewportShowing(v.id)) {
+			if !v.browserReady() || (v.memoryIsNearlyFull() && !v.d.viewportShowing(v.id)) {
 				v.copyLink(from, link)
 				return
 			}
@@ -1393,12 +1374,7 @@ func (vw *viewportWindow) view() {
 					vw.rev.Get()
 					return vw.sandboxName
 				}).Style(s.FontSize(textTitle), s.FontWeight(s.Bold), s.MaxLines(1), s.Shrink(1))
-				ui.Show(func() bool { vw.rev.Get(); return vw.hasPack && vw.pack.Title != "" }, func() {
-					ui.Text(func() string {
-						vw.rev.Get()
-						return vw.pack.Title
-					}).Style(s.FontSize(textSmall), s.TextColor(t.TextMuted), s.MaxLines(1))
-				})
+				ui.Text(sandbox.BrowserTitle).Style(s.FontSize(textSmall), s.TextColor(t.TextMuted), s.MaxLines(1))
 				ui.Spacer()
 			})
 
@@ -1412,7 +1388,7 @@ func (vw *viewportWindow) view() {
 
 func (vw *viewportWindow) bodyView() {
 	t := windowTheme
-	ui.Show(func() bool { vw.rev.Get(); return !vw.isRunning || !vw.hasPack },
+	ui.Show(func() bool { vw.rev.Get(); return !vw.isRunning },
 		func() {
 			ui.Column().Style(
 				s.Grow(1), s.Width(s.Fill),
@@ -1421,10 +1397,7 @@ func (vw *viewportWindow) bodyView() {
 			).Children(func() {
 				ui.Text(func() string {
 					vw.rev.Get()
-					if !vw.isRunning {
-						return vw.sandboxName + " is not running"
-					}
-					return vw.sandboxName + " has no browser"
+					return vw.sandboxName + " is not running"
 				}).Key("viewport-status").Style(s.TextColor(t.TextMuted))
 			})
 		},
@@ -1525,9 +1498,9 @@ func (vw *viewportWindow) bodyView() {
 								ui.Text(func() string {
 									vw.rev.Get()
 									if !vw.ready {
-										return "Waiting for " + vw.pack.Title + " to be ready…"
+										return "Waiting for " + sandbox.BrowserTitle + " to be ready…"
 									}
-									return "Connecting to " + vw.pack.Title + "…"
+									return "Connecting to " + sandbox.BrowserTitle + "…"
 								}).Style(s.TextColor(t.TextMuted))
 							})
 						},

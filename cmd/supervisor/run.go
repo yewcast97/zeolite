@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -28,13 +29,106 @@ const (
 	restartDelay = 2 * time.Second
 )
 
-// daemon is a pack's DaemonProcess and what is known of it.
+// browserDir keeps all files written by the Web Test Browser inside
+// SupervisorDir so neither /workspace nor top-level /tmp is polluted.
+var (
+	browserDir        = filepath.Join(sandbox.SupervisorDir, "browser")
+	browserHomeDir    = filepath.Join(browserDir, "home")
+	browserTmpDir     = filepath.Join(browserDir, "tmp")
+	browserProfileDir = filepath.Join(browserDir, "profile")
+)
+
+// browserUserAgent formats a standard desktop Chrome User-Agent from
+// the output of `chromium --product-version` so sites see Chrome with
+// its real major version instead of HeadlessChrome.
+func browserUserAgent(productVersion string) string {
+	major, _, _ := strings.Cut(strings.TrimSpace(productVersion), ".")
+	if major == "" {
+		return ""
+	}
+	return fmt.Sprintf("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36", major)
+}
+
+// chromiumUserAgent asks the installed Chromium binary for its version
+// inside dir with env so it never writes outside browserDir.
+func chromiumUserAgent(dir string, env []string) string {
+	cmd := exec.Command("chromium", "--product-version")
+	cmd.Dir = dir
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return browserUserAgent(string(out))
+}
+
+// browserCommand starts headless Chromium directly on the workstation's
+// loopback CDP port. Background-networking, WebRTC, and DoH lockdown
+// flags keep idle headless Chromium from sending unsolicited traffic.
+func browserCommand(userAgent string) []string {
+	cmd := []string{
+		"chromium",
+		"--headless=new",
+		"--no-sandbox",
+		"--disable-background-networking",
+		"--disable-component-update",
+		"--disable-default-apps",
+		"--disable-sync",
+		"--metrics-recording-only",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-breakpad",
+		"--disable-quic",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--enforce-webrtc-ip-permission-check",
+		"--disable-features=DnsOverHttpsUpgrade,AsyncDns",
+		"--disable-gpu-compositing",
+		"--use-gl=angle",
+		"--use-angle=swiftshader",
+		"--enable-unsafe-swiftshader",
+		"--remote-debugging-address=127.0.0.1",
+		"--remote-debugging-port=" + strconv.Itoa(sandbox.BrowserPort),
+		"--remote-allow-origins=http://127.0.0.1:" + strconv.Itoa(sandbox.BrowserPort),
+		"--user-data-dir=" + browserProfileDir,
+		"--window-size=1280,720",
+	}
+	if userAgent != "" {
+		cmd = append(cmd, "--user-agent="+userAgent)
+	}
+	return append(cmd, "about:blank")
+}
+
+// daemon is a workstation background process and what is known of it.
 type daemon struct {
-	sandbox.Daemon
+	name          string
+	command       []string
+	dir           string
+	env           []string
+	readinessPort int
 
 	mu      sync.Mutex
 	process *os.Process
 	lastErr string
+}
+
+// newBrowserDaemon builds the daemon specification for the workstation's
+// native Web Test Browser, isolating its home, temp, XDG, and profile
+// paths under browserDir.
+func newBrowserDaemon() *daemon {
+	env := withoutEnv(os.Environ(), "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+	env = append(env,
+		"HOME="+browserHomeDir,
+		"TMPDIR="+browserTmpDir,
+		"XDG_CONFIG_HOME="+filepath.Join(browserHomeDir, ".config"),
+		"XDG_CACHE_HOME="+filepath.Join(browserHomeDir, ".cache"),
+	)
+	return &daemon{
+		name:          sandbox.BrowserTitle,
+		command:       browserCommand(chromiumUserAgent(browserHomeDir, env)),
+		dir:           browserHomeDir,
+		env:           env,
+		readinessPort: sandbox.BrowserPort,
+	}
 }
 
 func run() error {
@@ -47,8 +141,10 @@ func run() error {
 			return fmt.Errorf("%s is not JSON: %w", sandbox.SupervisorConfigEnv, err)
 		}
 	}
-	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
-		return err
+	for _, dir := range []string{sessionDir, browserHomeDir, browserTmpDir, browserProfileDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
 	}
 	self, err := os.Executable()
 	if err != nil {
@@ -97,24 +193,21 @@ func run() error {
 	}()
 
 	// As PID 1 the supervisor inherits every orphan in the workstation,
-	// so one loop reaps all children and tells the daemons' goroutines
-	// about their own.
+	// so one loop reaps all children and tells the browser daemon's
+	// goroutine about its own.
 	exits := newExitTable()
 	go exits.reap()
 
-	daemons := make([]*daemon, len(cfg.Daemons))
-	for i, d := range cfg.Daemons {
-		daemons[i] = &daemon{Daemon: d}
-		go daemons[i].keepRunning(exits)
-	}
+	browser := newBrowserDaemon()
+	go browser.keepRunning(exits)
 
 	ticker := time.NewTicker(reportInterval)
 	defer ticker.Stop()
 	var lastSessions []sandbox.SessionState
 	for {
-		status := sandbox.WorkstationStatus{Clock: time.Now().Format(time.RFC3339)}
-		for _, d := range daemons {
-			status.Daemons = append(status.Daemons, d.state())
+		status := sandbox.WorkstationStatus{
+			Clock:   time.Now().Format(time.RFC3339),
+			Browser: browser.state(),
 		}
 		if sessions, err := sessionStates(); err == nil {
 			lastSessions = sessions
@@ -131,14 +224,17 @@ func run() error {
 // keepRunning starts the daemon, and again each time it exits.
 func (d *daemon) keepRunning(exits *exitTable) {
 	for {
-		cmd := exec.Command(d.Command[0], d.Command[1:]...)
-		cmd.Dir = sandbox.HomePath
+		cmd := exec.Command(d.command[0], d.command[1:]...)
+		cmd.Dir = d.dir
+		if len(d.env) > 0 {
+			cmd.Env = d.env
+		}
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 		// Its own process group, so leftover children are ended before restart.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		done, err := exits.start(cmd)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "supervisor: starting %s: %v\n", d.Pack, err)
+			fmt.Fprintf(os.Stderr, "supervisor: starting %s: %v\n", d.name, err)
 			d.set(nil, "it did not start")
 		} else {
 			proc := cmd.Process
@@ -146,7 +242,7 @@ func (d *daemon) keepRunning(exits *exitTable) {
 			d.set(proc, "")
 			status := <-done
 			d.set(nil, "it exited")
-			fmt.Fprintf(os.Stderr, "supervisor: %s exited (%s)\n", d.Pack, status)
+			fmt.Fprintf(os.Stderr, "supervisor: %s exited (%s)\n", d.name, status)
 			endProcessGroup(pid)
 			proc.Release()
 		}
@@ -177,16 +273,16 @@ func (d *daemon) set(p *os.Process, err string) {
 }
 
 // state is whether the daemon accepts connections on its readiness port.
-func (d *daemon) state() sandbox.DaemonState {
+func (d *daemon) state() sandbox.BrowserState {
 	d.mu.Lock()
 	running, lastErr := d.process != nil, d.lastErr
 	d.mu.Unlock()
-	s := sandbox.DaemonState{Pack: d.Pack}
+	var s sandbox.BrowserState
 	if !running {
 		s.Error = lastErr
 		return s
 	}
-	c, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(d.ReadinessPort)), 500*time.Millisecond)
+	c, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(d.readinessPort)), 500*time.Millisecond)
 	if err != nil {
 		s.Error = "not accepting connections yet"
 		return s
@@ -268,14 +364,11 @@ type homeFiles struct {
 }
 
 // serverNames are the names of the MCP servers the sandbox has: the one
-// by which an agent tells its user of its state, which every sandbox
-// has; its packs'; and the one by which an agent runs Host Tools where
-// the sandbox is given some.
+// by which an agent tells its user of its state and the one by which it
+// drives the Web Test Browser, which every sandbox has; and the one by
+// which an agent runs Host Tools where the sandbox is given some.
 func serverNames(cfg sandbox.SupervisorConfig) []string {
-	names := []string{sandbox.StateServer}
-	for _, s := range cfg.MCPServers {
-		names = append(names, s.Name)
-	}
+	names := []string{sandbox.StateServer, sandbox.BrowserServer}
 	if cfg.HostTools != nil {
 		names = append(names, sandbox.HostToolServer)
 	}

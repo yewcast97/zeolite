@@ -21,7 +21,6 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/sandboximage"
 )
@@ -714,7 +713,7 @@ func TestStopKeepsASandboxWhoseContainersWereNotRemoved(t *testing.T) {
 	}
 	failRemove = true
 	opts, _ := testStartOptions()
-	if err := o.Start(context.Background(), testSandboxConfig("s2"), nil, opts); err == nil || !strings.Contains(err.Error(), "removing leftover containers") {
+	if err := o.Start(context.Background(), testSandboxConfig("s2"), opts); err == nil || !strings.Contains(err.Error(), "removing leftover containers") {
 		t.Errorf("Start with failing pre-start removal = %v, want removal error", err)
 	}
 }
@@ -903,16 +902,9 @@ func TestStartStopFullLifecycle(t *testing.T) {
 	if err := o.LoadBackstop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	browserPack := pack.Manifest{
-		Name:          "web-test-browser",
-		Title:         "Web Test Browser",
-		DaemonProcess: &pack.DaemonProcess{Command: []string{"chromium"}, ReadinessPort: 9222},
-		MCPBridge:     &pack.MCPBridge{Name: "browser", Command: []string{"playwright-mcp"}},
-	}
 	cfg := testSandboxConfig("s1")
-	cfg.Packs = []string{browserPack.Name}
 	opts, carrier := testStartOptions()
-	if err := o.Start(context.Background(), cfg, []pack.Manifest{browserPack}, opts); err != nil {
+	if err := o.Start(context.Background(), cfg, opts); err != nil {
 		t.Fatal(err)
 	}
 
@@ -921,7 +913,7 @@ func TestStartStopFullLifecycle(t *testing.T) {
 	if ws == nil {
 		t.Fatal("workstation container not found")
 	}
-	ws.pushLog(`{"status":{"clock":"2026-12-04T15:00:00+09:00","daemons":[{"pack":"web-test-browser","ready":false,"error":"it exited: status 9"},{"pack":"Fake","error":"forged"}]}}`)
+	ws.pushLog(`{"status":{"clock":"2026-12-04T15:00:00+09:00","browser":{"ready":false,"error":"it exited: status 9"}}}`)
 	ws.pushLog(`{"mcpCall":{"server":"browser","fromAgent":true,"method":"tools/call","summary":"ok"}}`)
 	ws.pushLog(`{"mcpCall":{"server":"forged-server","fromAgent":true,"method":"evil","summary":"drop"}}`)
 
@@ -940,7 +932,7 @@ func TestStartStopFullLifecycle(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(wsUpdates) == 0 || wsUpdates[0].Clock != "2026-12-04T15:00:00+09:00" || len(wsUpdates[0].Daemons) != 1 || wsUpdates[0].Daemons[0].Error != "it exited" {
+	if len(wsUpdates) == 0 || wsUpdates[0].Clock != "2026-12-04T15:00:00+09:00" || wsUpdates[0].Browser.Ready || wsUpdates[0].Browser.Error != "it exited" {
 		t.Errorf("unexpected sanitized workstation updates: %+v", wsUpdates)
 	}
 	if len(mcpCalls) != 1 || mcpCalls[0].Server != "browser" {
@@ -985,7 +977,7 @@ func TestUnexpectedWorkstationExitEndsTheSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts, carrier := testStartOptions()
-	if err := o.Start(context.Background(), testSandboxConfig("s1"), nil, opts); err != nil {
+	if err := o.Start(context.Background(), testSandboxConfig("s1"), opts); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1041,7 +1033,7 @@ func TestStopWaitsForLinkHandlerToReturn(t *testing.T) {
 		<-releaseLink
 		close(linkReturned)
 	}
-	if err := o.Start(context.Background(), testSandboxConfig("s1"), nil, opts); err != nil {
+	if err := o.Start(context.Background(), testSandboxConfig("s1"), opts); err != nil {
 		t.Fatal(err)
 	}
 	<-linkStarted
@@ -1100,7 +1092,7 @@ func TestStopCancelingStartReportsStoppedNotError(t *testing.T) {
 	startErr := make(chan error, 1)
 	opts, _ := testStartOptions()
 	go func() {
-		startErr <- o.Start(context.Background(), testSandboxConfig("s1"), nil, opts)
+		startErr <- o.Start(context.Background(), testSandboxConfig("s1"), opts)
 	}()
 
 	<-gkStarted
@@ -1155,7 +1147,7 @@ func TestStopRacingCarryStopsCarrier(t *testing.T) {
 
 	startErr := make(chan error, 1)
 	go func() {
-		startErr <- o.Start(context.Background(), testSandboxConfig("s1"), nil, opts)
+		startErr <- o.Start(context.Background(), testSandboxConfig("s1"), opts)
 	}()
 	<-inCarry
 	stopDone := make(chan struct{})
@@ -1229,7 +1221,7 @@ func TestStopDuringEnsureWorkstationImageHasNoRace(t *testing.T) {
 	startErr := make(chan error, 1)
 	opts, _ := testStartOptions()
 	go func() {
-		startErr <- o.Start(context.Background(), testSandboxConfig("s1"), nil, opts)
+		startErr <- o.Start(context.Background(), testSandboxConfig("s1"), opts)
 	}()
 
 	<-inWSBuild
@@ -1293,7 +1285,7 @@ func TestStopRacingContainerCreateRemovesLeakedContainer(t *testing.T) {
 			startErr := make(chan error, 1)
 			opts, _ := testStartOptions()
 			go func() {
-				startErr <- o.Start(context.Background(), testSandboxConfig("s1"), nil, opts)
+				startErr <- o.Start(context.Background(), testSandboxConfig("s1"), opts)
 			}()
 
 			<-createdOnDaemon
@@ -1416,7 +1408,7 @@ func TestTenStartsAndStopsLeakNoGoroutines(t *testing.T) {
 	// Warm up one cycle, then close idle keep-alive HTTP connections so
 	// pooled transport goroutines do not skew the goroutine delta.
 	opts, _ := testStartOptions()
-	if err := o.Start(context.Background(), testSandboxConfig("warm"), nil, opts); err != nil {
+	if err := o.Start(context.Background(), testSandboxConfig("warm"), opts); err != nil {
 		t.Fatal(err)
 	}
 	o.Stop(context.Background(), "warm")
@@ -1427,7 +1419,7 @@ func TestTenStartsAndStopsLeakNoGoroutines(t *testing.T) {
 	for i := range 10 {
 		id := fmt.Sprintf("s-%d", i)
 		opts, _ := testStartOptions()
-		if err := o.Start(context.Background(), testSandboxConfig(id), nil, opts); err != nil {
+		if err := o.Start(context.Background(), testSandboxConfig(id), opts); err != nil {
 			t.Fatalf("start %d: %v", i, err)
 		}
 		o.Stop(context.Background(), id)
@@ -1462,7 +1454,7 @@ func TestTunEOFAndLargeStderrDoNotHangStart(t *testing.T) {
 	d.onTun = func(conn io.Writer) bool { return false }
 	opts, _ := testStartOptions()
 	start := time.Now()
-	err = o.Start(context.Background(), testSandboxConfig("tun-eof"), nil, opts)
+	err = o.Start(context.Background(), testSandboxConfig("tun-eof"), opts)
 	if err == nil || !strings.Contains(err.Error(), "TUN device was not made") {
 		t.Errorf("tun EOF gave %v, want TUN error", err)
 	}
@@ -1477,7 +1469,7 @@ func TestTunEOFAndLargeStderrDoNotHangStart(t *testing.T) {
 		return true
 	}
 	opts, _ = testStartOptions()
-	if err := o.Start(context.Background(), testSandboxConfig("tun-big"), nil, opts); err != nil {
+	if err := o.Start(context.Background(), testSandboxConfig("tun-big"), opts); err != nil {
 		t.Fatalf("tun with large stderr failed: %v", err)
 	}
 	o.Stop(context.Background(), "tun-big")
@@ -1520,11 +1512,11 @@ func TestInstancesAreIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts, _ := testStartOptions()
-	if err := oA.Start(context.Background(), testSandboxConfig("sa"), nil, opts); err != nil {
+	if err := oA.Start(context.Background(), testSandboxConfig("sa"), opts); err != nil {
 		t.Fatal(err)
 	}
 	opts2, _ := testStartOptions()
-	if err := oPath.Start(context.Background(), testSandboxConfig("sb"), nil, opts2); err != nil {
+	if err := oPath.Start(context.Background(), testSandboxConfig("sb"), opts2); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1587,7 +1579,7 @@ func TestRemoveHomeAndStartMutuallyExclude(t *testing.T) {
 	<-inDelete
 
 	opts, _ := testStartOptions()
-	if err := o.Start(context.Background(), testSandboxConfig("s1"), nil, opts); err == nil || !strings.Contains(err.Error(), "Home is being deleted") {
+	if err := o.Start(context.Background(), testSandboxConfig("s1"), opts); err == nil || !strings.Contains(err.Error(), "Home is being deleted") {
 		t.Errorf("Start during RemoveHome = %v, want refusal", err)
 	}
 	if err := o.RemoveHome(context.Background(), "s1"); err == nil || !strings.Contains(err.Error(), "already being deleted") {
@@ -1597,7 +1589,7 @@ func TestRemoveHomeAndStartMutuallyExclude(t *testing.T) {
 	if err := <-removeDone; err != nil {
 		t.Fatalf("RemoveHome failed: %v", err)
 	}
-	if err := o.Start(context.Background(), testSandboxConfig("s1"), nil, opts); err != nil {
+	if err := o.Start(context.Background(), testSandboxConfig("s1"), opts); err != nil {
 		t.Fatalf("Start after RemoveHome failed: %v", err)
 	}
 	o.Stop(context.Background(), "s1")
@@ -1640,7 +1632,7 @@ func TestStartChecksVMCPUsEarly(t *testing.T) {
 	cfg := testSandboxConfig("s1")
 	cfg.Resources.CPUs = 4
 	opts, _ := testStartOptions()
-	if err := o.Start(context.Background(), cfg, nil, opts); err == nil || !strings.Contains(err.Error(), "VM has 2") {
+	if err := o.Start(context.Background(), cfg, opts); err == nil || !strings.Contains(err.Error(), "VM has 2") {
 		t.Errorf("Start with 4 CPUs on 2-CPU VM = %v, want early refusal", err)
 	}
 	d.mu.Lock()
@@ -1747,7 +1739,7 @@ func TestTimezoneTimeoutMessageDiffersFromGatekeeperReadiness(t *testing.T) {
 		TimezoneProbeURL: "https://ipapi.co/timezone",
 	}
 	opts, _ := testStartOptions()
-	err = o.Start(context.Background(), cfg, nil, opts)
+	err = o.Start(context.Background(), cfg, opts)
 	if err == nil {
 		t.Fatal("Start succeeded without timezone answer")
 	}
@@ -1782,7 +1774,7 @@ func TestAutoTimezoneUsesSandboxValidTimezone(t *testing.T) {
 			TimezoneProbeURL: "https://ipapi.co/timezone",
 		}
 		opts, _ := testStartOptions()
-		return o.Start(context.Background(), cfg, nil, opts)
+		return o.Start(context.Background(), cfg, opts)
 	}
 
 	for _, bad := range []string{"Local", "Factory", "localtime", "posixrules", "posix/UTC", "right/UTC", "europe/berlin"} {

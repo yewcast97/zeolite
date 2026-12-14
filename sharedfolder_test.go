@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"zeolite/internal/hosttool"
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/sharedfolder"
 )
@@ -140,12 +139,8 @@ func TestATestRunDoesNotJudgeTheUsersSharedFolderRoot(t *testing.T) {
 // never while a start that mounts it is under way. It also succeeds
 // when the VM is not connected.
 func TestASharedFolderIsNotDeletedWhileItIsMounted(t *testing.T) {
-	catalog, err := pack.NewCatalog()
-	if err != nil {
-		t.Fatal(err)
-	}
 	root := filepath.Join(t.TempDir(), "zeolite", "shared.noindex")
-	b := newBackend(t.TempDir(), root, t.TempDir(), "testinstance", catalog, func(sandbox.Update) {})
+	b := newBackend(t.TempDir(), root, t.TempDir(), "testinstance", func(sandbox.Update) {})
 	if _, err := b.folders.Prepare(); err != nil {
 		t.Fatal(err)
 	}
@@ -193,12 +188,8 @@ func TestASharedFolderIsNotDeletedWhileItIsMounted(t *testing.T) {
 // is released across the disk walk: a concurrent Start or delete on the
 // same folder is refused, while another folder can be deleted right away.
 func TestRemoveSharedFolderBlocksSameFolderWithoutHoldingLock(t *testing.T) {
-	catalog, err := pack.NewCatalog()
-	if err != nil {
-		t.Fatal(err)
-	}
 	root := filepath.Join(t.TempDir(), "zeolite", "shared.noindex")
-	b := newBackend(t.TempDir(), root, t.TempDir(), "testinstance", catalog, func(sandbox.Update) {})
+	b := newBackend(t.TempDir(), root, t.TempDir(), "testinstance", func(sandbox.Update) {})
 	fake := &fakeOrchestrator{mounted: true}
 	b.orch = fake
 	b.vmReady = true

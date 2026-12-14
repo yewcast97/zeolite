@@ -3,7 +3,6 @@ package sandboximage
 import (
 	"archive/tar"
 	"bytes"
-	"encoding/json"
 	"io"
 	"os"
 	"os/exec"
@@ -11,8 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"zeolite/internal/pack"
 )
 
 // dockerfile is the Dockerfile of an image's context.
@@ -28,15 +25,6 @@ func dockerfile(i Image) string {
 			return string(data)
 		}
 	}
-}
-
-func manifest(t *testing.T, yaml string) pack.Manifest {
-	t.Helper()
-	m, err := pack.Parse([]byte(yaml))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return m
 }
 
 func TestGatekeeperImage(t *testing.T) {
@@ -55,87 +43,107 @@ func TestGatekeeperImage(t *testing.T) {
 	}
 }
 
-func TestWorkstationImageHasThePacksLayers(t *testing.T) {
-	browser := manifest(t, "name: browser\ntitle: Browser\nruntimeLayer:\n  packages: [chromium, fonts-liberation]\n  run: ['npm install --global \"some-tool\"']\n  files: {/usr/local/lib/tool/run.py: 'print(1)'}\n")
-	plain := manifest(t, "name: aaa-plain\ntitle: Plain\n")
+func TestWorkstationImage(t *testing.T) {
+	arm, err := Workstation("arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	armAlias, err := Workstation("aarch64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if arm.Tag != armAlias.Tag || !strings.HasPrefix(arm.Tag, "zeolite-workstation:") {
+		t.Errorf("tags %q and %q", arm.Tag, armAlias.Tag)
+	}
+	amd, err := Workstation("amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(amd.Tag, "zeolite-workstation:") {
+		t.Errorf("amd64 tag %q", amd.Tag)
+	}
+	if _, err := Workstation("riscv64"); err == nil {
+		t.Error("an architecture with no binary got an image")
+	}
 
-	base, err := Workstation("arm64", nil)
-	if err != nil {
-		t.Fatal(err)
+	// Context contains Dockerfile, supervisor, and profile with no duplicates.
+	tr := tar.NewReader(bytes.NewReader(arm.Context))
+	seen := map[string]int{}
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[h.Name]++
 	}
-	with, err := Workstation("arm64", []pack.Manifest{browser, plain})
-	if err != nil {
-		t.Fatal(err)
+	for _, want := range []string{"Dockerfile", "supervisor", "profile"} {
+		if seen[want] != 1 {
+			t.Errorf("context has %d entries for %q, want 1", seen[want], want)
+		}
 	}
-	if base.Tag == with.Tag {
-		t.Error("a pack with layers did not change the image's tag")
+	if len(seen) != 3 {
+		t.Errorf("unexpected context entries: %v", seen)
 	}
-	df := dockerfile(with)
+
+	df := dockerfile(arm)
 	for _, want := range []string{
-		"apt-get install -y --no-install-recommends chromium fonts-liberation",
-		`RUN ["/bin/sh", "-c", "npm install --global \"some-tool\""]`,
-		"USER 1000:1000",
-		`ENTRYPOINT ["/usr/local/bin/supervisor", "run"]`,
-		"COPY profile /etc/profile.d/zeolite.sh",
+		"RUN npm install --global @playwright/mcp@0.0.85",
+		"COPY supervisor " + SupervisorPath,
+		"COPY profile " + profilePath,
 		"NPM_CONFIG_PREFIX=/workspace/.npm-global",
-		` "/usr/local/lib/tool/run.py"`,
+		"USER " + WorkstationUser,
+		`ENTRYPOINT ["/usr/local/bin/supervisor", "run"]`,
 	} {
 		if !strings.Contains(df, want) {
 			t.Errorf("the Dockerfile lacks %q:\n%s", want, df)
 		}
 	}
-	// Packs run as root at build time, and the image ends as the agent's user.
-	if strings.Index(df, "chromium") > strings.Index(df, "USER 1000:1000") {
-		t.Error("the pack's layer comes after the switch to the workstation's user")
+	if strings.Contains(df, "--create-home") {
+		t.Errorf("workstation Dockerfile creates /workspace via useradd:\n%s", df)
 	}
 
-	// A pack's own global packages are installed where the image keeps
-	// them: npm is sent under the home only once the packs are in.
-	if strings.Index(df, "some-tool") > strings.Index(df, "NPM_CONFIG_PREFIX") {
-		t.Error("npm is sent under the home before the packs' layers")
+	// @playwright/mcp is installed globally before npm is redirected into
+	// /workspace and before supervisor is copied, so rebuilding supervisor
+	// reuses the cached apt and npm layers.
+	npmIdx := strings.Index(df, "@playwright/mcp@0.0.85")
+	supIdx := strings.Index(df, "COPY supervisor "+SupervisorPath)
+	prefixIdx := strings.Index(df, "NPM_CONFIG_PREFIX")
+	userIdx := strings.Index(df, "USER "+WorkstationUser)
+	if !(npmIdx > 0 && npmIdx < supIdx && supIdx < prefixIdx && prefixIdx < userIdx) {
+		t.Errorf("unexpected layer ordering in Dockerfile:\n%s", df)
 	}
 
-	// The image's /workspace is left empty and the agent's by the last
-	// step as root, after every pack's layer: an empty Home takes its
-	// owner and its mode, and nothing a pack wrote there.
+	// /workspace and /tmp are left empty with proper ownership/mode before USER.
 	home := "RUN rm -rf /workspace && install -d -o 1000 -g 1000 -m 0755 /workspace"
-	if at := strings.Index(df, home); at < 0 || at < strings.Index(df, "some-tool") || at > strings.Index(df, "USER 1000:1000") {
-		t.Errorf("the Dockerfile does not empty /workspace for the agent after the packs' layers and before the switch of user:\n%s", df)
+	if at := strings.Index(df, home); at < 0 || at < supIdx || at > userIdx {
+		t.Errorf("the Dockerfile does not empty /workspace before the switch of user:\n%s", df)
 	}
-	if bare := dockerfile(base); !strings.Contains(bare, home) || strings.Contains(bare, "--create-home") {
-		t.Errorf("a workstation without packs does not leave /workspace empty and the agent's:\n%s", bare)
-	}
-
-	// The image's /tmp is left empty and anyone's to write the same way:
-	// a workstation's /tmp is a volume made anew with it, which takes
-	// what the image's holds.
 	tmp := "RUN rm -rf /tmp && install -d -m 1777 /tmp"
-	if at := strings.Index(df, tmp); at < 0 || at < strings.Index(df, "some-tool") || at > strings.Index(df, "USER 1000:1000") {
-		t.Errorf("the Dockerfile does not empty /tmp after the packs' layers and before the switch of user:\n%s", df)
-	}
-
-	// A pack without layers, and the order of packs, change nothing.
-	reordered, _ := Workstation("arm64", []pack.Manifest{plain, browser})
-	onlyBrowser, _ := Workstation("arm64", []pack.Manifest{browser})
-	if reordered.Tag != with.Tag || onlyBrowser.Tag != with.Tag {
-		t.Errorf("tags %q, %q, %q differ for the same layers", with.Tag, reordered.Tag, onlyBrowser.Tag)
+	if at := strings.Index(df, tmp); at < 0 || at < supIdx || at > userIdx {
+		t.Errorf("the Dockerfile does not empty /tmp before the switch of user:\n%s", df)
 	}
 }
 
 // A workstation's user is not root and its root is read-only, so what
-// its work needs of Debian's packages is in every workstation's image,
-// whatever its packs: the compiler and make, Python's headers, the ssh
-// client, unzip and xz.
+// its work needs of Debian's packages — build tools, Python headers,
+// ssh, archive tools, and the built-in Web Test Browser — is in every
+// workstation's image.
 func TestEveryWorkstationImageHasWhatBuildsAndUnpacks(t *testing.T) {
-	base, err := Workstation("arm64", nil)
+	base, err := Workstation("arm64")
 	if err != nil {
 		t.Fatal(err)
 	}
 	df := dockerfile(base)
-	// The packages of the image's own step, which is its first.
-	install, _, _ := strings.Cut(df, "&& rm -rf /var/lib/apt/lists/*")
+	// The packages installed before supervisor is copied into the image.
+	install, _, _ := strings.Cut(df, "COPY supervisor ")
 	installed := strings.Fields(install)
-	for _, pkg := range []string{"build-essential", "python3-dev", "openssh-client", "unzip", "xz-utils"} {
+	for _, pkg := range []string{
+		"build-essential", "chromium", "fonts-liberation", "fonts-noto-cjk",
+		"python3-dev", "openssh-client", "unzip", "xz-utils",
+	} {
 		if !slices.Contains(installed, pkg) {
 			t.Errorf("the image's own step does not install %s:\n%s", pkg, install)
 		}
@@ -221,91 +229,6 @@ func TestTheProfileBeginsAPromptOnALineOfItsOwn(t *testing.T) {
 	}
 	if want := beginLine + ";status=$?|\x1b]133;L\a|7"; string(out) != want {
 		t.Errorf("at a prompt the shell does and prints %q, want %q", out, want)
-	}
-}
-
-// Pack file COPY instructions use valid JSON form, duplicate file contents
-// emit one tar entry, HTML operators in RUN are not escaped, and supervisor
-// is copied after the packs' layers.
-func TestWorkstationJSONInstructionsAndTarDeduplication(t *testing.T) {
-	p := pack.Manifest{
-		Name:  "tools",
-		Title: "Tools",
-		RuntimeLayer: pack.RuntimeLayer{
-			Files: map[string]string{
-				"/usr/local/lib/my tool/$a.py": "same content",
-				"/usr/local/lib/copy.py":       "same content",
-			},
-			Run: []string{"echo a && echo b > /dev/null\r\x01"},
-		},
-	}
-	img, err := Workstation("arm64", []pack.Manifest{p})
-	if err != nil {
-		t.Fatal(err)
-	}
-	df := dockerfile(img)
-	// Every pack COPY and RUN instruction is valid JSON, and HTML characters
-	// such as && and > are left unescaped.
-	var copyLines, runLines []string
-	for _, line := range strings.Split(df, "\n") {
-		switch {
-		case strings.HasPrefix(line, "COPY ["):
-			copyLines = append(copyLines, line)
-			var arr []string
-			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "COPY ")), &arr); err != nil || len(arr) != 2 {
-				t.Errorf("invalid JSON COPY line %q: %v", line, err)
-			}
-		case strings.HasPrefix(line, "RUN ["):
-			runLines = append(runLines, line)
-			var arr []string
-			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "RUN ")), &arr); err != nil || len(arr) != 3 {
-				t.Errorf("invalid JSON RUN line %q: %v", line, err)
-			}
-			if arr[2] != "echo a && echo b > /dev/null\r\x01" {
-				t.Errorf("RUN command decoded to %q", arr[2])
-			}
-			if strings.Contains(line, `\u0026`) || strings.Contains(line, `\u003e`) {
-				t.Errorf("RUN line HTML-escaped shell operators: %s", line)
-			}
-		}
-	}
-	if len(copyLines) != 2 {
-		t.Fatalf("got %d JSON COPY lines, want 2:\n%s", len(copyLines), df)
-	}
-	if len(runLines) != 1 {
-		t.Fatalf("got %d JSON RUN lines, want 1:\n%s", len(runLines), df)
-	}
-	// Identical pack file contents emit only one tar entry.
-	tr := tar.NewReader(bytes.NewReader(img.Context))
-	seen := map[string]int{}
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		seen[h.Name]++
-		if seen[h.Name] > 1 {
-			t.Errorf("duplicate tar entry %q", h.Name)
-		}
-	}
-	fileEntries := 0
-	for name := range seen {
-		if strings.HasPrefix(name, "file-") {
-			fileEntries++
-		}
-	}
-	if fileEntries != 1 {
-		t.Errorf("got %d content tar entries for two identical files, want 1", fileEntries)
-	}
-	// Supervisor is copied after pack layers and before USER 1000:1000.
-	supIdx := strings.Index(df, "COPY supervisor "+SupervisorPath)
-	runIdx := strings.Index(df, "RUN [")
-	userIdx := strings.Index(df, "USER "+WorkstationUser)
-	if supIdx < 0 || runIdx < 0 || userIdx < 0 || !(runIdx < supIdx && supIdx < userIdx) {
-		t.Errorf("COPY supervisor should come after pack layers and before USER:\n%s", df)
 	}
 }
 

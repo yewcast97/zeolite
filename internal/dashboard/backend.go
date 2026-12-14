@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 
-	"zeolite/internal/pack"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/viewport"
 )
@@ -13,11 +12,9 @@ import (
 // main package implements it over Docker; tests implement it in memory.
 //
 // Its methods may be slow and are called off the main thread, except
-// Packs, Interfaces, Validate, Runtime and ACPBridgeCommand, which must
-// answer at once.
+// Interfaces, Validate, Runtime and ACPBridgeCommand, which must answer
+// at once.
 type Backend interface {
-	// Packs lists the Capability Packs a sandbox can enable.
-	Packs() []pack.Manifest
 	// Interfaces lists the interfaces of this Mac a sandbox could leave
 	// by now, for the form to offer among the Allowed Interfaces.
 	Interfaces() []Interface
@@ -57,14 +54,14 @@ type Backend interface {
 	// in it from there, its user types: the app installs no agent, and
 	// starts none in a session.
 	OpenTerminalSession(sandboxID, fromSessionID string) (TerminalConn, error)
-	// OpenBrowser opens a persistent connection to the browser of a pack in
-	// a sandbox, delivering Browser Tab updates via CDP target discovery
+	// OpenBrowser opens a persistent connection to a sandbox's Web Test
+	// Browser, delivering Browser Tab updates via CDP target discovery
 	// and opening or closing Browser Tabs on that same connection.
-	OpenBrowser(sandboxID string, p pack.Manifest) (BrowserConn, error)
-	// OpenViewport opens the Viewport Stream of a pack in a sandbox, on
-	// the Browser Tab of an ID, or on the browser's first where the ID
-	// is empty. It brings no Browser Tab to the front.
-	OpenViewport(sandboxID string, p pack.Manifest, tab string) (ViewportStream, error)
+	OpenBrowser(sandboxID string) (BrowserConn, error)
+	// OpenViewport opens the Viewport Stream of a sandbox's Web Test
+	// Browser, on the Browser Tab of an ID, or on the browser's first
+	// where the ID is empty. It brings no Browser Tab to the front.
+	OpenViewport(sandboxID, tab string) (ViewportStream, error)
 	// ACPBridgeCommand is the command line by which an ACP client on
 	// this Mac has an agent, named by its Agent Executable, started in a
 	// sandbox by the sandbox's ACP Bridge: what the Setup copies.
@@ -106,7 +103,7 @@ type TerminalConn interface {
 	ID() string
 }
 
-// BrowserConn is an open persistent connection to a pack's browser.
+// BrowserConn is an open persistent connection to a sandbox's Web Test Browser.
 type BrowserConn interface {
 	NextTabs(ctx context.Context) ([]viewport.BrowserTab, error)
 	NewTab(ctx context.Context, address string) (string, error)
