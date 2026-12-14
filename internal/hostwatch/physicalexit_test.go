@@ -830,3 +830,41 @@ func TestTheWatchdogConnectsOnlyThroughBoundProbes(t *testing.T) {
 		t.Errorf("the Host Watchdog binds in %d places and makes a probe's client in %d: want one of each", bound, clients)
 	}
 }
+
+// A Forget() arriving while o.look() is scanning physical interfaces
+// invalidates that in-flight snapshot so pre-wake interfaces never
+// populate readings after wake.
+func TestForgetDuringLookDiscardsPreWakeSnapshot(t *testing.T) {
+	_, o := newMac(t, en0)
+	inLook := make(chan struct{})
+	releaseLook := make(chan struct{})
+	o.look = func() ([]physicalInterface, error) {
+		close(inLook)
+		<-releaseLook
+		return []physicalInterface{en0}, nil
+	}
+
+	type result struct {
+		addrs []string
+		known bool
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		addrs, known := o.addresses("utun9", oneURL)
+		resCh <- result{addrs, known}
+	}()
+	<-inLook
+	o.forget()
+	close(releaseLook)
+
+	res := <-resCh
+	if res.known || len(res.addrs) != 0 {
+		t.Fatalf("addresses after Forget during look = (%v, %v), want (nil, false)", res.addrs, res.known)
+	}
+	o.mu.Lock()
+	readings := len(o.readings)
+	o.mu.Unlock()
+	if readings != 0 {
+		t.Errorf("pre-wake look populated %d readings after Forget, want 0", readings)
+	}
+}

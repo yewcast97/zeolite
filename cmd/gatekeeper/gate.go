@@ -441,7 +441,6 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 	g.expireHoldLocked()
 	byPhysical := g.butPhysical[g.iface] || g.onlyPhysical[g.iface]
 	if !a.matches || g.unexpectedLocked(a.exit) {
-		g.vouched = nil
 		// An address that is not expected is believed for a lease's
 		// duration at any gate, whatever its own lease lasts.
 		believed := start.Add(sandbox.LeaseDuration)
@@ -449,6 +448,7 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 			g.contradictLocked(start)
 			return
 		}
+		g.vouched = nil
 		if believed.After(g.mismatchUntil) {
 			g.mismatchUntil = believed
 		}
@@ -602,5 +602,14 @@ func (g *gate) lockLocked(reason sandbox.LockReason) {
 	}
 	g.open, g.reason, g.until = false, reason, time.Time{}
 	g.heldFrom, g.heldUntil = time.Time{}, time.Time{}
-	g.vouched = nil
+	if reason != sandbox.LockProbeUnanswered {
+		g.vouched = nil
+	} else {
+		now := g.now()
+		for u, at := range g.vouched {
+			if !now.Before(at.Add(g.belief())) || (!g.mismatchAt.IsZero() && !at.After(g.mismatchAt)) {
+				delete(g.vouched, u)
+			}
+		}
+	}
 }

@@ -2114,3 +2114,93 @@ func TestGateIncrementsLocksOnEveryHardLock(t *testing.T) {
 		t.Fatalf("after mismatch lock: %+v", g.telemetry())
 	}
 }
+
+// With quorum=2 and no Hold, periodic lapse() ticks every 333ms slot must
+// not wipe unexpired vouched votes while waiting for staggered probe URLs
+// to answer, whereas standing locks (HostCondition, ExitAddressMismatch)
+// still clear pre-lock votes.
+func TestGateQuorumRecoversAcrossStaggeredLapseSlots(t *testing.T) {
+	g, held, now := testGate()
+	g.quorum = 2
+	g.heartbeat(beat(true))
+
+	a1 := probeAnswer{url: "https://one.example.com/ip", exit: "203.0.113.7", matches: true, latency: 50 * time.Millisecond}
+	a2 := probeAnswer{url: "https://two.example.com/ip", exit: "203.0.113.7", matches: true, latency: 60 * time.Millisecond}
+	bad := probeAnswer{url: "https://two.example.com/ip", exit: "198.51.100.9", matches: false, latency: 70 * time.Millisecond}
+
+	// Startup: URL 1 answers, a 333ms slot tick calls lapse(), then URL 2 answers.
+	g.lapse()
+	g.answered(*now, 1, a1)
+	if g.telemetry().Open {
+		t.Fatal("single URL opened gate with quorum=2")
+	}
+	*now = now.Add(333 * time.Millisecond)
+	g.lapse()
+	g.answered(*now, 1, a2)
+	if !held.held || !g.telemetry().Open {
+		t.Fatalf("staggered quorum failed to open across lapse(): held=%v tel=%+v", held.held, g.telemetry())
+	}
+
+	// Temporary HostCondition lock clears pre-lock votes so 1 URL cannot reopen alone,
+	// then staggered recovery across lapse() succeeds once 2 distinct URLs answer.
+	*now = now.Add(333 * time.Millisecond)
+	g.heartbeat(beat(false))
+	if g.telemetry().Open || g.telemetry().LockReason != sandbox.LockHostCondition {
+		t.Fatalf("after HostCondition lock: %+v", g.telemetry())
+	}
+	*now = now.Add(333 * time.Millisecond)
+	g.heartbeat(beat(true))
+	g.lapse()
+	g.answered(*now, 1, a1)
+	if g.telemetry().Open {
+		t.Fatal("single URL reopened gate after HostCondition lock")
+	}
+	*now = now.Add(333 * time.Millisecond)
+	g.lapse()
+	g.answered(*now, 1, a2)
+	if !held.held || !g.telemetry().Open {
+		t.Fatalf("staggered quorum failed to recover after HostCondition lock: held=%v tel=%+v", held.held, g.telemetry())
+	}
+
+	// Temporary mismatch lock clears pre-lock votes, then staggered recovery succeeds.
+	*now = now.Add(333 * time.Millisecond)
+	g.answered(*now, 1, bad)
+	if g.telemetry().Open || g.telemetry().LockReason != sandbox.LockExitAddressMismatch {
+		t.Fatalf("after mismatch lock: %+v", g.telemetry())
+	}
+	*now = now.Add(sandbox.LeaseDuration)
+	g.heartbeat(beat(true))
+	g.lapse()
+	g.answered(*now, 1, a1)
+	if g.telemetry().Open {
+		t.Fatal("single URL reopened gate after mismatch")
+	}
+	*now = now.Add(333 * time.Millisecond)
+	g.lapse()
+	g.answered(*now, 1, a2)
+	if !held.held || !g.telemetry().Open {
+		t.Fatalf("staggered quorum failed to recover after mismatch: held=%v tel=%+v", held.held, g.telemetry())
+	}
+
+	// Expired lease recovery: both old votes expire and lapse() locks;
+	// then URL 1 answers, multiple 333ms lapse() ticks run, and URL 2
+	// answers to recover quorum with URL 1's still-fresh vote.
+	*now = now.Add(sandbox.LeaseDuration + time.Millisecond)
+	g.heartbeat(beat(true))
+	g.lapse()
+	if g.telemetry().Open || g.telemetry().LockReason != sandbox.LockProbeUnanswered {
+		t.Fatalf("after lease expiry: %+v", g.telemetry())
+	}
+	g.answered(*now, 1, a1)
+	if g.telemetry().Open {
+		t.Fatal("single URL reopened gate after lease expiry")
+	}
+	for range 3 {
+		*now = now.Add(333 * time.Millisecond)
+		g.lapse()
+	}
+	g.answered(*now, 1, a2)
+	if !held.held || !g.telemetry().Open {
+		t.Fatalf("staggered quorum failed to recover after expired lease: held=%v tel=%+v", held.held, g.telemetry())
+	}
+}

@@ -194,9 +194,16 @@ func settingsKey(gate sandbox.GateConfig) string {
 // sandbox that expects this Mac's physical exit address. It never waits: a
 // Round that is due is sent beside it.
 func (o *physicalExits) addresses(beside string, gate sandbox.GateConfig) (addrs []string, known bool) {
+	o.mu.Lock()
+	epoch := o.epoch
+	o.mu.Unlock()
 	physical, err := o.look()
 
 	o.mu.Lock()
+	if o.epoch != epoch {
+		o.mu.Unlock()
+		return nil, false
+	}
 	now := o.now()
 	// What nobody asked for is dropped.
 	for key, r := range o.readings {

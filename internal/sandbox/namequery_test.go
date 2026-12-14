@@ -266,3 +266,142 @@ func TestRebuildNameReplyFiltersAddressesAndHandlesTruncation(t *testing.T) {
 		t.Errorf("truncated reply = %+v (answers=%d)", parsedTrunc.Header, len(parsedTrunc.Answers))
 	}
 }
+
+func TestRebuildNameReplyFiltersPrivateAAAACNAMEAndSOA(t *testing.T) {
+	// 1. AAAA reply mixes non-public/IPv4-mapped IPv6 addresses with one public IPv6.
+	qAAAA := dnsmessage.Question{
+		Name:  dnsmessage.MustNewName("dual.example.com."),
+		Type:  dnsmessage.TypeAAAA,
+		Class: dnsmessage.ClassINET,
+	}
+	_, _, metaAAAA, ok := PrepareNameQuery(packQuery(t, dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: 0x1122, RecursionDesired: true},
+		Questions: []dnsmessage.Question{qAAAA},
+	}))
+	if !ok {
+		t.Fatal("PrepareNameQuery AAAA failed")
+	}
+	publicV6 := [16]byte{0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11}
+	nonPublicV6 := [][16]byte{
+		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},                         // ::1
+		{0xfd, 0x12, 0x34, 0x56, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},             // ULA fc00::/7
+		{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},                   // link-local fe80::/10
+		{0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1},            // NAT64 64:ff9b::/96
+		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 1},               // ::ffff:192.168.1.1
+		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 10},              // ::ffff:203.0.113.10
+		{0x20, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},             // Teredo 2001::/32
+		{0x20, 0x02, 0xc0, 0xa8, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},       // 6to4 2002::/16
+	}
+	var aaaaAnswers []dnsmessage.Resource
+	for _, ip := range nonPublicV6 {
+		aaaaAnswers = append(aaaaAnswers, dnsmessage.Resource{
+			Header: dnsmessage.ResourceHeader{Name: qAAAA.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.AAAAResource{AAAA: ip},
+		})
+	}
+	aaaaAnswers = append(aaaaAnswers, dnsmessage.Resource{
+		Header: dnsmessage.ResourceHeader{Name: qAAAA.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60},
+		Body:   &dnsmessage.AAAAResource{AAAA: publicV6},
+	})
+	soa := dnsmessage.Resource{
+		Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("corp.internal."), Type: dnsmessage.TypeSOA, Class: dnsmessage.ClassINET, TTL: 60},
+		Body: &dnsmessage.SOAResource{
+			NS:   dnsmessage.MustNewName("ns1.corp.internal."),
+			MBox: dnsmessage.MustNewName("hostmaster.corp.internal."),
+		},
+	}
+	rawAAAA := packQuery(t, dnsmessage.Message{
+		Header:      dnsmessage.Header{ID: metaAAAA.UpstreamID(), Response: true, RecursionDesired: true, RecursionAvailable: true},
+		Questions:   []dnsmessage.Question{qAAAA},
+		Answers:     aaaaAnswers,
+		Authorities: []dnsmessage.Resource{soa},
+	})
+	rebuilt, ok := RebuildNameReply(metaAAAA, rawAAAA, true, 512)
+	if !ok {
+		t.Fatal("RebuildNameReply AAAA failed")
+	}
+	var parsed dnsmessage.Message
+	if err := parsed.Unpack(rebuilt); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Answers) != 1 {
+		t.Fatalf("kept AAAA answers = %d, want 1", len(parsed.Answers))
+	}
+	if got := parsed.Answers[0].Body.(*dnsmessage.AAAAResource).AAAA; got != publicV6 {
+		t.Errorf("kept AAAA = %x, want %x", got, publicV6)
+	}
+	if len(parsed.Authorities) != 0 {
+		t.Errorf("positive reply kept %d SOA authorities, want 0", len(parsed.Authorities))
+	}
+
+	// 2. All addresses stripped: leading internal CNAME and SOA are stripped too
+	// while keeping RCodeSuccess (clean NODATA so dual-stack resolvers do not abort).
+	qA := dnsmessage.Question{
+		Name:  dnsmessage.MustNewName("alias.corp.internal."),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}
+	_, _, metaA, ok := PrepareNameQuery(packQuery(t, dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: 0x3344, RecursionDesired: true},
+		Questions: []dnsmessage.Question{qA},
+	}))
+	if !ok {
+		t.Fatal("PrepareNameQuery A failed")
+	}
+	rawPrivate := packQuery(t, dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: metaA.UpstreamID(), Response: true, RecursionDesired: true, RecursionAvailable: true},
+		Questions: []dnsmessage.Question{qA},
+		Answers: []dnsmessage.Resource{
+			{
+				Header: dnsmessage.ResourceHeader{Name: qA.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName("db-01.corp.internal.")},
+			},
+			{
+				Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("db-01.corp.internal."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.AResource{A: [4]byte{10, 0, 0, 5}},
+			},
+		},
+		Authorities: []dnsmessage.Resource{soa},
+	})
+	rebuiltPrivate, ok := RebuildNameReply(metaA, rawPrivate, false, 512)
+	if !ok {
+		t.Fatal("RebuildNameReply private A failed")
+	}
+	var parsedPrivate dnsmessage.Message
+	if err := parsedPrivate.Unpack(rebuiltPrivate); err != nil {
+		t.Fatal(err)
+	}
+	if parsedPrivate.RCode != dnsmessage.RCodeSuccess || len(parsedPrivate.Answers) != 0 || len(parsedPrivate.Authorities) != 0 {
+		t.Errorf("stripped private reply = RCode:%v answers:%d auth:%d, want NOERROR 0 0",
+			parsedPrivate.RCode, len(parsedPrivate.Answers), len(parsedPrivate.Authorities))
+	}
+
+	// 3. Genuine negative reply (NXDOMAIN or NODATA with no addresses) keeps IN SOA.
+	rawNeg := packQuery(t, dnsmessage.Message{
+		Header:      dnsmessage.Header{ID: metaA.UpstreamID(), Response: true, RCode: dnsmessage.RCodeNameError, RecursionDesired: true, RecursionAvailable: true},
+		Questions:   []dnsmessage.Question{qA},
+		Authorities: []dnsmessage.Resource{soa},
+	})
+	rebuiltNeg, ok := RebuildNameReply(metaA, rawNeg, false, 512)
+	if !ok {
+		t.Fatal("RebuildNameReply NXDOMAIN failed")
+	}
+	var parsedNeg dnsmessage.Message
+	if err := parsedNeg.Unpack(rebuiltNeg); err != nil {
+		t.Fatal(err)
+	}
+	if parsedNeg.RCode != dnsmessage.RCodeNameError || len(parsedNeg.Authorities) != 1 {
+		t.Errorf("negative reply = RCode:%v auth:%d, want NXDOMAIN with 1 SOA", parsedNeg.RCode, len(parsedNeg.Authorities))
+	}
+
+	// 4. Malformed upstream replies with non-zero OpCode or Truncated=true are rejected.
+	for name, hdr := range map[string]dnsmessage.Header{
+		"non-zero opcode": {ID: metaA.UpstreamID(), Response: true, OpCode: 2},
+		"truncated TCP":   {ID: metaA.UpstreamID(), Response: true, Truncated: true},
+	} {
+		rawBad := packQuery(t, dnsmessage.Message{Header: hdr, Questions: []dnsmessage.Question{qA}})
+		if _, ok := RebuildNameReply(metaA, rawBad, false, 512); ok {
+			t.Errorf("%s: RebuildNameReply accepted invalid upstream header", name)
+		}
+	}
+}

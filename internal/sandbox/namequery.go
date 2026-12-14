@@ -122,14 +122,17 @@ func PrepareNameQuery(raw []byte) (cleanQuery, refusedReply []byte, meta NameQue
 // RebuildNameReply validates an upstream reply from the Resolver
 // against meta and rebuilds a clean DNS response with the caller's
 // original transaction ID. Non-public A records are removed unless
-// standIns permits 198.18.0.0/15 stand-in addresses. Extra sections
-// other than IN SOA negative-caching authorities are stripped. When
-// maxBytes > 0 and the rebuilt reply exceeds maxBytes, a clean
-// truncated reply is returned so the caller retries over TCP.
+// standIns permits 198.18.0.0/15 stand-in addresses; non-public and
+// IPv4-mapped AAAA records are always removed. If all address records
+// in a reply were removed, leading CNAME chains and SOA authorities are
+// stripped too. Extra sections other than IN SOA negative-caching
+// authorities on genuine negative replies are stripped. When maxBytes > 0
+// and the rebuilt reply exceeds maxBytes, a clean truncated reply is
+// returned so the caller retries over TCP.
 func RebuildNameReply(meta NameQuery, rawReply []byte, standIns bool, maxBytes int) ([]byte, bool) {
 	var p dnsmessage.Parser
 	rhdr, err := p.Start(rawReply)
-	if err != nil || !rhdr.Response || rhdr.ID != meta.upstreamID {
+	if err != nil || !rhdr.Response || rhdr.ID != meta.upstreamID || rhdr.OpCode != 0 || rhdr.Truncated {
 		return nil, false
 	}
 	qs, err := p.AllQuestions()
@@ -147,6 +150,8 @@ func RebuildNameReply(meta NameQuery, rawReply []byte, standIns bool, maxBytes i
 	}
 
 	var answers []dnsmessage.Resource
+	hadAddr := false
+	keptAddr := 0
 	for {
 		ah, err := p.AnswerHeader()
 		if errors.Is(err, dnsmessage.ErrSectionDone) {
@@ -167,9 +172,11 @@ func RebuildNameReply(meta NameQuery, rawReply []byte, standIns bool, maxBytes i
 			if err != nil {
 				return nil, false
 			}
+			hadAddr = true
 			if !CarriesTo(netip.AddrFrom4(r.A), standIns) {
 				continue
 			}
+			keptAddr++
 			answers = append(answers, dnsmessage.Resource{
 				Header: ah,
 				Body:   &dnsmessage.AResource{A: r.A},
@@ -179,6 +186,12 @@ func RebuildNameReply(meta NameQuery, rawReply []byte, standIns bool, maxBytes i
 			if err != nil {
 				return nil, false
 			}
+			hadAddr = true
+			addr := netip.AddrFrom16(r.AAAA)
+			if addr.Is4In6() || !PublicAddress(addr) {
+				continue
+			}
+			keptAddr++
 			answers = append(answers, dnsmessage.Resource{
 				Header: ah,
 				Body:   &dnsmessage.AAAAResource{AAAA: r.AAAA},
@@ -198,8 +211,12 @@ func RebuildNameReply(meta NameQuery, rawReply []byte, standIns bool, maxBytes i
 			}
 		}
 	}
+	if hadAddr && keptAddr == 0 {
+		answers = nil
+	}
 
 	var authorities []dnsmessage.Resource
+	keepSOA := len(answers) == 0 && !hadAddr
 	for {
 		ah, err := p.AuthorityHeader()
 		if errors.Is(err, dnsmessage.ErrSectionDone) {
@@ -208,7 +225,7 @@ func RebuildNameReply(meta NameQuery, rawReply []byte, standIns bool, maxBytes i
 		if err != nil {
 			return nil, false
 		}
-		if ah.Class == dnsmessage.ClassINET && ah.Type == dnsmessage.TypeSOA {
+		if keepSOA && ah.Class == dnsmessage.ClassINET && ah.Type == dnsmessage.TypeSOA {
 			r, err := p.SOAResource()
 			if err != nil {
 				return nil, false

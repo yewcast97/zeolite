@@ -202,6 +202,10 @@ type CarrierJudgement struct {
 	// Carrier refuses to dial while current.
 	ExitAddress           string   `json:"exitAddress,omitempty"`
 	PhysicalExitAddresses []string `json:"physicalExitAddresses,omitempty"`
+	// Suspend is true while the Mac is going to sleep or asleep: the
+	// Carrier ends every flow (probe flows and flows awaiting a lease
+	// included) and admits none until a judgement with Suspend false.
+	Suspend bool `json:"suspend,omitempty"`
 	// Ack, when non-zero, asks the Carrier to echo Ack in a CarrierReport
 	// once this judgement has been applied and any ended flows reset.
 	Ack uint64 `json:"ack,omitempty"`

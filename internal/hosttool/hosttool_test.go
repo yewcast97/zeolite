@@ -809,40 +809,37 @@ func TestARunEndsWithEveryProcessItStarted(t *testing.T) {
 	}
 	gone(t, w.pidIn("left"), "the process a run left behind")
 
-	// A program that puts a process in a group of its own is not ended
-	// with the run: the run is over all the same, with what was printed
-	// until then, and that process is still under the Wall.
+	// The Wall denies setsid and setpgid, so a program that tries to put
+	// a child in a new session or process group cannot escape the run's
+	// process group: when the run ends, the child ends with it.
 	if _, err := os.Stat("/usr/bin/perl"); err != nil {
-		t.Skip("this Mac has no perl to leave a process group with")
+		t.Skip("this Mac has no perl to test setsid and setpgid with")
 	}
 	start = time.Now()
-	result = w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/usr/bin/perl", "-e", `use POSIX; $| = 1; print "before\n"; exit if fork; POSIX::setsid(); open(F, ">escaped"); print F "$$\n"; close F; sleep 20; print "late\n"`}})
+	result = w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/usr/bin/perl", "-e", `use POSIX; $| = 1; my $c = fork(); if ($c == 0) { POSIX::setsid(); open(F, ">escaped"); print F "$$\n"; close F; sleep 20; print "late\n"; exit 0; } select(undef, undef, undef, 0.02) until -s "escaped"; print "before\n";`}})
 	if result.ExitCode != 0 || result.Stdout != "before\n" {
-		t.Errorf("a run whose program left a process in another group: %+v", result)
+		t.Errorf("a run whose child tried setsid: %+v", result)
 	}
 	if took := time.Since(start); took > 10*time.Second {
-		t.Errorf("a run whose program left its group took %s", took)
+		t.Errorf("a run whose child tried setsid took %s", took)
 	}
-	if escaped := w.pidIn("escaped"); alive(escaped) {
-		syscall.Kill(escaped, syscall.SIGKILL)
-	}
+	gone(t, w.pidIn("escaped"), "a child that tried setsid")
 
-	// A main program that moves itself into a child's process group still
-	// ends at its time limit instead of hanging on <-exited.
+	// A main program that tries to move itself into a child's process
+	// group still ends at its time limit with its child instead of
+	// hanging on <-exited.
 	start = time.Now()
 	result = w.run(w.settings, sandbox.HostToolRequest{
 		Argv:    []string{"/usr/bin/perl", "-e", `use POSIX; $| = 1; my $c = fork(); if ($c == 0) { POSIX::setpgid(0, 0); open(F, ">pgrp-child"); print F "$$\n"; close F; sleep 300; exit 0; } select(undef, undef, undef, 0.2); POSIX::setpgid(0, $c); print "moved\n"; sleep 300;`},
 		Seconds: 1,
 	})
 	if took := time.Since(start); took > 10*time.Second {
-		t.Errorf("a main process that left its process group took %s", took)
+		t.Errorf("a main process that tried setpgid took %s", took)
 	}
 	if !result.TimedOut || result.ExitCode == 0 || result.Stdout != "moved\n" {
-		t.Errorf("a main process that left its process group: %+v", result)
+		t.Errorf("a main process that tried setpgid: %+v", result)
 	}
-	if child := w.pidIn("pgrp-child"); alive(child) {
-		syscall.Kill(child, syscall.SIGKILL)
-	}
+	gone(t, w.pidIn("pgrp-child"), "a child that tried setpgid")
 }
 
 // serve readies a sandbox's Host Tools, and ends them with the test.

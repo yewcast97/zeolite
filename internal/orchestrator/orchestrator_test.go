@@ -623,6 +623,7 @@ type recordingCarrier struct {
 	mu         sync.Mutex
 	judgements []sandbox.CarrierJudgement
 	locks      int
+	unlocked   int
 	stopped    int
 }
 
@@ -635,7 +636,13 @@ func (c *recordingCarrier) Judge(j sandbox.CarrierJudgement) {
 func (c *recordingCarrier) Lock() {
 	c.mu.Lock()
 	c.locks++
-	c.judgements = append(c.judgements, sandbox.CarrierJudgement{Open: false, Held: false})
+	c.judgements = append(c.judgements, sandbox.CarrierJudgement{Open: false, Held: false, Suspend: true})
+	c.mu.Unlock()
+}
+
+func (c *recordingCarrier) Unlock() {
+	c.mu.Lock()
+	c.unlocked++
 	c.mu.Unlock()
 }
 
@@ -646,7 +653,8 @@ func (c *recordingCarrier) Stop() {
 }
 
 // Going to sleep locks every local Carrier synchronously (Open: false,
-// Held: false) without waiting for a round-trip through the VM.
+// Held: false, Suspend: true) without waiting for a round-trip through
+// the VM, and waking unlocks every Carrier.
 func TestSetSuspendedLocksCarriersSynchronously(t *testing.T) {
 	c1, c2 := &recordingCarrier{}, &recordingCarrier{}
 	o := &Orchestrator{running: map[string]*pod{
@@ -658,9 +666,19 @@ func TestSetSuspendedLocksCarriersSynchronously(t *testing.T) {
 	for name, c := range map[string]*recordingCarrier{"a": c1, "b": c2} {
 		c.mu.Lock()
 		got := slices.Clone(c.judgements)
+		unlocked := c.unlocked
 		c.mu.Unlock()
-		if len(got) != 1 || got[0].Open || got[0].Held {
-			t.Errorf("carrier %s received %+v on suspend, want one locked non-held judgement", name, got)
+		if len(got) != 1 || got[0].Open || got[0].Held || !got[0].Suspend || unlocked != 0 {
+			t.Errorf("carrier %s received %+v (unlocked=%d) on suspend, want one suspended locked judgement", name, got, unlocked)
+		}
+	}
+	o.SetSuspended(false)
+	for name, c := range map[string]*recordingCarrier{"a": c1, "b": c2} {
+		c.mu.Lock()
+		unlocked := c.unlocked
+		c.mu.Unlock()
+		if unlocked != 1 {
+			t.Errorf("carrier %s unlocked = %d after resume, want 1", name, unlocked)
 		}
 	}
 }

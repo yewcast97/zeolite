@@ -721,13 +721,12 @@ func TestCarrierLockWaitsForAck(t *testing.T) {
 	})
 
 	c := &Carrier{
-		cmd:        cmd,
-		control:    controlWrite,
-		stream:     st,
-		stopGrace:  100 * time.Millisecond,
-		ackWaiters: map[uint64]chan struct{}{},
-		wakeup:     make(chan struct{}, 1),
-		done:       make(chan struct{}),
+		cmd:       cmd,
+		control:   controlWrite,
+		stream:    st,
+		stopGrace: 100 * time.Millisecond,
+		wakeup:    make(chan struct{}, 1),
+		done:      make(chan struct{}),
 	}
 	go c.run([]byte(`{"allowedInterfaces":["lo0"],"resolver":"1.1.1.1"}`+"\n"), st, toCarrierW, fromCarrierR, bytes.NewReader(nil), reportsRead, Events{})
 	t.Cleanup(c.Stop)
@@ -763,5 +762,128 @@ func TestCarrierLockWaitsForAck(t *testing.T) {
 	case <-acked:
 	default:
 		t.Error("Carrier.Lock returned before Ack was written")
+	}
+}
+
+// Concurrent Lock() callers coalesce onto a single in-flight Ack without
+// timing out or killing the Carrier, open judgements arriving while
+// suspended are suppressed, and Unlock() allows subsequent open judgements.
+func TestCarrierConcurrentLockCoalescesAndSuppressesOpenJudgeWhileSuspended(t *testing.T) {
+	controlRead, controlWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controlRead.Close()
+	reportsRead, reportsWrite, err := os.Pipe()
+	if err != nil {
+		controlWrite.Close()
+		t.Fatal(err)
+	}
+	defer reportsWrite.Close()
+
+	st := newStream()
+	toCarrierR, toCarrierW := io.Pipe()
+	defer toCarrierR.Close()
+	fromCarrierR, fromCarrierW := io.Pipe()
+	defer fromCarrierW.Close()
+
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	c := &Carrier{
+		cmd:       cmd,
+		control:   controlWrite,
+		stream:    st,
+		stopGrace: 100 * time.Millisecond,
+		wakeup:    make(chan struct{}, 1),
+		done:      make(chan struct{}),
+	}
+	go c.run([]byte(`{"allowedInterfaces":["lo0"],"resolver":"1.1.1.1"}`+"\n"), st, toCarrierW, fromCarrierR, bytes.NewReader(nil), reportsRead, Events{})
+	t.Cleanup(c.Stop)
+
+	gotCh := make(chan sandbox.CarrierJudgement, 16)
+	releaseAck := make(chan struct{})
+	go func() {
+		sc := bufio.NewScanner(controlRead)
+		if !sc.Scan() {
+			return
+		}
+		for sc.Scan() {
+			var j sandbox.CarrierJudgement
+			if json.Unmarshal(sc.Bytes(), &j) == nil {
+				gotCh <- j
+				if j.Ack != 0 {
+					<-releaseAck
+					line, _ := json.Marshal(sandbox.CarrierReport{Ack: j.Ack})
+					_, _ = reportsWrite.Write(append(line, '\n'))
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.Lock()
+		}()
+	}
+
+	var firstLock sandbox.CarrierJudgement
+	select {
+	case firstLock = <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for lock judgement")
+	}
+	if firstLock.Open || firstLock.Held || !firstLock.Suspend || firstLock.Ack == 0 {
+		t.Fatalf("first lock judgement = %+v, want Open=false Held=false Suspend=true Ack!=0", firstLock)
+	}
+
+	// Give concurrent Lock() callers time to join lockInFlight, then release Ack.
+	time.Sleep(30 * time.Millisecond)
+	close(releaseAck)
+
+	locksDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(locksDone)
+	}()
+	select {
+	case <-locksDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent Lock() callers did not coalesce and return")
+	}
+
+	// While suspended, an Open=true judgement from followGatekeeper is clamped.
+	c.Judge(sandbox.CarrierJudgement{Open: true, LeaseFor: sandbox.LeaseDuration, Interface: "lo0", InterfaceChange: 1})
+	select {
+	case j := <-gotCh:
+		if j.Open || j.Held || !j.Suspend {
+			t.Fatalf("judgement while suspended = %+v, want Open=false Held=false Suspend=true", j)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for clamped judgement")
+	}
+
+	// After Unlock, a fresh Open=true judgement reaches the Carrier unsuspended.
+	c.Unlock()
+	c.Judge(sandbox.CarrierJudgement{Open: true, LeaseFor: sandbox.LeaseDuration, Interface: "lo0", InterfaceChange: 1})
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case j := <-gotCh:
+			if j.Open && !j.Suspend {
+				return
+			}
+		case <-deadline:
+			t.Fatal("did not receive Open=true Suspend=false judgement after Unlock")
+		}
 	}
 }

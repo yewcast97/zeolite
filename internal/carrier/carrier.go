@@ -113,9 +113,11 @@ type Carrier struct {
 	closeControlOnce sync.Once
 	mu               sync.Mutex
 	stopped          bool
+	suspended        bool
 	pending          *pendingJudgement
 	lockPending      *sandbox.CarrierJudgement
-	ackWaiters       map[uint64]chan struct{}
+	lockInFlight     chan struct{}
+	lockAckID        uint64
 	ackSeq           atomic.Uint64
 	wakeup           chan struct{}
 	done             chan struct{}
@@ -164,13 +166,12 @@ func (p *Program) Start(cfg sandbox.CarrierConfig, stream io.ReadWriteCloser, ev
 			if said, err = cmd.StderrPipe(); err == nil {
 				if err = cmd.Start(); err == nil {
 					c := &Carrier{
-						cmd:        cmd,
-						control:    controlWrite,
-						stream:     stream,
-						stopGrace:  defaultStopGrace,
-						ackWaiters: map[uint64]chan struct{}{},
-						wakeup:     make(chan struct{}, 1),
-						done:       make(chan struct{}),
+						cmd:       cmd,
+						control:   controlWrite,
+						stream:    stream,
+						stopGrace: defaultStopGrace,
+						wakeup:    make(chan struct{}, 1),
+						done:      make(chan struct{}),
 					}
 					controlRead.Close()
 					reportsWrite.Close()
@@ -264,8 +265,12 @@ func adjustQueuedJudgement(j sandbox.CarrierJudgement, elapsed time.Duration) sa
 
 func (c *Carrier) completeAck(id uint64) {
 	c.mu.Lock()
-	ch := c.ackWaiters[id]
-	delete(c.ackWaiters, id)
+	var ch chan struct{}
+	if c.lockInFlight != nil && c.lockAckID == id {
+		ch = c.lockInFlight
+		c.lockInFlight = nil
+		c.lockAckID = 0
+	}
 	c.mu.Unlock()
 	if ch != nil {
 		close(ch)
@@ -356,34 +361,53 @@ func (c *Carrier) run(first []byte, stream io.ReadWriteCloser, toCarrier io.Writ
 // Judge passes on what the gatekeeper last said of the gate without
 // blocking on the Carrier's control pipe.
 func (c *Carrier) Judge(j sandbox.CarrierJudgement) {
-	p := &pendingJudgement{j: j, queuedAt: time.Now()}
+	now := time.Now()
 	c.mu.Lock()
 	if !c.stopped {
-		c.pending = p
+		if c.suspended {
+			j.Open = false
+			j.LeaseFor = 0
+			j.Held = false
+			j.Suspend = true
+		}
+		c.pending = &pendingJudgement{j: j, queuedAt: now}
 	}
 	c.mu.Unlock()
 	c.signalWakeup()
 }
 
 // Lock synchronously locks the Carrier (ending every flow) and waits
-// briefly for the Carrier to confirm before returning. If the Carrier
-// does not confirm in time, it is killed so no flow survives sleep.
+// briefly for the Carrier to confirm before returning. Concurrent callers
+// share the in-flight lock Ack. If the Carrier does not confirm in time,
+// it is killed so no flow survives sleep.
 func (c *Carrier) Lock() {
-	id := c.ackSeq.Add(1)
-	ch := make(chan struct{})
 	c.mu.Lock()
 	if c.stopped {
 		c.mu.Unlock()
 		return
 	}
-	if c.ackWaiters == nil {
-		c.ackWaiters = map[uint64]chan struct{}{}
-	}
-	c.ackWaiters[id] = ch
+	c.suspended = true
 	c.pending = nil
-	c.lockPending = &sandbox.CarrierJudgement{Open: false, Held: false, Ack: id}
+	var (
+		ch   chan struct{}
+		id   uint64
+		wake bool
+	)
+	if c.lockInFlight != nil {
+		ch = c.lockInFlight
+		id = c.lockAckID
+	} else {
+		id = c.ackSeq.Add(1)
+		ch = make(chan struct{})
+		c.lockInFlight = ch
+		c.lockAckID = id
+		c.lockPending = &sandbox.CarrierJudgement{Open: false, Held: false, Suspend: true, Ack: id}
+		wake = true
+	}
 	c.mu.Unlock()
-	c.signalWakeup()
+	if wake {
+		c.signalWakeup()
+	}
 
 	select {
 	case <-ch:
@@ -392,12 +416,32 @@ func (c *Carrier) Lock() {
 		return
 	case <-time.After(lockAckTimeout):
 		c.mu.Lock()
-		delete(c.ackWaiters, id)
+		if c.lockAckID == id && c.lockInFlight == ch {
+			c.lockInFlight = nil
+			c.lockAckID = 0
+		}
 		c.mu.Unlock()
 		if c.cmd != nil && c.cmd.Process != nil {
 			_ = c.cmd.Process.Kill()
 		}
 	}
+}
+
+// Unlock lifts the suspend latch set by Lock so subsequent judgements
+// from the gatekeeper may open or hold the Carrier again.
+func (c *Carrier) Unlock() {
+	c.mu.Lock()
+	if !c.stopped && c.suspended {
+		c.suspended = false
+		if c.pending == nil {
+			c.pending = &pendingJudgement{
+				j:        sandbox.CarrierJudgement{Open: false, Held: false, Suspend: false},
+				queuedAt: time.Now(),
+			}
+		}
+	}
+	c.mu.Unlock()
+	c.signalWakeup()
 }
 
 // Stop ends the Carrier: it resets every connection it holds and exits,

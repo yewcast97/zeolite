@@ -2301,3 +2301,112 @@ func TestActiveInterfaceExitsLiveExitAndOnLinkSubnetsAreBlocked(t *testing.T) {
 		conn.Close()
 	}
 }
+
+// Concurrent UDP DNS queries sharing a single flow each keep their own
+// dial cancellation handle so finishing one query never strips Hold
+// cancellation from a sibling in-flight query.
+func TestConcurrentUDPDNSQueriesCancelOnHold(t *testing.T) {
+	r := ready(t)
+	var mu sync.Mutex
+	calls := 0
+	secondStarted := make(chan context.Context, 1)
+	fastDNS := serveDNSStub(nil)
+	r.mu.Lock()
+	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			return fastDNS(ctx, d)
+		}
+		secondStarted <- ctx
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	r.mu.Unlock()
+
+	to := netip.AddrPortFrom(resolver, 53)
+	dual, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: 53}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dual.Close()
+	dual.Write(dnsQueryPacket(t, 0x6001, "example.com.", dnsmessage.TypeA, dnsmessage.ClassINET))
+	dual.Write(dnsQueryPacket(t, 0x6002, "example.com.", dnsmessage.TypeAAAA, dnsmessage.ClassINET))
+
+	// Wait for the fast query's reply (calling its stopDial) and for the
+	// second query's dial to be active.
+	dual.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 512)
+	if _, err := dual.Read(buf); err != nil {
+		t.Fatalf("first UDP DNS reply failed: %v", err)
+	}
+	var secondCtx context.Context
+	select {
+	case secondCtx = <-secondStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second concurrent UDP DNS query never dialed")
+	}
+
+	r.hold()
+	select {
+	case <-secondCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("sibling UDP DNS query was not canceled on Hold after first query finished")
+	}
+}
+
+// A Suspend judgement tears down flows parked in awaitLease (even when
+// the Carrier was already closed) and refuses new sandbox and probe
+// admissions until Suspend is cleared.
+func TestSuspendResetsParkedFlowsAndBlocksAdmission(t *testing.T) {
+	r := ready(t)
+	r.serve()
+	r.acknowledge(false) // closed, not held
+
+	// Park a flow in awaitLease while the gate is closed.
+	parkedErr := make(chan error, 1)
+	go func() {
+		_, err := r.connect(farEnd, 5*time.Second)
+		parkedErr <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.c.mu.Lock()
+		n := len(r.c.flows)
+		r.c.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("parked flow was never admitted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Send Suspend=true while c.open is already false: parked flow must be
+	// cleared immediately.
+	r.c.judge(sandbox.CarrierJudgement{Open: false, Held: false, Suspend: true, Ack: 1}, r.now)
+	r.c.mu.Lock()
+	left := len(r.c.flows)
+	r.c.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("after Suspend judgement, %d flows remained in c.flows, want 0", left)
+	}
+
+	// Neither probes nor sandbox connections are admitted while suspended.
+	if conn, err := r.probe(farEnd, silence); err == nil {
+		conn.Close()
+		t.Fatal("probe was admitted while Carrier was suspended")
+	}
+
+	// Clearing Suspend lets probes pass again.
+	report := r.lastReport()
+	r.c.judge(sandbox.CarrierJudgement{Open: false, Held: false, Suspend: false, Interface: report.Interface, InterfaceChange: report.InterfaceChange}, r.now)
+	if conn, err := r.probe(farEnd, 2*time.Second); err != nil {
+		t.Fatalf("probe failed after Suspend cleared: %v", err)
+	} else {
+		conn.Close()
+	}
+}

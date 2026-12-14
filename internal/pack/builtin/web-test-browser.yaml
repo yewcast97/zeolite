@@ -34,7 +34,7 @@ daemonProcess:
     - --disable-quic
     # Prevent WebRTC non-relayed UDP host-candidate probing and prevent
     # Chromium from upgrading DNS to DoH/async DNS outside /etc/resolv.conf.
-    - --webrtc-ip-handling-policy=disable_non_proxied_udp
+    - --force-webrtc-ip-handling-policy=disable_non_proxied_udp
     - --enforce-webrtc-ip-permission-check
     - --disable-features=DnsOverHttpsUpgrade,AsyncDns
     # 2D pages composite in software; SwiftShader is kept for WebGL without a GPU.

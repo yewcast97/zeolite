@@ -73,9 +73,10 @@ type Orchestrator struct {
 	// listen is told every Update, from whatever goroutine has one.
 	listen func(sandbox.Update)
 
-	mu           sync.Mutex
-	running      map[string]*pod
-	removingHome map[string]bool
+	mu             sync.Mutex
+	running        map[string]*pod
+	removingHome   map[string]bool
+	suspendedState bool
 	// backstop identifies the backstop this run loaded, empty before it
 	// did.
 	backstop string

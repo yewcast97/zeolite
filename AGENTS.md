@@ -7,7 +7,7 @@ Work in English: code, comments, UI copy, docs and commit messages.
 ## Maintainability rules
 
 ### Naming and domain
-- One word per thing. A concept keeps the same name across code, UI copy, and docs, and each name means one thing. Maintain canonical terms and banned synonyms in `docs/glossary.md`.
+- One word per thing. A concept keeps the same name across code, UI copy, and docs, and each name means one thing. Maintain canonical terms and banned synonyms in `GLOSSARY.md`.
 - A name says what the thing is. Use established domain terms before coining new ones. Never name internal code for its history (`legacy`, `old`, `new`, `v2`).
 
 ### Mechanisms and abstraction

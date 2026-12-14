@@ -95,8 +95,9 @@ type pod struct {
 	// sessions are the IDs of the Terminal Sessions that are open in the
 	// workstation: the ones the app opened there, and has not closed.
 	sessions map[string]bool
-	status   sandbox.Status
-	stopping bool
+	status    sandbox.Status
+	stopping  bool
+	suspended bool
 	// inUse is the Interface in use as the sandbox's Carrier last
 	// reported it: what the next heartbeat tells the gatekeeper.
 	inUse sandbox.CarrierReport
@@ -143,6 +144,9 @@ type Carrier interface {
 	// Lock synchronously ends every flow at the Carrier and waits
 	// briefly for confirmation before returning.
 	Lock()
+	// Unlock lifts the suspend latch set by Lock so subsequent
+	// judgements may open or hold the Carrier again.
+	Unlock()
 	// Stop ends the Carrier, and with it every connection it holds.
 	Stop()
 }
@@ -220,6 +224,7 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, packs []pa
 		mcpServers:   mcpServers,
 		stop:         stop,
 		startDone:    make(chan struct{}),
+		suspended:    o.suspendedState,
 		gateSaid:     make(chan struct{}),
 		gone:         make(chan struct{}),
 	}
@@ -324,30 +329,34 @@ func (o *Orchestrator) SharedFolderMounted(path string) bool {
 // that the Host Conditions do not hold, whatever they are. After it
 // wakes they are evaluated afresh.
 func (o *Orchestrator) SetSuspended(suspended bool) {
+	o.mu.Lock()
+	o.suspendedState = suspended
 	o.suspendEpoch.Add(1)
 	o.suspended.Store(suspended)
-	if suspended {
-		o.mu.Lock()
-		pods := make([]*pod, 0, len(o.running))
-		for _, p := range o.running {
-			pods = append(pods, p)
-		}
-		o.mu.Unlock()
-		var wg sync.WaitGroup
-		for _, p := range pods {
-			p.mu.Lock()
-			carrier := p.carrier
-			p.mu.Unlock()
-			if carrier != nil {
+	pods := make([]*pod, 0, len(o.running))
+	for _, p := range o.running {
+		pods = append(pods, p)
+	}
+	o.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, p := range pods {
+		p.mu.Lock()
+		p.suspended = suspended
+		carrier := p.carrier
+		p.mu.Unlock()
+		if carrier != nil {
+			if suspended {
 				wg.Add(1)
 				go func(c Carrier) {
 					defer wg.Done()
 					c.Lock()
 				}(carrier)
+			} else {
+				carrier.Unlock()
 			}
 		}
-		wg.Wait()
 	}
+	wg.Wait()
 	o.BeatNow()
 }
 
@@ -1057,9 +1066,16 @@ func (o *Orchestrator) startGatekeeper(ctx, podCtx context.Context, p *pod, imag
 		return "", context.Canceled
 	}
 	p.carrier = carrier
+	susp := p.suspended
 	p.mu.Unlock()
-	if o.suspended.Load() {
+	if susp {
 		carrier.Lock()
+		p.mu.Lock()
+		stillSuspended := p.suspended
+		p.mu.Unlock()
+		if !stillSuspended {
+			carrier.Unlock()
+		}
 	}
 
 	if err := o.verifyGatekeeper(ctx, gk, first.RulesetHash, "lo", sandbox.TUNDevice); err != nil {

@@ -86,22 +86,28 @@ type flow struct {
 	probes bool
 	// reset ends the flow at once, with a reset and not an orderly end.
 	// interruptWrite wakes a non-probe writer blocked on out.Write when
-	// the gate enters Hold. cancelDial cancels an in-flight non-probe
-	// TCP dial when the gate enters Hold.
+	// the gate enters Hold. cancelDials cancels all in-flight non-probe
+	// dials (including concurrent UDP DNS exchanges sharing one flow)
+	// when the gate enters Hold or the flow ends.
 	mu             sync.Mutex
 	reset          func()
 	interruptWrite func()
-	cancelDial     context.CancelFunc
+	cancelDials    map[uint64]context.CancelFunc
+	nextDial       uint64
 }
 
 func (f *flow) end() {
 	f.cancel()
 	f.mu.Lock()
 	reset := f.reset
-	cancelDial := f.cancelDial
+	dials := make([]context.CancelFunc, 0, len(f.cancelDials))
+	for _, fn := range f.cancelDials {
+		dials = append(dials, fn)
+	}
+	f.cancelDials = nil
 	f.mu.Unlock()
-	if cancelDial != nil {
-		cancelDial()
+	for _, fn := range dials {
+		fn()
 	}
 	if reset != nil {
 		reset()
@@ -114,10 +120,13 @@ func (f *flow) pauseOutbound() {
 	}
 	f.mu.Lock()
 	wake := f.interruptWrite
-	cancelDial := f.cancelDial
+	dials := make([]context.CancelFunc, 0, len(f.cancelDials))
+	for _, fn := range f.cancelDials {
+		dials = append(dials, fn)
+	}
 	f.mu.Unlock()
-	if cancelDial != nil {
-		cancelDial()
+	for _, fn := range dials {
+		fn()
 	}
 	if wake != nil {
 		wake()
@@ -172,6 +181,7 @@ type carrier struct {
 	openUntil     time.Time
 	openWallUntil time.Time
 	held          bool
+	suspended     bool
 	judged        time.Time
 	// judgedOnce and locks track the gatekeeper's monotonic hard-lock
 	// counter so a lock coalesced with a subsequent reopen still cuts
@@ -448,7 +458,8 @@ func (c *carrier) applyJudgeLocked(j sandbox.CarrierJudgement, now time.Time) (e
 		}
 	}
 	was := c.open || c.held
-	c.open, c.openUntil, c.openWallUntil = j.Open && current, time.Time{}, time.Time{}
+	c.suspended = j.Suspend
+	c.open, c.openUntil, c.openWallUntil = j.Open && current && !c.suspended, time.Time{}, time.Time{}
 	if c.open {
 		leaseFor := j.LeaseFor
 		if leaseFor < 0 {
@@ -460,9 +471,9 @@ func (c *carrier) applyJudgeLocked(j sandbox.CarrierJudgement, now time.Time) (e
 		c.openUntil = now.Add(leaseFor)
 		c.openWallUntil = now.Round(0).Add(leaseFor)
 	}
-	c.held = j.Held && current && !c.open
+	c.held = j.Held && current && !c.open && !c.suspended
 	c.judged = now
-	if revoked || (was && !c.open && !c.held) {
+	if c.suspended || (j.Ack != 0 && !c.open && !c.held) || revoked || (was && !c.open && !c.held) {
 		ended = c.takeFlows()
 	} else if !c.open && c.held {
 		paused = c.snapshotFlowsLocked()
@@ -488,6 +499,9 @@ func (c *carrier) leaves(f *flow) bool {
 func (c *carrier) leaseState(f *flow) (bool, time.Duration, <-chan struct{}) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.suspended {
+		return false, 0, c.told
+	}
 	if f.probes {
 		return true, 0, c.told
 	}
@@ -529,16 +543,24 @@ func (c *carrier) leaseDialContext(f *flow) (context.Context, context.CancelFunc
 	}
 	dialCtx, cancel := context.WithCancel(f.ctx)
 	f.mu.Lock()
-	f.cancelDial = cancel
+	f.nextDial++
+	dialID := f.nextDial
+	if f.cancelDials == nil {
+		f.cancelDials = map[uint64]context.CancelFunc{}
+	}
+	f.cancelDials[dialID] = cancel
 	f.mu.Unlock()
 
+	var stopOnce sync.Once
 	done := make(chan struct{})
 	stop := func() {
-		f.mu.Lock()
-		f.cancelDial = nil
-		f.mu.Unlock()
-		close(done)
-		cancel()
+		stopOnce.Do(func() {
+			f.mu.Lock()
+			delete(f.cancelDials, dialID)
+			f.mu.Unlock()
+			close(done)
+			cancel()
+		})
 	}
 
 	leaves, rem, told := c.leaseState(f)
@@ -590,6 +612,9 @@ func (c *carrier) leaseDialContext(f *flow) (context.Context, context.CancelFunc
 func (c *carrier) admit(from uint16) (*flow, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.suspended {
+		return nil, false
+	}
 	isProbe := sandbox.ProbeSourcePort(from)
 	if isProbe {
 		if c.probeFlows >= c.maxProbeFlows {
@@ -829,7 +854,7 @@ func (c *carrier) handleTCP(r *tcp.ForwarderRequest) {
 // there is nothing to wait for.
 func (c *carrier) awaitLease(f *flow) bool {
 	c.mu.Lock()
-	none := c.inUse == (chosen{})
+	none := c.inUse == (chosen{}) || c.suspended
 	c.mu.Unlock()
 	if none {
 		return false
@@ -874,9 +899,12 @@ func (c *carrier) answerNameQuery(f *flow, rawQuery []byte, maxReplyBytes int) (
 		return nil, false
 	}
 	defer out.Close()
+	_ = out.SetDeadline(time.Now().Add(timeout))
 	stopInterrupt := context.AfterFunc(exCtx, func() { _ = out.SetDeadline(time.Unix(1, 0)) })
 	defer stopInterrupt()
-	_ = out.SetDeadline(time.Now().Add(timeout))
+	if exCtx.Err() != nil {
+		return nil, false
+	}
 
 	framed := make([]byte, 2+len(cleanQuery))
 	binary.BigEndian.PutUint16(framed[:2], uint16(len(cleanQuery)))
