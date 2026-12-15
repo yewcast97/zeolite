@@ -32,16 +32,6 @@ type opening struct {
 	size    float32
 }
 
-// How the Opening moves.
-const (
-	// openingLasts is how long the Opening shows, and openingDissolves
-	// how long its characters take to come and, at its end, to go.
-	openingLasts     = 3600 * time.Millisecond
-	openingDissolves = 450 * time.Millisecond
-	// openingFrameRate is how many frames a second the Opening draws.
-	openingFrameRate = 30
-)
-
 // openingCage is where the cage stands on the Opening's grid.
 var openingCage = cage.Grid{Column: openingColumns / 2, Row: openingCageRow, Unit: openingUnit}
 
@@ -70,7 +60,7 @@ func (d *Dashboard) openingView() {
 		return
 	}
 	// The page is built when the Opening has lasted.
-	stop := c.After(openingLasts+16*time.Millisecond, end)
+	stop := c.After(openingLasts+openingEndBuffer, end)
 	ui.OnCleanup(stop)
 	ui.Shortcut(0, ui.KeyEscape, end)
 	ui.ButtonBase().Key("opening").
@@ -94,8 +84,8 @@ func (o *opening) paint(p *ui.Painter, r ui.Rect) {
 	}
 	// The font's size is the one at which a character is as wide as a cell.
 	if o.advance == 0 {
-		measure := ui.Font{Family: chromeFont, Size: 100}
-		o.advance = 0.6
+		measure := ui.Font{Family: chromeFont, Size: openingMeasureSize}
+		o.advance = openingDefaultAdvance
 		if shaped := ui.Shape(string(rune(glyphBoth)), measure); len(shaped) == 1 && shaped[0].Advance > 0 {
 			o.advance = shaped[0].Advance / measure.Size
 		}

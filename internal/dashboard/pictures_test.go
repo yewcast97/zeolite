@@ -57,16 +57,16 @@ func TestPictures(t *testing.T) {
 	v6 := h.d.view("s6")
 	h.click("Check")
 	h.settle("the start", func() bool { return !v6.busy })
-	h.d.Apply(sandbox.Update{SandboxID: "s6", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", ExitAddress: "203.0.113.7"}})
+	h.d.Apply(sandbox.Update{SandboxID: "s6", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", ExitAddress: "203.0.114.7"}})
 	h.runs("s6")
 	h.capture("2-setup-gate-open")
 
 	// The others: running, locked, starting, in error.
 	h.d.view("s1").running = research
 	h.runs("s1")
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Interface: "en0", ExitAddress: "203.0.113.7", ProbeLatency: 83 * time.Millisecond, PacketsPassed: 4211, PacketsRejected: 3}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Interface: "en0", ExitAddress: "203.0.114.7", ProbeLatency: 83 * time.Millisecond, PacketsPassed: 4211, PacketsRejected: 3}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "2026-11-18T09:30:00Z"}})
-	h.d.Apply(sandbox.Update{SandboxID: "s2", Status: &sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "198.51.100.9"}})
+	h.d.Apply(sandbox.Update{SandboxID: "s2", Status: &sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "198.51.101.9"}})
 	h.d.Apply(sandbox.Update{SandboxID: "s3", Status: &sandbox.Status{State: sandbox.StateStarting}})
 	h.d.Apply(sandbox.Update{SandboxID: "s5", Status: &sandbox.Status{State: sandbox.StateError, Error: "the image could not be built"}})
 	v := h.d.view("s1")

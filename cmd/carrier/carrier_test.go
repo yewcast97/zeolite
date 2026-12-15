@@ -49,9 +49,9 @@ import (
 // Addresses of the tests: public ones that stand for the internet, and
 // what this Mac's interfaces have.
 var (
-	farEnd   = netip.MustParseAddrPort("198.51.100.20:443")
+	farEnd   = netip.MustParseAddrPort("198.51.101.20:443")
 	resolver = netip.MustParseAddr("1.1.1.1")
-	exit     = netip.MustParseAddr("203.0.113.9")
+	exit     = netip.MustParseAddr("203.0.114.9")
 )
 
 // dialed is one socket the Carrier asked for.
@@ -92,16 +92,19 @@ func tunnel(index int) seenInterface {
 }
 
 func ethernet() seenInterface {
-	return seenInterface{Name: "en0", Index: 5, Up: true, Addrs: []netip.Addr{netip.MustParseAddr("192.168.0.7"), netip.MustParseAddr("198.51.100.7")}}
+	return seenInterface{Name: "en0", Index: 5, Up: true, Addrs: []netip.Addr{netip.MustParseAddr("192.168.0.7"), netip.MustParseAddr("198.51.101.7")}}
 }
 
 // newRig starts a Carrier whose sandbox may leave by utun9, then en0.
 func newRig(t *testing.T, interfaces ...seenInterface) *rig {
 	t.Helper()
 	return newRigOf(t, sandbox.CarrierConfig{
-		AllowedInterfaces:     []string{"utun9", "en0"},
-		Resolver:              resolver.String(),
-		ExpectedExitAddresses: []string{exit.String()},
+		AllowedInterfaces: []string{"utun9", "en0"},
+		Resolver:          resolver.String(),
+		InterfaceExits: map[string][]string{
+			"utun9": {exit.String()},
+			"en0":   {exit.String()},
+		},
 	}, interfaces...)
 }
 
@@ -213,7 +216,7 @@ func newRigOf(t *testing.T, cfg sandbox.CarrierConfig, interfaces ...seenInterfa
 // look has the Carrier look at this Mac's interfaces, a moment later.
 func (r *rig) look() {
 	r.pass(lookEvery)
-	r.c.lookNow(r.now)
+	r.c.lookOnce()
 }
 
 // pass moves the Carrier's clock on.
@@ -250,13 +253,13 @@ func (r *rig) acknowledge(open bool) {
 	if open {
 		j.LeaseFor = sandbox.LeaseDuration
 	}
-	r.c.judge(j, r.now)
+	r.c.judge(j)
 }
 
 // hold judges the gate locked with a Hold that lasts.
 func (r *rig) hold() {
 	report := r.lastReport()
-	r.c.judge(sandbox.CarrierJudgement{Held: true, Interface: report.Interface, InterfaceChange: report.InterfaceChange}, r.now)
+	r.c.judge(sandbox.CarrierJudgement{Held: true, Interface: report.Interface, InterfaceChange: report.InterfaceChange})
 }
 
 // dialsTo are the sockets the Carrier asked for, to one address.
@@ -502,8 +505,9 @@ func TestItCarriesOnlyToPublicAddresses(t *testing.T) {
 		"the link-local metadata address":    "169.254.169.254:80",
 		"carrier-grade NAT":                  "100.64.0.1:80",
 		"a stand-in address":                 "198.18.0.2:443",
+		"documentation range (RFC 5737)":     "203.0.113.7:443",
 		"this Mac's own address on its LAN":  "192.168.0.7:5000",
-		"this Mac's own public address":      "198.51.100.7:5000",
+		"this Mac's own public address":      "198.51.101.7:5000",
 		"the sandbox's expected exit":        exit.String() + ":443",
 		"the sandbox's own address":          sandbox.SandboxAddress.String() + ":80",
 		"multicast":                          "224.0.0.1:80",
@@ -532,10 +536,10 @@ func TestItCarriesOnlyToPublicAddresses(t *testing.T) {
 // in that range, and to no stand-in address by another Interface.
 func TestItCarriesToStandInAddressesOnlyWhereNamesAreAnsweredWithThem(t *testing.T) {
 	r := newRigOf(t, sandbox.CarrierConfig{
-		AllowedInterfaces:     []string{"utun9", "en0"},
-		Resolver:              resolver.String(),
-		ExpectedExitAddresses: []string{exit.String()},
-		StandInInterfaces:     []string{"utun9"},
+		AllowedInterfaces: []string{"utun9", "en0"},
+		Resolver:          resolver.String(),
+		InterfaceExits:    map[string][]string{"utun9": {exit.String()}},
+		StandInInterfaces: []string{"utun9"},
 	}, tunnel(20), ethernet())
 	r.look()
 	r.acknowledge(true)
@@ -676,7 +680,7 @@ func TestAChangeOfInterface(t *testing.T) {
 	}
 	// A judgement of the Interface before, however open, takes nothing
 	// into use.
-	r.c.judge(sandbox.CarrierJudgement{Open: true, Interface: "utun9", InterfaceChange: 1}, r.now)
+	r.c.judge(sandbox.CarrierJudgement{Open: true, Interface: "utun9", InterfaceChange: 1})
 	if _, err := r.connect(farEnd, silence); !heardNothing(err) || r.dialCount() != dials {
 		t.Fatalf("a judgement of the Interface before let a connection through: %v", err)
 	}
@@ -930,7 +934,7 @@ func TestUnderAHoldWhatTheSandboxSendsWaits(t *testing.T) {
 	}
 	// A connection of the sandbox's own is not: no socket is made for it.
 	dials := r.dialCount()
-	if _, err := r.connect(netip.MustParseAddrPort("198.51.100.21:443"), silence); !heardNothing(err) || r.dialCount() != dials {
+	if _, err := r.connect(netip.MustParseAddrPort("198.51.101.21:443"), silence); !heardNothing(err) || r.dialCount() != dials {
 		t.Errorf("under a Hold a connection of the sandbox's own gave %v and %d sockets", err, r.dialCount()-dials)
 	}
 
@@ -983,7 +987,7 @@ func TestWhatTheSandboxSendsWaitsOnceTheLeaseItWasToldOfIsOver(t *testing.T) {
 	far := <-accepted
 	judge := func(leaseFor time.Duration) {
 		report := r.lastReport()
-		r.c.judge(sandbox.CarrierJudgement{Open: true, LeaseFor: leaseFor, Interface: report.Interface, InterfaceChange: report.InterfaceChange}, r.now)
+		r.c.judge(sandbox.CarrierJudgement{Open: true, LeaseFor: leaseFor, Interface: report.Interface, InterfaceChange: report.InterfaceChange})
 	}
 
 	judge(2 * time.Second)
@@ -1028,7 +1032,7 @@ func TestWhatEndsTheConnectionsUnderAHold(t *testing.T) {
 	}
 
 	conn := open()
-	r.c.judge(sandbox.CarrierJudgement{Held: true, Interface: "en0", InterfaceChange: 7}, r.now)
+	r.c.judge(sandbox.CarrierJudgement{Held: true, Interface: "en0", InterfaceChange: 7})
 	expectReset(t, conn, "the Hold was of another Interface in use")
 
 	// Nobody judges for as long as a lease lasts.
@@ -1154,12 +1158,12 @@ func serveDNSStub(onQuery func(dnsmessage.Message)) func(ctx context.Context, d 
 			case dnsmessage.TypeA:
 				reply.Answers = []dnsmessage.Resource{{
 					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
-					Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 42}},
+					Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 114, 42}},
 				}}
 			case dnsmessage.TypeAAAA:
 				reply.Answers = []dnsmessage.Resource{{
 					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60},
-					Body:   &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
+					Body:   &dnsmessage.AAAAResource{AAAA: [16]byte{0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
 				}}
 			}
 			packed, err := reply.Pack()
@@ -1204,15 +1208,15 @@ func TestANameQueryIsCarriedToTheResolver(t *testing.T) {
 	if err := parsed.Unpack(got); err != nil || !parsed.Response || parsed.ID != 0x4242 || len(parsed.Answers) != 1 {
 		t.Fatalf("a name query came back as %+v (%v)", parsed, err)
 	}
-	if a := parsed.Answers[0].Body.(*dnsmessage.AResource).A; a != [4]byte{203, 0, 113, 42} {
-		t.Errorf("answer IP = %v, want 203.0.113.42", a)
+	if a := parsed.Answers[0].Body.(*dnsmessage.AResource).A; a != [4]byte{203, 0, 114, 42} {
+		t.Errorf("answer IP = %v, want 203.0.114.42", a)
 	}
 	if dials := r.dialsTo(to.String()); len(dials) != 1 || dials[0] != (dialed{20, "tcp4", to.String()}) {
 		t.Errorf("the name query's sockets are %+v, want one bound tcp4 to resolver:53", dials)
 	}
 	// Other UDP is not carried, to the resolver or to anyone.
 	before := r.dialCount()
-	for _, other := range []string{"1.1.1.1:443", "8.8.8.8:53", "198.51.100.20:53"} {
+	for _, other := range []string{"1.1.1.1:443", "8.8.8.8:53", "198.51.101.20:53"} {
 		if got, err := query(netip.MustParseAddrPort(other), rawA); err == nil {
 			t.Errorf("UDP to %s was answered: %x", other, got)
 		}
@@ -1248,7 +1252,7 @@ func TestANameQueryIsCarriedToTheResolver(t *testing.T) {
 // The configuration a Carrier is given is checked before anything is
 // carried.
 func TestTheConfigurationIsChecked(t *testing.T) {
-	good := sandbox.CarrierConfig{AllowedInterfaces: []string{"en0"}, Resolver: "1.1.1.1", ExpectedExitAddresses: []string{"203.0.113.9"}}
+	good := sandbox.CarrierConfig{AllowedInterfaces: []string{"en0"}, Resolver: "1.1.1.1", InterfaceExits: map[string][]string{"en0": {"203.0.114.9"}}}
 	if _, err := newCarrier(good); err != nil {
 		t.Fatal(err)
 	}
@@ -1256,7 +1260,10 @@ func TestTheConfigurationIsChecked(t *testing.T) {
 		"no Interface":                func(c *sandbox.CarrierConfig) { c.AllowedInterfaces = nil },
 		"a resolver that is a name":   func(c *sandbox.CarrierConfig) { c.Resolver = "dns.example.com" },
 		"a private resolver":          func(c *sandbox.CarrierConfig) { c.Resolver = "192.168.0.1" },
-		"an exit address that is not": func(c *sandbox.CarrierConfig) { c.ExpectedExitAddresses = []string{"example.com"} },
+		"an exit address that is not": func(c *sandbox.CarrierConfig) { c.InterfaceExits = map[string][]string{"en0": {"example.com"}} },
+		"exit addresses on an Interface that is not allowed": func(c *sandbox.CarrierConfig) {
+			c.InterfaceExits = map[string][]string{"utun4": {"203.0.114.9"}}
+		},
 		"stand-in addresses at an Interface that is not allowed": func(c *sandbox.CarrierConfig) {
 			c.StandInInterfaces = []string{"utun4"}
 		},
@@ -1325,7 +1332,7 @@ func TestTheRealLookAndTheBoundDial(t *testing.T) {
 	// Bound to loopback, a public address is unreachable at once: nothing
 	// leaves this Mac, by loopback or by another way.
 	began := time.Now()
-	conn, err := dialBound(context.Background(), lo.Index, "tcp4", "198.51.100.20:443")
+	conn, err := dialBound(context.Background(), lo.Index, "tcp4", "198.51.101.20:443")
 	if err == nil {
 		conn.Close()
 		t.Fatal("a socket bound to loopback reached a public address")
@@ -1334,7 +1341,7 @@ func TestTheRealLookAndTheBoundDial(t *testing.T) {
 		t.Errorf("a socket bound to loopback failed with %v after %s", err, time.Since(began))
 	}
 	// Bound to an interface that is not there, no socket is made.
-	if conn, err := dialBound(context.Background(), 987654, "tcp4", "198.51.100.20:443"); err == nil {
+	if conn, err := dialBound(context.Background(), 987654, "tcp4", "198.51.101.20:443"); err == nil {
 		conn.Close()
 		t.Error("a socket bound to no interface was made")
 	}
@@ -1884,7 +1891,7 @@ func TestWallClockSleepAndLongLeaseClamp(t *testing.T) {
 		LeaseFor:        time.Hour,
 		Interface:       report.Interface,
 		InterfaceChange: report.InterfaceChange,
-	}, r.now)
+	})
 	r.pass(sandbox.LeaseDuration)
 	if carries(conn, far, "too-long") {
 		t.Fatal("LeaseFor longer than LeaseDuration was not clamped")
@@ -1900,7 +1907,7 @@ func TestWallClockSleepAndLongLeaseClamp(t *testing.T) {
 		LeaseFor:        sandbox.LeaseDuration,
 		Interface:       report.Interface,
 		InterfaceChange: report.InterfaceChange,
-	}, base)
+	})
 	r.mu.Lock()
 	r.now = base.Round(0).Add(-time.Second)
 	r.mu.Unlock()
@@ -1918,12 +1925,12 @@ func TestWallClockSleepAndLongLeaseClamp(t *testing.T) {
 		LeaseFor:        sandbox.LeaseDuration,
 		Interface:       report.Interface,
 		InterfaceChange: report.InterfaceChange,
-	}, base)
+	})
 	slept := base.Round(0).Add(sandbox.LeaseDuration + time.Second)
 	r.mu.Lock()
 	r.now = slept
 	r.mu.Unlock()
-	r.c.lookNow(slept)
+	r.c.lookOnce()
 	expectReset(t, conn, "wall clock jumped past LeaseDuration across sleep")
 }
 
@@ -2010,7 +2017,7 @@ func TestMemoryHeldPerFlowIsBounded(t *testing.T) {
 	}
 }
 
-// Reading c.now() inside c.mu in lookOnce and judgeNow ensures a
+// Reading c.now() inside c.mu in lookOnce and judge ensures a
 // judgement arriving while c.look() is scanning interfaces never causes
 // expiredSince to see wall < 0 and reset every live flow.
 func TestLookOnceWhileJudgeArrivesKeepsOpenFlows(t *testing.T) {
@@ -2029,10 +2036,10 @@ func TestLookOnceWhileJudgeArrivesKeepsOpenFlows(t *testing.T) {
 		n := step.Add(1)
 		return base.Add(time.Duration(n) * time.Millisecond)
 	}
-	en0 := []seenInterface{{Name: "en0", Index: 1, Up: true, Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}
+	en0 := []seenInterface{{Name: "en0", Index: 1, Up: true, Addrs: []netip.Addr{netip.MustParseAddr("192.0.3.10")}}}
 	c.look = func() []seenInterface { return en0 }
 	c.lookOnce()
-	c.judgeNow(sandbox.CarrierJudgement{Open: true, LeaseFor: sandbox.LeaseDuration, Interface: "en0", InterfaceChange: 1})
+	c.judge(sandbox.CarrierJudgement{Open: true, LeaseFor: sandbox.LeaseDuration, Interface: "en0", InterfaceChange: 1})
 
 	f, ok := c.admit(40000)
 	if !ok {
@@ -2052,7 +2059,7 @@ func TestLookOnceWhileJudgeArrivesKeepsOpenFlows(t *testing.T) {
 	}()
 	<-inLook
 	// A fresh judgement arrives while lookOnce is inside c.look().
-	c.judgeNow(sandbox.CarrierJudgement{Open: true, LeaseFor: sandbox.LeaseDuration, Interface: "en0", InterfaceChange: 1})
+	c.judge(sandbox.CarrierJudgement{Open: true, LeaseFor: sandbox.LeaseDuration, Interface: "en0", InterfaceChange: 1})
 	close(releaseLook)
 	<-done
 
@@ -2063,7 +2070,7 @@ func TestLookOnceWhileJudgeArrivesKeepsOpenFlows(t *testing.T) {
 	open, flows := c.open, len(c.flows)
 	c.mu.Unlock()
 	if !open || flows != 1 {
-		t.Fatalf("after concurrent lookOnce + judgeNow: open=%v flows=%d, want true, 1", open, flows)
+		t.Fatalf("after concurrent lookOnce + judge: open=%v flows=%d, want true, 1", open, flows)
 	}
 }
 
@@ -2086,7 +2093,7 @@ func TestCarrierSanitizesNameQueriesAndRefusesForbiddenTypes(t *testing.T) {
 	// Allowed query carrying EDNS0 OPT: stripped before reaching Resolver.
 	edns := dnsmessage.Resource{
 		Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Type: dnsmessage.TypeOPT, Class: 4096},
-		Body:   &dnsmessage.OPTResource{Options: []dnsmessage.Option{{Code: 8, Data: []byte{0, 1, 24, 0, 198, 51, 100}}}},
+		Body:   &dnsmessage.OPTResource{Options: []dnsmessage.Option{{Code: 8, Data: []byte{0, 1, 24, 0, 198, 51, 101}}}},
 	}
 	conn, err := gonet.DialUDP(r.sandbox, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(to.Addr().As4()), Port: 53}, ipv4.ProtocolNumber)
 	if err != nil {
@@ -2188,7 +2195,7 @@ func TestProbeSourcePortsReachOnly443AndResolver53(t *testing.T) {
 		conn.Close()
 	}
 	dialsBefore := r.dialCount()
-	for _, dst := range []string{"198.51.100.20:80", "198.51.100.20:22", "8.8.8.8:53", "1.1.1.1:853"} {
+	for _, dst := range []string{"198.51.101.20:80", "198.51.101.20:22", "8.8.8.8:53", "1.1.1.1:853"} {
 		if _, err := r.probe(netip.MustParseAddrPort(dst), silence); !heardNothing(err) {
 			t.Errorf("probe source port to %s returned %v, want silence", dst, err)
 		}
@@ -2216,7 +2223,7 @@ func TestLockCounterResetsFlowsEvenWhenCoalescedWithReopen(t *testing.T) {
 		Interface:       report.Interface,
 		InterfaceChange: report.InterfaceChange,
 		Locks:           1,
-	}, r.now)
+	})
 	expectReset(t, conn, "Locks advanced from 0 to 1 on a coalesced reopen")
 }
 
@@ -2249,43 +2256,43 @@ func TestInPlaceInterfaceAddressChangeAndAddrErrorFailClosed(t *testing.T) {
 	}
 }
 
-// Per-interface static exits are enforced only while that Interface is
-// active (eliminating cross-interface oracle), while dynamic ExitAddress,
-// PhysicalExitAddresses, and on-link LAN subnets are refused.
-func TestActiveInterfaceExitsLiveExitAndOnLinkSubnetsAreBlocked(t *testing.T) {
+// Per-interface static exits and on-link LAN subnets are enforced only
+// while that Interface is the Interface in use (preventing cross-interface
+// destination oracles), while the current live ExitAddress and this Mac's
+// own interface addresses remain blocked.
+func TestInterfaceInUseExitsAndOnLinkSubnetsAreBlocked(t *testing.T) {
 	lanHost := seenInterface{
 		Name:    "en0",
 		Index:   5,
 		Up:      true,
-		Addrs:   []netip.Addr{netip.MustParseAddr("192.0.2.7")},
-		Subnets: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+		Addrs:   []netip.Addr{netip.MustParseAddr("192.0.3.7")},
+		Subnets: []netip.Prefix{netip.MustParsePrefix("192.0.3.0/24")},
 	}
 	r := newRigOf(t, sandbox.CarrierConfig{
 		AllowedInterfaces: []string{"utun9", "en0"},
 		Resolver:          resolver.String(),
 		InterfaceExits: map[string][]string{
-			"utun9": {"203.0.113.10"},
-			"en0":   {"203.0.113.20"},
+			"utun9": {"203.0.114.10"},
+			"en0":   {"203.0.114.20"},
 		},
 	}, tunnel(20), lanHost)
 	r.look()
 	report := r.lastReport()
 	r.c.judge(sandbox.CarrierJudgement{
-		Open:                  true,
-		LeaseFor:              sandbox.LeaseDuration,
-		Interface:             report.Interface,
-		InterfaceChange:       report.InterfaceChange,
-		ExitAddress:           "203.0.113.30",
-		PhysicalExitAddresses: []string{"203.0.113.40"},
-	}, r.now)
+		Open:            true,
+		LeaseFor:        sandbox.LeaseDuration,
+		Interface:       report.Interface,
+		InterfaceChange: report.InterfaceChange,
+		ExitAddress:     "203.0.114.30",
+	})
 	r.serve()
 
-	// Blocked on utun9: utun9's static exit, dynamic liveExit, physicalExit, and on-link LAN neighbor.
+	// Blocked while utun9 is the Interface in use: utun9's static exit,
+	// utun9's dynamic liveExit, and this Mac's own interface address on en0.
 	for what, dst := range map[string]string{
-		"active interface static exit": "203.0.113.10:443",
-		"dynamic live exit":            "203.0.113.30:443",
-		"dynamic physical exit":        "203.0.113.40:443",
-		"on-link public LAN neighbor":  "192.0.2.99:443",
+		"Interface in use static exit": "203.0.114.10:443",
+		"dynamic live exit":            "203.0.114.30:443",
+		"this Mac's own address":       "192.0.3.7:443",
 	} {
 		if _, err := r.connect(netip.MustParseAddrPort(dst), silence); !heardNothing(err) {
 			t.Errorf("%s (%s): got %v, want silence", what, dst, err)
@@ -2294,9 +2301,41 @@ func TestActiveInterfaceExitsLiveExitAndOnLinkSubnetsAreBlocked(t *testing.T) {
 			t.Errorf("%s (%s): dialed upstream", what, dst)
 		}
 	}
-	// Inactive en0's static exit is NOT blocked while utun9 is active (no backup-interface oracle).
-	if conn, err := r.connect(netip.MustParseAddrPort("203.0.113.20:443"), 2*time.Second); err != nil {
-		t.Errorf("inactive interface exit 203.0.113.20 was blocked while utun9 was active: %v", err)
+	// Not blocked while utun9 is the Interface in use: en0's static exit
+	// and en0's on-link public LAN neighbor (avoiding cross-interface oracles).
+	for what, dst := range map[string]string{
+		"unused Interface static exit":       "203.0.114.20:443",
+		"unused Interface on-link neighbor":  "192.0.3.99:443",
+	} {
+		if conn, err := r.connect(netip.MustParseAddrPort(dst), 2*time.Second); err != nil {
+			t.Errorf("%s (%s) was blocked while utun9 was the Interface in use: %v", what, dst, err)
+		} else {
+			conn.Close()
+		}
+	}
+
+	// Switch Interface in use to en0: en0's static exit and en0's on-link
+	// public LAN neighbor are now blocked, while utun9's static exit is not.
+	r.set(lanHost)
+	report = r.lastReport()
+	r.c.judge(sandbox.CarrierJudgement{
+		Open:            true,
+		LeaseFor:        sandbox.LeaseDuration,
+		Interface:       report.Interface,
+		InterfaceChange: report.InterfaceChange,
+		ExitAddress:     "203.0.114.40",
+	})
+	for what, dst := range map[string]string{
+		"en0 static exit":      "203.0.114.20:443",
+		"en0 dynamic exit":     "203.0.114.40:443",
+		"en0 on-link neighbor": "192.0.3.99:443",
+	} {
+		if _, err := r.connect(netip.MustParseAddrPort(dst), silence); !heardNothing(err) {
+			t.Errorf("on en0, %s (%s): got %v, want silence", what, dst, err)
+		}
+	}
+	if conn, err := r.connect(netip.MustParseAddrPort("203.0.114.10:443"), 2*time.Second); err != nil {
+		t.Errorf("utun9 static exit 203.0.114.10 was blocked while en0 was the Interface in use: %v", err)
 	} else {
 		conn.Close()
 	}
@@ -2387,7 +2426,7 @@ func TestSuspendResetsParkedFlowsAndBlocksAdmission(t *testing.T) {
 
 	// Send Suspend=true while c.open is already false: parked flow must be
 	// cleared immediately.
-	r.c.judge(sandbox.CarrierJudgement{Open: false, Held: false, Suspend: true, Ack: 1}, r.now)
+	r.c.judge(sandbox.CarrierJudgement{Open: false, Held: false, Suspend: true, Ack: 1})
 	r.c.mu.Lock()
 	left := len(r.c.flows)
 	r.c.mu.Unlock()
@@ -2403,7 +2442,7 @@ func TestSuspendResetsParkedFlowsAndBlocksAdmission(t *testing.T) {
 
 	// Clearing Suspend lets probes pass again.
 	report := r.lastReport()
-	r.c.judge(sandbox.CarrierJudgement{Open: false, Held: false, Suspend: false, Interface: report.Interface, InterfaceChange: report.InterfaceChange}, r.now)
+	r.c.judge(sandbox.CarrierJudgement{Open: false, Held: false, Suspend: false, Interface: report.Interface, InterfaceChange: report.InterfaceChange})
 	if conn, err := r.probe(farEnd, 2*time.Second); err != nil {
 		t.Fatalf("probe failed after Suspend cleared: %v", err)
 	} else {
@@ -2605,8 +2644,8 @@ func TestStandInInterfaceQueriesUDPFirstAndFallsBackToTCP(t *testing.T) {
 	r.answer = serveDNSStub(nil)
 	r.mu.Unlock()
 	before = len(r.dialsTo(toStr))
-	if got := ask(0x7004); got != [4]byte{203, 0, 113, 42} {
-		t.Fatalf("non-stand-in answer = %v, want 203.0.113.42", got)
+	if got := ask(0x7004); got != [4]byte{203, 0, 114, 42} {
+		t.Fatalf("non-stand-in answer = %v, want 203.0.114.42", got)
 	}
 	if dials := r.dialsTo(toStr)[before:]; len(dials) != 1 || dials[0] != (dialed{5, "tcp4", toStr}) {
 		t.Fatalf("non-stand-in dials = %+v, want [tcp4 on en0]", dials)
@@ -2624,7 +2663,7 @@ func TestNameQuerySurvivesLeaseRenewalAndCancelsOnHold(t *testing.T) {
 		LeaseFor:        80 * time.Millisecond,
 		Interface:       report.Interface,
 		InterfaceChange: report.InterfaceChange,
-	}, r.now)
+	})
 
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})

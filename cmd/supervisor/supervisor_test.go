@@ -741,12 +741,16 @@ func TestBrowserDaemonIsolatesFilesUnderSupervisorDir(t *testing.T) {
 			t.Errorf("browser command lacks %q: %s", want, joined)
 		}
 	}
-	ua := browserUserAgent("156.0.7103.59\n")
-	if !strings.Contains(ua, "(KHTML, like Gecko) Chrome/156.0.0.0") || strings.Contains(ua, "Headless") {
-		t.Errorf("browserUserAgent = %q", ua)
+	uaAMD64 := browserUserAgent("156.0.7103.59\n", "amd64")
+	if !strings.Contains(uaAMD64, "(X11; Linux x86_64)") || !strings.Contains(uaAMD64, "(KHTML, like Gecko) Chrome/156.0.0.0") || strings.Contains(uaAMD64, "Headless") {
+		t.Errorf("browserUserAgent(amd64) = %q", uaAMD64)
 	}
-	withUA := strings.Join(browserCommand(ua), " ")
-	if !strings.Contains(withUA, "--user-agent="+ua) {
+	uaARM64 := browserUserAgent("156.0.7103.59\n", "arm64")
+	if !strings.Contains(uaARM64, "(X11; Linux aarch64)") || !strings.Contains(uaARM64, "(KHTML, like Gecko) Chrome/156.0.0.0") || strings.Contains(uaARM64, "Headless") {
+		t.Errorf("browserUserAgent(arm64) = %q", uaARM64)
+	}
+	withUA := strings.Join(browserCommand(uaARM64), " ")
+	if !strings.Contains(withUA, "--user-agent="+uaARM64) {
 		t.Errorf("browserCommand with UA lacks flag: %s", withUA)
 	}
 }

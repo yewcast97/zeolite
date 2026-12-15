@@ -5,7 +5,10 @@ package integration
 import (
 	"context"
 	"io"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,9 +69,14 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 	}
 
 	// The browser calls itself what it would with a window, by its own
-	// version: nothing in its User-Agent says that it has none.
-	if out, _ := inSandbox(cfg.ID, `curl -s http://127.0.0.1:9222/json/version`); !strings.Contains(out, "(KHTML, like Gecko) Chrome/") || strings.Contains(out, "Headless") {
-		t.Errorf("the browser calls itself:\n%s", out)
+	// version and the container's architecture: nothing in its User-Agent
+	// says that it has no window or claims the wrong CPU architecture.
+	wantArch := "Linux x86_64"
+	if runtime.GOARCH == "arm64" {
+		wantArch = "Linux aarch64"
+	}
+	if out, _ := inSandbox(cfg.ID, `curl -s http://127.0.0.1:9222/json/version`); !strings.Contains(out, "(KHTML, like Gecko) Chrome/") || strings.Contains(out, "Headless") || !strings.Contains(out, wantArch) {
+		t.Errorf("the browser calls itself (want %q):\n%s", wantArch, out)
 	}
 
 	// WebGL still works via SwiftShader even with --disable-gpu-compositing.
@@ -94,14 +102,36 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 	if err != nil || len(initTabs) != 1 || initTabs[0].Address != "http://127.0.0.1:8000/" {
 		t.Fatalf("initial NextTabs = %+v (%v)", initTabs, err)
 	}
+	var tabsMu sync.Mutex
+	currentTabs := slices.Clone(initTabs)
+	tabsDone := make(chan struct{})
+	go func() {
+		defer close(tabsDone)
+		for {
+			next, err := bconn.NextTabs(ctx)
+			if err != nil {
+				return
+			}
+			tabsMu.Lock()
+			currentTabs = next
+			tabsMu.Unlock()
+		}
+	}()
+	defer func() {
+		bconn.Close()
+		<-tabsDone
+	}()
 	stream, err := viewport.OpenCDP(ctx, dial, sandbox.BrowserPort, "")
 	if err != nil {
 		t.Fatalf("opening the Viewport Stream: %v", err)
 	}
 	defer stream.Close()
-	// listed are the browser's Browser Tabs as it lists them now.
-	listed := func() ([]viewport.BrowserTab, error) {
-		return viewport.Tabs(ctx, dial, sandbox.BrowserPort)
+	// listed are the browser's Browser Tabs as the persistent Browser
+	// connection last reported them.
+	listed := func() []viewport.BrowserTab {
+		tabsMu.Lock()
+		defer tabsMu.Unlock()
+		return slices.Clone(currentTabs)
 	}
 
 	frame, err := stream.Next(ctx)
@@ -172,10 +202,10 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 
 	// The browser's one Browser Tab is the page, by its own title and
 	// its address, and the stream shows it.
-	tabs, err := listed()
-	if err != nil || len(tabs) != 1 || tabs[0].Title != "click target" || tabs[0].Address != "http://127.0.0.1:8000/" || tabs[0].ID != stream.Tab() {
-		t.Fatalf("the Browser Tabs are %+v (%v), and the stream shows %q", tabs, err, stream.Tab())
-	}
+	waitFor(t, 10*time.Second, "the browser to report the initial Browser Tab", func() bool {
+		tabs := listed()
+		return len(tabs) == 1 && tabs[0].Title == "click target" && tabs[0].Address == "http://127.0.0.1:8000/" && tabs[0].ID == stream.Tab()
+	})
 
 	// An address typed without its scheme is the sandbox's own loopback
 	// over HTTP, and the Browser Tab shown goes there: a red page.
@@ -186,8 +216,8 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 		t.Fatal(err)
 	}
 	waitFor(t, 10*time.Second, "the browser to list the address the Browser Tab was sent to", func() bool {
-		tabs, err := listed()
-		return err == nil && len(tabs) == 1 && tabs[0].Address == "http://127.0.0.1:8000/second.html" && tabs[0].Title == "second"
+		tabs := listed()
+		return len(tabs) == 1 && tabs[0].Address == "http://127.0.0.1:8000/second.html" && tabs[0].Title == "second"
 	})
 	// corner is the colour of a frame's corner, once frames of that
 	// colour come.
@@ -213,8 +243,8 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 	lists := func(what, address, title string) {
 		t.Helper()
 		waitFor(t, 10*time.Second, what, func() bool {
-			tabs, err := listed()
-			return err == nil && len(tabs) == 1 && tabs[0].Address == address && tabs[0].Title == title
+			tabs := listed()
+			return len(tabs) == 1 && tabs[0].Address == address && tabs[0].Title == title
 		})
 	}
 	if err := stream.Back(ctx); err != nil {
@@ -265,11 +295,8 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 		t.Fatalf("the Browser Tab opened at %s is %q (%v)", linked, opened, err)
 	}
 	var third, second string
-	for {
-		tabs, err := bconn.NextTabs(ctx)
-		if err != nil {
-			t.Fatalf("NextTabs waiting for second Browser Tab: %v", err)
-		}
+	waitFor(t, 10*time.Second, "NextTabs to push the second Browser Tab", func() bool {
+		tabs := listed()
 		third, second = "", ""
 		for _, tab := range tabs {
 			switch tab.Title {
@@ -281,10 +308,8 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 				second = tab.ID
 			}
 		}
-		if len(tabs) == 2 && third == opened && second == stream.Tab() {
-			break
-		}
-	}
+		return len(tabs) == 2 && third == opened && second == stream.Tab()
+	})
 	other, err := viewport.OpenCDP(ctx, dial, sandbox.BrowserPort, third)
 	if err != nil {
 		t.Fatalf("opening the Viewport Stream of the second Browser Tab: %v", err)
@@ -313,15 +338,10 @@ sleep 1; curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys; 
 	if err := bconn.CloseTab(ctx, third); err != nil {
 		t.Fatalf("closing the second Browser Tab: %v", err)
 	}
-	for {
-		tabs, err := bconn.NextTabs(ctx)
-		if err != nil {
-			t.Fatalf("NextTabs waiting for tab close: %v", err)
-		}
-		if len(tabs) == 1 && tabs[0].ID == second {
-			break
-		}
-	}
+	waitFor(t, 10*time.Second, "NextTabs to report the closed Browser Tab", func() bool {
+		tabs := listed()
+		return len(tabs) == 1 && tabs[0].ID == second
+	})
 	if err := back.Navigate("http://127.0.0.1:8000/third.html"); err != nil {
 		t.Fatal(err)
 	}
@@ -371,10 +391,15 @@ sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/`
 	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
 		return orch.DialWorkstation(ctx, cfg.ID, port)
 	}
+	bconn, err := viewport.OpenBrowser(ctx, dial, port)
+	if err != nil {
+		t.Fatalf("opening persistent Browser connection: %v", err)
+	}
+	defer bconn.Close()
 	const page = "http://127.0.0.1:8000/?"
 	open := func(name string) *viewport.Stream {
 		t.Helper()
-		tab, err := viewport.NewTab(ctx, dial, port, page+name)
+		tab, err := bconn.NewTab(ctx, page+name)
 		if err != nil {
 			t.Fatalf("opening Browser Tab %s: %v", name, err)
 		}

@@ -959,7 +959,7 @@ func (h *harness) fill() {
 }
 
 // open is the status of a sandbox whose gate is open.
-var open = sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.113.7"}
+var open = sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.114.7"}
 
 // runs has sandboxes run with their gates open, as a start leaves them,
 // each with the login shell of its first Pane.
@@ -1176,7 +1176,7 @@ func (h *harness) choose(label string, options []string, want string) {
 // gated is a valid config.
 func gated(id, name string) sandbox.Config {
 	cfg := sandbox.NewConfig(id, name)
-	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}}}
+	cfg.AllowedInterfaces = []sandbox.AllowedInterface{{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7"}}}
 	cfg.Gate.ProbeURLs = []string{"https://probe.example.com/ip"}
 	return cfg
 }
@@ -1393,24 +1393,24 @@ func TestTheGatesAddressesAreOfferedAmongThoseExpected(t *testing.T) {
 	saw := func(iface, address string) {
 		h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Interface: iface, ExitAddress: address}})
 	}
-	saw("en0", "203.0.113.7")
-	saw("en0", "198.51.100.9")
+	saw("en0", "203.0.114.7")
+	saw("en0", "198.51.101.9")
 	saw("en0", "2001:db8::1")
 	saw("en0", "10.0.0.1")
 	saw("en0", "")
-	saw("", "198.51.100.200")
-	saw("utun4", "198.51.100.44")
-	saw("en0", "198.51.100.9")
+	saw("", "198.51.101.200")
+	saw("utun4", "198.51.101.44")
+	saw("en0", "198.51.101.9")
 	open()
-	if got := offered(); got != "198.51.100.9" {
-		t.Fatalf("with 203.0.113.7 listed, the field offers %q: %q", got, h.tt.Texts())
+	if got := offered(); got != "198.51.101.9" {
+		t.Fatalf("with 203.0.114.7 listed, the field offers %q: %q", got, h.tt.Texts())
 	}
 	// One that is taken stands after the ones listed, and is offered no
 	// longer.
 	h.tt.Key(0, ui.KeyDown)
 	h.tt.Key(0, ui.KeyEnter)
 	h.tt.Frame()
-	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.113.7, 198.51.100.9" {
+	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.114.7, 198.51.101.9" {
 		t.Fatalf("after the address seen was taken the row expects %q", got)
 	}
 	open()
@@ -1421,20 +1421,20 @@ func TestTheGatesAddressesAreOfferedAmongThoseExpected(t *testing.T) {
 	// While an address is typed, those that begin as it does are
 	// offered, the latest first, and Enter takes the first in the place
 	// of what was typed.
-	saw("en0", "198.51.100.77")
-	h.replace(exits, "203.0.113.7, 198")
-	if got := offered(); got != "198.51.100.77 198.51.100.9" {
+	saw("en0", "198.51.101.77")
+	h.replace(exits, "203.0.114.7, 198")
+	if got := offered(); got != "198.51.101.77 198.51.101.9" {
 		t.Fatalf("with 198 typed the field offers %q: %q", got, h.tt.Texts())
 	}
 	h.tt.Key(0, ui.KeyEnter)
 	h.tt.Frame()
-	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.113.7, 198.51.100.77" {
+	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.114.7, 198.51.101.77" {
 		t.Fatalf("after Enter the row expects %q", got)
 	}
 	// What is typed next stands after it.
-	h.tt.Type(" 192.0.2.5")
+	h.tt.Type(" 192.0.3.5")
 	h.tt.Frame()
-	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.113.7, 198.51.100.77 192.0.2.5" {
+	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.114.7, 198.51.101.77 192.0.3.5" {
 		t.Errorf("typed after an address was taken, the row expects %q", got)
 	}
 
@@ -1443,27 +1443,27 @@ func TestTheGatesAddressesAreOfferedAmongThoseExpected(t *testing.T) {
 	// the sandbox's as what was taken is.
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateStopped}})
 	open()
-	if got := offered(); got != "198.51.100.9" {
+	if got := offered(); got != "198.51.101.9" {
 		t.Errorf("after a stop the field offers %q: %q", got, h.tt.Texts())
 	}
-	h.click("198.51.100.9")
+	h.click("198.51.101.9")
 	h.tt.Frame()
-	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.113.7, 198.51.100.77, 192.0.2.5, 198.51.100.9" || h.tt.HasText(seenByGate) {
+	if got := v.draft.interfaces.Peek()[0].exits.Peek(); got != "203.0.114.7, 198.51.101.77, 192.0.3.5, 198.51.101.9" || h.tt.HasText(seenByGate) {
 		t.Fatalf("after a click on the address offered the row expects %q: %q", got, h.tt.Texts())
 	}
 	saves := h.backend.saveCount()
 	h.click("Save")
 	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
-	if got := h.backend.lastSaved()[0].AllowedInterfaces[0].ExpectedExitAddresses; !slices.Equal(got, []string{"203.0.113.7", "198.51.100.77", "192.0.2.5", "198.51.100.9"}) {
+	if got := h.backend.lastSaved()[0].AllowedInterfaces[0].ExpectedExitAddresses; !slices.Equal(got, []string{"203.0.114.7", "198.51.101.77", "192.0.3.5", "198.51.101.9"}) {
 		t.Errorf("saved the expected exit addresses %q", got)
 	}
 
 	// No more than the latest few are kept of a way out whose exit
 	// address keeps changing.
 	for i := range 20 {
-		saw("utun4", "198.51.100."+strconv.Itoa(100+i))
+		saw("utun4", "198.51.101."+strconv.Itoa(100+i))
 	}
-	if got := v.seenExits["utun4"]; len(got) != maxSeenExits || got[0] != "198.51.100.119" {
+	if got := v.seenExits["utun4"]; len(got) != maxSeenExits || got[0] != "198.51.101.119" {
 		t.Errorf("of 21 addresses seen at one way out, %q are kept", got)
 	}
 }
@@ -1590,10 +1590,10 @@ func TestCardsFollowTheSandboxes(t *testing.T) {
 	if n := strings.Count(strings.Join(h.tt.Texts(), "|"), "STOPPED"); n < 2 {
 		t.Fatalf("two stopped sandboxes show %q", h.tt.Texts())
 	}
-	h.d.Apply(sandbox.Update{SandboxID: "s2", Status: &sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "198.51.100.9"}})
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.113.7"}})
+	h.d.Apply(sandbox.Update{SandboxID: "s2", Status: &sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "198.51.101.9"}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.114.7"}})
 	h.tt.Frame()
-	for _, want := range []string{"GATE OPEN", "GATE LOCKED", "GATE OPEN [203.0.113.7]"} {
+	for _, want := range []string{"GATE OPEN", "GATE LOCKED", "GATE OPEN [203.0.114.7]"} {
 		if !h.tt.HasText(want) {
 			t.Errorf("the window lacks %q: %q", want, h.tt.Texts())
 		}
@@ -1624,7 +1624,7 @@ func TestStartStopCloneDestroy(t *testing.T) {
 		return len(h.backend.started) == 1 && h.backend.started[0].ID == "s1"
 	})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &open})
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, ExitAddress: "203.0.113.7", ProbeLatency: 42 * time.Millisecond, PacketsPassed: 1234, PacketsRejected: 5}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, ExitAddress: "203.0.114.7", ProbeLatency: 42 * time.Millisecond, PacketsPassed: 1234, PacketsRejected: 5}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "2026-11-10T09:00:00+09:00"}})
 	// Running, it shows one Pane with a login shell, opened once: more
 	// news of its gate opens no other.
@@ -1639,7 +1639,7 @@ func TestStartStopCloneDestroy(t *testing.T) {
 	}
 	// What its gate and its workstation do, its Card says.
 	facts := h.facts("Research")
-	for _, want := range []string{"State|GATE OPEN [203.0.113.7]", "Exit address|203.0.113.7", "Probe latency|42 ms", "Packets|1234 passed, 5 rejected", "Sandbox clock|2026-11-10T09:00:00+09:00"} {
+	for _, want := range []string{"State|GATE OPEN [203.0.114.7]", "Exit address|203.0.114.7", "Probe latency|42 ms", "Packets|1234 passed, 5 rejected", "Sandbox clock|2026-11-10T09:00:00+09:00"} {
 		if !strings.Contains(facts, want) {
 			t.Errorf("the Card's facts lack %q: %s", want, facts)
 		}
@@ -2720,11 +2720,11 @@ func TestASandboxsIDKeepsItsShape(t *testing.T) {
 func TestAllowedInterfacesInTheForm(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{
-		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.113.7", "198.51.100.9"}},
+		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.114.7", "198.51.101.9"}},
 		{Name: "en0", AnyExitAddress: true},
 	}
 	d := newDraft(cfg)
-	if ifcs := d.interfaces.Peek(); len(ifcs) != 2 || ifcs[0].exits.Peek() != "203.0.113.7, 198.51.100.9" || ifcs[0].expect.Peek() != expectListed || ifcs[1].expect.Peek() != expectAny {
+	if ifcs := d.interfaces.Peek(); len(ifcs) != 2 || ifcs[0].exits.Peek() != "203.0.114.7, 198.51.101.9" || ifcs[0].expect.Peek() != expectListed || ifcs[1].expect.Peek() != expectAny {
 		t.Fatalf("the rows are %+v, %+v", ifcs[0], ifcs[1])
 	}
 	back, errs := d.config(cfg)
@@ -2735,7 +2735,7 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	three := gated("s3", "Three")
 	three.AllowedInterfaces = []sandbox.AllowedInterface{
 		{Name: "utun9", AnyExitAddressButPhysical: true},
-		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.113.7"}},
+		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.114.7"}},
 		{Name: "en0", AnyExitAddress: true},
 	}
 	rows := newDraft(three)
@@ -2827,11 +2827,11 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	if texts := strings.Join(h.tt.Texts(), "|"); !strings.Contains(texts, `en7: "192.168.1.77": not a public address`) {
 		t.Errorf("the error does not name the way out and the address it is about: %s", texts)
 	}
-	h.replace("Expected exit addresses for Interface 1", "203.0.113.50")
+	h.replace("Expected exit addresses for Interface 1", "203.0.114.50")
 	h.click("Save")
 	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+1 })
 	got := h.backend.lastSaved()[0].AllowedInterfaces
-	if len(got) != 3 || got[0].Name != "en7" || len(got[0].ExpectedExitAddresses) != 1 || got[0].ExpectedExitAddresses[0] != "203.0.113.50" || got[0].AnyExitAddress || got[1].Name != "utun4" || got[2].Name != "en0" {
+	if len(got) != 3 || got[0].Name != "en7" || len(got[0].ExpectedExitAddresses) != 1 || got[0].ExpectedExitAddresses[0] != "203.0.114.50" || got[0].AnyExitAddress || got[1].Name != "utun4" || got[2].Name != "en0" {
 		t.Fatalf("saved the Interfaces %+v", got)
 	}
 
@@ -2852,7 +2852,7 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 		}
 	}
 	choose(1, expectAnyButPhysical)
-	if _, asked := h.tt.Find("Expected exit addresses for Interface 1"); asked || v.draft.interfaces.Peek()[0].exits.Peek() != "203.0.113.50" {
+	if _, asked := h.tt.Find("Expected exit addresses for Interface 1"); asked || v.draft.interfaces.Peek()[0].exits.Peek() != "203.0.114.50" {
 		t.Errorf("a row that expects any but physical asks for addresses, or lost them: %q; %q", v.draft.interfaces.Peek()[0].exits.Peek(), h.tt.Texts())
 	}
 	h.click("Save")
@@ -2870,15 +2870,15 @@ func TestAllowedInterfacesInTheForm(t *testing.T) {
 	h.click("Save")
 	h.settle("the config to be saved", func() bool { return h.backend.saveCount() == saves+3 })
 	got = h.backend.lastSaved()[0].AllowedInterfaces
-	if len(got) != 2 || got[0].Expectations() != 1 || len(got[0].ExpectedExitAddresses) != 1 || got[0].ExpectedExitAddresses[0] != "203.0.113.50" || !got[1].AnyExitAddressButPhysical || got[1].AnyExitAddress {
+	if len(got) != 2 || got[0].Expectations() != 1 || len(got[0].ExpectedExitAddresses) != 1 || got[0].ExpectedExitAddresses[0] != "203.0.114.50" || !got[1].AnyExitAddressButPhysical || got[1].AnyExitAddress {
 		t.Fatalf("saved the Interfaces %+v", got)
 	}
 
 	// A copy has rows of its own.
 	h.d.clone("s1")
 	copied := h.d.configs[1].AllowedInterfaces
-	copied[0].ExpectedExitAddresses[0] = "198.51.100.200"
-	if h.d.configs[0].AllowedInterfaces[0].ExpectedExitAddresses[0] == "198.51.100.200" {
+	copied[0].ExpectedExitAddresses[0] = "198.51.101.200"
+	if h.d.configs[0].AllowedInterfaces[0].ExpectedExitAddresses[0] == "198.51.101.200" {
 		t.Error("a copy shares its Allowed Interfaces with the sandbox it was copied from")
 	}
 }
@@ -2941,11 +2941,11 @@ func TestTheCardSaysTheGatesFacts(t *testing.T) {
 		t.Errorf("the Card of a sandbox that was never shown says %s", facts)
 	}
 
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.113.7"}})
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", InterfaceChange: 1, ExitAddress: "203.0.113.7", ProbeLatency: 83 * time.Millisecond, PacketsPassed: 4211, PacketsRejected: 3}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.114.7"}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", InterfaceChange: 1, ExitAddress: "203.0.114.7", ProbeLatency: 83 * time.Millisecond, PacketsPassed: 4211, PacketsRejected: 3}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Clock: "2026-11-18T09:30:00Z", Browser: sandbox.BrowserState{Error: "chromium exited"}}})
 	h.tt.Frame()
-	const want = "State|GATE OPEN [203.0.113.7]|Interface|en0|Exit address|203.0.113.7|Expected|203.0.113.7|Probe latency|83 ms|Packets|4211 passed, 3 rejected|Sandbox clock|2026-11-18T09:30:00Z|Web Test Browser|not ready"
+	const want = "State|GATE OPEN [203.0.114.7]|Interface|en0|Exit address|203.0.114.7|Expected|203.0.114.7|Probe latency|83 ms|Packets|4211 passed, 3 rejected|Sandbox clock|2026-11-18T09:30:00Z|Web Test Browser|not ready"
 	if facts := h.facts("Research"); facts != want {
 		t.Errorf("a running sandbox's Card says\n%s\nwant\n%s", facts, want)
 	}
@@ -3071,17 +3071,17 @@ func TestForgedWorkstationStatusWritesNoWordsToTheWindow(t *testing.T) {
 func TestTheInterfaceInUseIsShown(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{
-		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.113.7"}},
+		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.114.7"}},
 		{Name: "en0", AnyExitAddress: true},
 	}
 	h := newHarness(t, []sandbox.Config{cfg})
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.113.7"}})
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "utun4", InterfaceChange: 1, ExitAddress: "203.0.113.7"}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.114.7"}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "utun4", InterfaceChange: 1, ExitAddress: "203.0.114.7"}})
 	h.tt.Frame()
-	if facts := h.facts("Research"); !strings.Contains(facts, "Interface|utun4") || !strings.Contains(facts, "Expected|203.0.113.7") {
+	if facts := h.facts("Research"); !strings.Contains(facts, "Interface|utun4") || !strings.Contains(facts, "Expected|203.0.114.7") {
 		t.Errorf("with the tunnel in use the Card says %s", facts)
 	}
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", InterfaceChange: 2, ExitAddress: "198.51.100.4"}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", InterfaceChange: 2, ExitAddress: "198.51.101.4"}})
 	h.tt.Frame()
 	if facts := h.facts("Research"); !strings.Contains(facts, "Interface|en0") || !strings.Contains(facts, "Expected|any exit address") {
 		t.Errorf("with en0 in use the Card says %s", facts)
@@ -3126,13 +3126,13 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 		t.Error("a locked gate does not mark the sandbox")
 	}
 	// Known: named, one or several, or said to be none.
-	open := sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "198.51.100.9"}
+	open := sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "198.51.101.9"}
 	for want, physical := range map[string][]string{
-		"Expected|any non-physical (203.0.113.9)":                       {"203.0.113.9"},
-		"Expected|any non-physical (203.0.113.10, 203.0.113.9)":         {"203.0.113.10", "203.0.113.9"},
+		"Expected|any non-physical (203.0.114.9)":                       {"203.0.114.9"},
+		"Expected|any non-physical (203.0.114.10, 203.0.114.9)":         {"203.0.114.10", "203.0.114.9"},
 		"Expected|any non-physical (no physical exit address detected)": nil,
 	} {
-		if texts := shown(open, sandbox.GateTelemetry{Open: true, ExitAddress: "198.51.100.9", PhysicalExitAddresses: physical, PhysicalExitKnown: true}); !strings.Contains(texts, want) {
+		if texts := shown(open, sandbox.GateTelemetry{Open: true, ExitAddress: "198.51.101.9", PhysicalExitAddresses: physical, PhysicalExitKnown: true}); !strings.Contains(texts, want) {
 			t.Errorf("with the physical exit addresses %v the Card does not say %q: %s", physical, want, texts)
 		}
 	}
@@ -3147,9 +3147,9 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 		texts := shown(sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockPhysicalExitUnknown}, sandbox.GateTelemetry{LockReason: sandbox.LockPhysicalExitUnknown})
 		expected := "any non-physical (not known)"
 		if what == "open" {
-			texts = shown(sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "198.51.100.199"}, sandbox.GateTelemetry{Open: true, ExitAddress: "198.51.100.199",
-				ProbeLatency: 1234 * time.Millisecond, PacketsPassed: 123456, PacketsRejected: 1234, PhysicalExitAddresses: []string{"203.0.113.119", "203.0.113.120"}, PhysicalExitKnown: true})
-			expected = "any non-physical (203.0.113.119, 203.0.113.120)"
+			texts = shown(sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "198.51.101.199"}, sandbox.GateTelemetry{Open: true, ExitAddress: "198.51.101.199",
+				ProbeLatency: 1234 * time.Millisecond, PacketsPassed: 123456, PacketsRejected: 1234, PhysicalExitAddresses: []string{"203.0.114.119", "203.0.114.120"}, PhysicalExitKnown: true})
+			expected = "any non-physical (203.0.114.119, 203.0.114.120)"
 		}
 		if !strings.Contains(texts, "Expected|"+expected) {
 			t.Fatalf("%s: the Card does not say %q: %s", what, expected, texts)
@@ -3170,9 +3170,9 @@ func TestThisMacsPhysicalExitAddressesAreShown(t *testing.T) {
 
 	// A mismatch names the address, which is this Mac's
 	// physical exit address.
-	texts = shown(sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "203.0.113.9"},
-		sandbox.GateTelemetry{LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "203.0.113.9", PhysicalExitAddresses: []string{"203.0.113.9"}, PhysicalExitKnown: true})
-	for _, want := range []string{"GATE LOCKED [Exit Address Mismatch]", "Exit address|203.0.113.9", "Expected|any non-physical (203.0.113.9)"} {
+	texts = shown(sandbox.Status{State: sandbox.StateGateLocked, LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "203.0.114.9"},
+		sandbox.GateTelemetry{LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "203.0.114.9", PhysicalExitAddresses: []string{"203.0.114.9"}, PhysicalExitKnown: true})
+	for _, want := range []string{"GATE LOCKED [Exit Address Mismatch]", "Exit address|203.0.114.9", "Expected|any non-physical (203.0.114.9)"} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("locked on this Mac's physical exit address the window does not say %q: %s", want, texts)
 		}
@@ -3201,7 +3201,7 @@ func TestThisMacsPhysicalExitAddressIsExpected(t *testing.T) {
 	// Chosen in the form, it is what is saved.
 	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
 	h.choose("Expected exit address for Interface 1", expectations, expectPhysical)
-	if h.tt.HasText("203.0.113.7") {
+	if h.tt.HasText("203.0.114.7") {
 		t.Error("the addresses typed before are shown beside an expectation that takes none")
 	}
 	h.click("Save")
@@ -3218,8 +3218,8 @@ func TestThisMacsPhysicalExitAddressIsExpected(t *testing.T) {
 	for want, gate := range map[string]sandbox.GateTelemetry{
 		"physical (not known)":                {},
 		"physical (none detected)":            {PhysicalExitKnown: true},
-		"physical (203.0.113.7)":              {PhysicalExitKnown: true, PhysicalExitAddresses: []string{"203.0.113.7"}},
-		"physical (203.0.113.7, 203.0.113.8)": {PhysicalExitKnown: true, PhysicalExitAddresses: []string{"203.0.113.7", "203.0.113.8"}},
+		"physical (203.0.114.7)":              {PhysicalExitKnown: true, PhysicalExitAddresses: []string{"203.0.114.7"}},
+		"physical (203.0.114.7, 203.0.114.8)": {PhysicalExitKnown: true, PhysicalExitAddresses: []string{"203.0.114.7", "203.0.114.8"}},
 	} {
 		if got := expectedAt(physical, gate); got != want {
 			t.Errorf("with %+v the Card says %q is expected, want %q", gate, got, want)
@@ -3236,7 +3236,7 @@ func TestARowOfTheAllowedInterfacesFitsTheSmallestWindow(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{
 		{Name: "utun9", AnyExitAddressButPhysical: true},
-		{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7", "198.51.100.9", "198.51.100.10"}},
+		{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7", "198.51.101.9", "198.51.101.10"}},
 	}
 	for _, size := range [][2]int{{width, height}, {1280, 860}} {
 		h := newHarness(t, []sandbox.Config{cfg})
@@ -3322,10 +3322,10 @@ func TestCheckStartsTheSandboxWithItsSetupShown(t *testing.T) {
 		return h.tt.HasText("Saved. Restart or click Check to apply.")
 	})
 	// The gate opens: the line holds, and says what the gate does.
-	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", ExitAddress: "203.0.113.7"}})
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Gate: &sandbox.GateTelemetry{Open: true, Interface: "en0", ExitAddress: "203.0.114.7"}})
 	h.d.Apply(sandbox.Update{SandboxID: "s1", Status: &open})
 	h.tt.Frame()
-	if !h.tt.HasText("GATE OPEN [203.0.113.7] · Interface en0") {
+	if !h.tt.HasText("GATE OPEN [203.0.114.7] · Interface en0") {
 		t.Fatalf("with its gate open the Setup says %q", h.tt.Texts())
 	}
 	if _, holds := h.tt.Find("Gate open"); !holds {
@@ -4933,7 +4933,7 @@ func TestTheWindowAtItsSmallest(t *testing.T) {
 	}
 	// The Header holds every control it has.
 	for _, what := range []string{
-		attentionLabel, "GATE LOCKED [Exit Address Mismatch]", "GATE OPEN [203.0.113.7]", "New Sandbox",
+		attentionLabel, "GATE LOCKED [Exit Address Mismatch]", "GATE OPEN [203.0.114.7]", "New Sandbox",
 		"A sandbox with quite a long name", mcpCallsLabel, showBrowserLabel, "Stop", "Setup", "Clone", "Destroy",
 	} {
 		inside(what)
@@ -5498,7 +5498,7 @@ func TestAWayOutMayAnswerNamesWithStandInAddresses(t *testing.T) {
 	cfg := gated("s1", "Research")
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{
 		{Name: "utun4", AnyExitAddressButPhysical: true, StandInAddresses: true},
-		{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}},
+		{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7"}},
 	}
 	rows := newDraft(cfg)
 	if !rows.interfaces.Peek()[0].standIns.Peek() || rows.interfaces.Peek()[1].standIns.Peek() {

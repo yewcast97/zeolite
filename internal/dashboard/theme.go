@@ -112,6 +112,19 @@ const (
 	// the line of the app's name under it.
 	openingCageRow = 29
 	openingNameRow = 61
+	// openingLasts is how long the Opening shows, openingDissolves how
+	// long its characters take to come and to go, openingEndBuffer the
+	// extra frame past openingLasts before switching to the page, and
+	// openingFrameRate how many frames a second it draws.
+	openingLasts     = 3600 * time.Millisecond
+	openingDissolves = 450 * time.Millisecond
+	openingEndBuffer = 16 * time.Millisecond
+	openingFrameRate = 30
+	// openingMeasureSize is the font size used to measure a monospace
+	// character's advance ratio, and openingDefaultAdvance the fallback
+	// ratio when shaping yields no advance.
+	openingMeasureSize    = 100
+	openingDefaultAdvance = 0.6
 )
 
 // tipWidth is the widest a Card's facts are shown.

@@ -283,7 +283,7 @@ func TestAGateThatDoesNotOpenSaysWhy(t *testing.T) {
 		want string
 	}{
 		{sandbox.GateTelemetry{LockReason: sandbox.LockNoInterface}, "No Interface"},
-		{sandbox.GateTelemetry{LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "203.0.113.7"}, "Exit Address Mismatch, seen at 203.0.113.7"},
+		{sandbox.GateTelemetry{LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "203.0.114.7"}, "Exit Address Mismatch, seen at 203.0.114.7"},
 		{sandbox.GateTelemetry{}, "has not said why"},
 	} {
 		err := awaitOpenGate(context.Background(), startingPod("0123abcd", c.gate), 20*time.Millisecond)

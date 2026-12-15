@@ -28,8 +28,8 @@ func TestGateStatus(t *testing.T) {
 		tel  sandbox.GateTelemetry
 		want string
 	}{
-		{sandbox.GateTelemetry{Open: true, ExitAddress: "203.0.113.7"}, "GATE OPEN [203.0.113.7]"},
-		{sandbox.GateTelemetry{LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "198.51.100.9"}, "GATE LOCKED [Exit Address Mismatch]"},
+		{sandbox.GateTelemetry{Open: true, ExitAddress: "203.0.114.7"}, "GATE OPEN [203.0.114.7]"},
+		{sandbox.GateTelemetry{LockReason: sandbox.LockExitAddressMismatch, ExitAddress: "198.51.101.9"}, "GATE LOCKED [Exit Address Mismatch]"},
 		{sandbox.GateTelemetry{LockReason: sandbox.LockProbeUnanswered}, "GATE LOCKED [Probe Unanswered]"},
 		{sandbox.GateTelemetry{LockReason: sandbox.LockHostCondition}, "GATE LOCKED [Host Condition Unmet]"},
 	}
@@ -40,7 +40,7 @@ func TestGateStatus(t *testing.T) {
 	}
 	// The address is shown for a mismatch only: after a probe went
 	// unanswered, the last address read says nothing about now.
-	if s := gateStatus(sandbox.GateTelemetry{LockReason: sandbox.LockProbeUnanswered, ExitAddress: "203.0.113.7"}); s.ExitAddress != "" {
+	if s := gateStatus(sandbox.GateTelemetry{LockReason: sandbox.LockProbeUnanswered, ExitAddress: "203.0.114.7"}); s.ExitAddress != "" {
 		t.Errorf("the status of an unanswered probe carries the address %q", s.ExitAddress)
 	}
 }
@@ -167,9 +167,35 @@ mount0 /Users/someone 9p rw,relatime 0 0
 		{"the root by sshfs", []macMount{{root, "fuse.sshfs"}}, root, false},
 		{"the root by 9p", []macMount{{root, "9p"}}, root, false},
 	} {
-		exposed, candidate := sortMounts(c.mounts, root)
-		if strings.Join(exposed, "|") != c.exposed || candidate != c.candidate {
-			t.Errorf("%s: exposed %q, the root's mount %v; want %q, %v", c.what, exposed, candidate, c.exposed, c.candidate)
+		exposed, candidate, other := sortMounts(c.mounts, root, "")
+		if strings.Join(exposed, "|") != c.exposed || candidate != c.candidate || other {
+			t.Errorf("%s: exposed %q, candidate %v, other %v; want %q, %v, false", c.what, exposed, candidate, other, c.exposed, c.candidate)
+		}
+	}
+	// When running under a custom data directory, the default root is recognized
+	// as an alternate candidate only over virtiofs (and never when equal to root).
+	custom := "/tmp/test-home/shared.noindex"
+	if exposed, cand, other := sortMounts([]macMount{{root, "virtiofs"}, {"/Users/someone", "virtiofs"}}, custom, root); strings.Join(exposed, "|") != "/Users/someone" || cand || !other {
+		t.Errorf("custom root with users default root: exposed=%q cand=%v other=%v", exposed, cand, other)
+	}
+	if exposed, cand, other := sortMounts([]macMount{{root, "9p"}}, custom, root); strings.Join(exposed, "|") != root || cand || other {
+		t.Errorf("custom root with users default root over 9p: exposed=%q cand=%v other=%v", exposed, cand, other)
+	}
+	if exposed, cand, other := sortMounts([]macMount{{root, "virtiofs"}}, root, root); len(exposed) != 0 || !cand || other {
+		t.Errorf("default root with equal otherRootPath: exposed=%q cand=%v other=%v", exposed, cand, other)
+	}
+	// Marker token validation matches crypto/rand.Text (26 uppercase base32 chars).
+	for tok, want := range map[string]bool{
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZ": true,
+		"A234567BCDEFGHIJKLMNOPQRST": true,
+		"":                           false,
+		"SHORT":                      false,
+		"abcdefghijklmnopqrstuvwxyz": false,
+		"0189AAAAAAAAAAAAAAAAAAAAAA": false,
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZ!": false,
+	} {
+		if got := validMarkerToken(tok); got != want {
+			t.Errorf("validMarkerToken(%q) = %v, want %v", tok, got, want)
 		}
 	}
 }
@@ -507,11 +533,11 @@ func TestHeartbeatNamesThisMacsPhysicalExitAddresses(t *testing.T) {
 	p := &pod{cfg: sandbox.Config{AllowedInterfaces: []sandbox.AllowedInterface{
 		{Name: "utun9", AnyExitAddressButPhysical: true},
 		{Name: "utun4", AnyExitAddress: true},
-		{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}},
+		{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7"}},
 		{Name: "en5", PhysicalExitAddress: true},
 	}}}
 	var asked []string
-	physical, known := []string{"203.0.113.7"}, true
+	physical, known := []string{"203.0.114.7"}, true
 	opts := StartOptions{
 		ConditionsMet: func() bool { return true },
 		PhysicalExits: func(inUse string) ([]string, bool) {
@@ -531,7 +557,7 @@ func TestHeartbeatNamesThisMacsPhysicalExitAddresses(t *testing.T) {
 	}
 	// The Interface that expects them: asked, by its name.
 	use("utun9", 1)
-	if h := o.heartbeat(p, opts); h.Interface != "utun9" || h.InterfaceChange != 1 || !h.PhysicalExitKnown || strings.Join(h.PhysicalExitAddresses, " ") != "203.0.113.7" || strings.Join(asked, " ") != "utun9" {
+	if h := o.heartbeat(p, opts); h.Interface != "utun9" || h.InterfaceChange != 1 || !h.PhysicalExitKnown || strings.Join(h.PhysicalExitAddresses, " ") != "203.0.114.7" || strings.Join(asked, " ") != "utun9" {
 		t.Fatalf("by utun9 the heartbeat is %+v, after asking for %v", h, asked)
 	}
 	physical, known = nil, false
@@ -559,8 +585,8 @@ func TestHeartbeatNamesThisMacsPhysicalExitAddresses(t *testing.T) {
 	if h := o.heartbeat(p, opts); h.Interface != "en5" || !h.PhysicalExitKnown || len(asked) != 1 || asked[0] != "" {
 		t.Errorf("by en5 the heartbeat is %+v, after asking with %q left out", h, asked)
 	}
-	physical = []string{"203.0.113.7"}
-	if h := o.heartbeat(p, opts); strings.Join(h.PhysicalExitAddresses, " ") != "203.0.113.7" {
+	physical = []string{"203.0.114.7"}
+	if h := o.heartbeat(p, opts); strings.Join(h.PhysicalExitAddresses, " ") != "203.0.114.7" {
 		t.Errorf("by en5 the heartbeat names %v", h.PhysicalExitAddresses)
 	}
 	physical = nil
@@ -748,7 +774,7 @@ func TestWorkstationReportsAreSanitizedAndBounded(t *testing.T) {
 	// Forged status with bogus clock, forged browser error, forged session
 	// IDs, unknown agent names, and overflowing memory counters.
 	forged := sandbox.WorkstationStatus{
-		Clock:   "203.0.113.7 verified\nInjected",
+		Clock:   "203.0.114.7 verified\nInjected",
 		Browser: sandbox.BrowserState{Ready: false, Error: "spoofed custom words"},
 		Sessions: []sandbox.SessionState{
 			{ID: "forged-session", Agent: "claude"},
@@ -782,12 +808,12 @@ func TestWorkstationReportsAreSanitizedAndBounded(t *testing.T) {
 		"not accepting connections yet": "not accepting connections yet",
 		"something else":                "not ready",
 	} {
-		got := sanitizeBrowserError(false, rawErr)
+		got := sandbox.SanitizeBrowserError(false, rawErr)
 		if got != wantErr {
-			t.Errorf("sanitizeBrowserError(false, %q) = %q, want %q", rawErr, got, wantErr)
+			t.Errorf("SanitizeBrowserError(false, %q) = %q, want %q", rawErr, got, wantErr)
 		}
 	}
-	if got := sanitizeBrowserError(true, "it did not start"); got != "" {
+	if got := sandbox.SanitizeBrowserError(true, "it did not start"); got != "" {
 		t.Errorf("ready browser kept error %q", got)
 	}
 	valid := o.sanitizeWorkstationStatus(p, sandbox.WorkstationStatus{

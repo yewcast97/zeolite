@@ -575,7 +575,7 @@ func (v *sandboxView) exitsField(ifc *interfaceDraft, key string, label func() s
 			cb.Close()
 		}
 	})
-	cb.Input.Placeholder("e.g. 203.0.113.7").
+	cb.Input.Placeholder("e.g. 93.184.216.34").
 		OnSubmit(func() {
 			if !cb.Open() || !cb.Filtering() {
 				return
@@ -628,7 +628,7 @@ func (v *sandboxView) exitsField(ifc *interfaceDraft, key string, label func() s
 }
 
 // interfacesHelp explains priority and exit address matching.
-const interfacesHelp = "List Allowed Interfaces in priority order. The sandbox uses the first Interface that is up with an address. Its gate opens only if the probe matches. Choose listed public IPv4 addresses, any exit address, any non-physical exit address, or physical only. The last two rules also probe Wi-Fi and Ethernet and lock the gate while physical exit addresses are unknown. The menu lists Interfaces that are up."
+const interfacesHelp = "List Allowed Interfaces in priority order. The sandbox uses the first Interface that is up with an address. Its gate opens only if the probe matches. Choose listed public IPv4 addresses, any exit address, any non-physical exit address, or physical only. The last two rules also probe Wi-Fi and Ethernet and lock the gate while physical exit addresses are unknown. Probes measure only their own connections and cannot detect split-routing tunnels. For strict isolation, use a full-tunnel Virtual Interface with listed addresses or any non-physical exit address, leave Hold, Stand-in addresses, Host Tools, and ACP Bridge off, and keep Timezone on UTC. The menu lists Interfaces that are up."
 
 // What an Interface row says of stand-in addresses: the words beside
 // its switch, what the switch and its glyph are called for whoever does
@@ -636,11 +636,11 @@ const interfacesHelp = "List Allowed Interfaces in priority order. The sandbox u
 const (
 	standInsLabel = "Allow stand-in addresses (198.18.0.0/15)"
 	standInsAbout = "Stand-in addresses"
-	standInsHelp  = "For tunnels that answer DNS with 198.18.0.0/15 stand-in addresses. Sandboxes normally reach only public addresses. This allows stand-ins only while using this Interface. This Mac’s own address in the range stays blocked. The tunnel routes by hostname, so names mapped to this Mac or your LAN can reach them."
+	standInsHelp  = "For tunnels that answer DNS with 198.18.0.0/15 stand-in addresses. Sandboxes normally reach only public addresses. This allows stand-ins only while using this Interface. This Mac’s own address in the range stays blocked. The tunnel routes by hostname, so names mapped to this Mac or your LAN can reach them. Leave off for strict isolation."
 )
 
 // holdHelp is what there is to know of a Hold.
-var holdHelp = fmt.Sprintf("Without Hold, the gate locks %g seconds after the last probe with an expected answer was sent and cuts connections. With Hold, the lease can expire sooner (about two seconds after an answer with three probe URLs). Connections survive up to %g seconds from that probe. Incoming data arrives, outbound sends wait, and new connections and DNS lookups are blocked. TCP acknowledgments can expose a changed exit address. An unexpected exit address or any other lock reason ends Hold immediately.", sandbox.LeaseDuration.Seconds(), sandbox.HoldDuration.Seconds())
+var holdHelp = fmt.Sprintf("Without Hold, the gate locks %g seconds after the last probe with an expected answer was sent and cuts connections. With Hold, the lease can expire sooner (about two seconds after an answer with three probe URLs). Connections survive up to %g seconds from that probe. Incoming data arrives, outbound sends wait, and new connections and DNS lookups are blocked. TCP acknowledgments can expose a changed exit address. An unexpected exit address or any other lock reason ends Hold immediately. Leave Hold off for strict exit isolation.", sandbox.LeaseDuration.Seconds(), sandbox.HoldDuration.Seconds())
 
 // timezoneHelp is what there is to know of a sandbox's clock.
 const timezoneHelp = "The sandbox uses this Mac’s clock. Type a city to find its timezone. Match exit address sets the timezone at startup and keeps it if the Interface changes."
@@ -855,7 +855,7 @@ func (v *sandboxView) allowedApplicationRows(row formRow) {
 // sharedFolderHelp says what a Shared Folder is, where it lives and how
 // sandboxes share it.
 func sharedFolderHelp(root string) string {
-	return "Select an existing Shared Folder or choose " + sharedFolderNew + " and enter a name. At startup the sandbox mounts " + root + "/<name> at " + sandbox.SharedFolderPath + ", beside its own Home at " + sandbox.HomePath + ". Sandboxes using this folder can read and write all its files. Host Tools run here. The folder stays until you delete it on its page."
+	return "Select an existing Shared Folder or choose " + sharedFolderNew + " and enter a name. At startup the sandbox mounts " + root + "/<name> at " + sandbox.SharedFolderPath + ", beside its own Home at " + sandbox.HomePath + ". Sandboxes using this folder can read and write all its files. Host Tools run here. Files copied from this Mac can carry macOS extended attributes such as kMDItemWhereFroms download URLs and com.apple.quarantine into the sandbox. Do not share a folder across sandboxes with different privacy levels. The folder stays until you delete it on its page."
 }
 
 // What there is to know of Host Tools, and of what a Setup adds to their
@@ -873,5 +873,5 @@ const (
 const (
 	acpBridgeLabel = "Allow ACP clients to run agents in this sandbox"
 	copyCommandFor = "Copy Command for "
-	acpBridgeHelp  = "ACP clients such as Zed can run agents in this Shared Folder. Install the agent and log in using a Terminal Session first. Claude Code and Codex also need claude-agent-acp and codex-acp respectively. Copy a command below and use it to start the agent from the client. Sessions outside this folder are refused. Agents cannot access client files, Mac terminals, client MCP servers or Mac paths outside the folder. No Pane shows these agents. Anything the client fetches or opens uses your Mac’s network directly. This folder contains agent-written files, including editor settings."
+	acpBridgeHelp  = "ACP clients such as Zed can run agents in this Shared Folder. Install the agent and log in using a Terminal Session first. Claude Code and Codex also need claude-agent-acp and codex-acp respectively. Copy a command below and use it to start the agent from the client. Sessions outside this folder are refused. Agents cannot access client files, Mac terminals, client MCP servers or Mac paths outside the folder. No Pane shows these agents. Anything the client fetches or opens uses your Mac’s network directly, bypassing Allowed Interfaces and exposing this Mac’s exit address. This folder contains agent-written files, including editor settings."
 )

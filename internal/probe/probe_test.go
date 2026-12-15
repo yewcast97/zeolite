@@ -37,7 +37,7 @@ type echo struct {
 }
 
 func newEcho(t *testing.T) *echo {
-	e := &echo{answers: map[string]string{"/ip": "203.0.113.7\n", "/timezone": "Europe/Berlin\n"}}
+	e := &echo{answers: map[string]string{"/ip": "203.0.114.7\n", "/timezone": "Europe/Berlin\n"}}
 	e.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
 		body, ok := e.answers[r.URL.Path]
@@ -109,7 +109,7 @@ func TestProbe(t *testing.T) {
 	const url = "https://probe.example.com/ip"
 
 	c := e.client(t, nil)
-	if a, err := c.ExitAddress(ctx, url); err != nil || a != netip.MustParseAddr("203.0.113.7") {
+	if a, err := c.ExitAddress(ctx, url); err != nil || a != netip.MustParseAddr("203.0.114.7") {
 		t.Fatalf("a probe gave %v, %v", a, err)
 	}
 	// Each probe is a connection of its own: the question is where a
@@ -121,20 +121,20 @@ func TestProbe(t *testing.T) {
 
 	// An address is an answer whatever its family, without what it is
 	// mapped in.
-	for body, want := range map[string]string{"198.51.100.9": "198.51.100.9", "2001:db8::7": "2001:db8::7", "::ffff:198.51.100.9\n": "198.51.100.9"} {
+	for body, want := range map[string]string{"198.51.101.9": "198.51.101.9", "2606:4700:4700::7": "2606:4700:4700::7", "::ffff:198.51.101.9\n": "198.51.101.9"} {
 		e.answer("/ip", body)
 		if a, err := c.ExitAddress(ctx, url); err != nil || a.String() != want {
 			t.Errorf("a probe answered with %q gave %v, %v", body, a, err)
 		}
 	}
 	// What is no address is no answer.
-	for _, body := range []string{"", "not an address", "203.0.113.7 203.0.113.8", "fe80::1%en0", strings.Repeat("9", 200)} {
+	for _, body := range []string{"", "not an address", "203.0.114.7 203.0.114.8", "fe80::1%en0", strings.Repeat("9", 200)} {
 		e.answer("/ip", body)
 		if a, err := c.ExitAddress(ctx, url); err == nil {
 			t.Errorf("a probe answered with %q gave %v", body, a)
 		}
 	}
-	e.answer("/ip", "203.0.113.7")
+	e.answer("/ip", "203.0.114.7")
 
 	// What is not an answer: another status, a redirect, another key.
 	wrongPin, noPin := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size)), ""
@@ -230,7 +230,7 @@ func TestEverySocketCarriesTheSocketOption(t *testing.T) {
 	defer cancel()
 	// An address: one socket, to it. A name: the resolver first, and
 	// nothing after a lookup that failed.
-	if _, err := c.ExitAddress(ctx, "https://203.0.113.9/ip"); !errors.Is(err, refused) {
+	if _, err := c.ExitAddress(ctx, "https://203.0.114.9/ip"); !errors.Is(err, refused) {
 		t.Errorf("a probe whose socket option failed gave %v", err)
 	}
 	if _, err := c.ExitAddress(ctx, "https://probe.example.com/ip"); err == nil {
@@ -238,7 +238,7 @@ func TestEverySocketCarriesTheSocketOption(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(controlled) < 2 || controlled[0] != "tcp4 203.0.113.9:443" {
+	if len(controlled) < 2 || controlled[0] != "tcp4 203.0.114.9:443" {
 		t.Fatalf("the socket option was asked for %q", controlled)
 	}
 	for _, socket := range controlled[1:] {
@@ -254,15 +254,15 @@ func TestDialer(t *testing.T) {
 	var looked []string
 	var connected []netip.AddrPort
 	answers := map[string][]netip.Addr{
-		"probe.example.com":   {netip.MustParseAddr("203.0.113.80")},
+		"probe.example.com":   {netip.MustParseAddr("203.0.114.80")},
 		"inside.example.com":  {netip.MustParseAddr("192.168.5.2")},
-		"mixed.example.com":   {netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("::ffff:127.0.0.1"), netip.MustParseAddr("203.0.113.81")},
+		"mixed.example.com":   {netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("::ffff:127.0.0.1"), netip.MustParseAddr("203.0.114.81")},
 		"nowhere.example.com": nil,
 	}
 	d := &dialer{
-		lookup: func(_ context.Context, name string) ([]netip.Addr, error) {
+		lookup: func(_ context.Context, name string) ([]netip.Addr, time.Duration, error) {
 			looked = append(looked, name)
-			return answers[name], nil
+			return answers[name], lookupEvery, nil
 		},
 		connect: func(_ context.Context, to netip.AddrPort) (net.Conn, error) {
 			connected = append(connected, to)
@@ -276,9 +276,9 @@ func TestDialer(t *testing.T) {
 		address string
 		want    string // where it connects, empty when it must not
 	}{
-		{"probe.example.com:443", "203.0.113.80:443"},
-		{"203.0.113.9:443", "203.0.113.9:443"},
-		{"mixed.example.com:443", "203.0.113.81:443"},
+		{"probe.example.com:443", "203.0.114.80:443"},
+		{"203.0.114.9:443", "203.0.114.9:443"},
+		{"mixed.example.com:443", "203.0.114.81:443"},
 		{"probe.example.com:80", ""},
 		{"probe.example.com:8443", ""},
 		{"inside.example.com:443", ""},
@@ -288,6 +288,7 @@ func TestDialer(t *testing.T) {
 		{"172.30.0.2:443", ""},
 		{"169.254.169.254:443", ""},
 		{"198.18.0.1:443", ""},
+		{"203.0.113.7:443", ""},
 		{"[::1]:443", ""},
 		{"[2606:4700:4700::1111]:443", ""},
 		{"[::ffff:10.0.0.1]:443", ""},
@@ -306,7 +307,7 @@ func TestDialer(t *testing.T) {
 			c.Close()
 		}
 	}
-	if joined := strings.Join(looked, " "); strings.Contains(joined, "203.0.113.9") || !strings.Contains(joined, "probe.example.com") {
+	if joined := strings.Join(looked, " "); strings.Contains(joined, "203.0.114.9") || !strings.Contains(joined, "probe.example.com") {
 		t.Errorf("the dialer looked up %q: an address needs no lookup, a name does", joined)
 	}
 }
@@ -322,12 +323,12 @@ func TestDialerReachesStandInAddressesOnlyForAProbeThatSaysSo(t *testing.T) {
 	var connected []netip.AddrPort
 	answer := []netip.Addr{netip.MustParseAddr("198.18.0.13")}
 	d := &dialer{
-		lookup: func(_ context.Context, name string) ([]netip.Addr, error) {
+		lookup: func(_ context.Context, name string) ([]netip.Addr, time.Duration, error) {
 			lookups++
 			if name == "inside.example.com" {
-				return []netip.Addr{netip.MustParseAddr("192.168.5.2")}, nil
+				return []netip.Addr{netip.MustParseAddr("192.168.5.2")}, lookupEvery, nil
 			}
-			return answer, nil
+			return answer, lookupEvery, nil
 		},
 		connect: func(_ context.Context, to netip.AddrPort) (net.Conn, error) {
 			connected = append(connected, to)
@@ -377,8 +378,8 @@ func TestDialerReachesStandInAddressesOnlyForAProbeThatSaysSo(t *testing.T) {
 	}
 	// By another Interface the name is elsewhere: what was kept for the
 	// probes that reach stand-in addresses is not what this one is given.
-	answer = []netip.Addr{netip.MustParseAddr("203.0.113.80")}
-	if got := dial(plain, "probe.example.com:443"); got != "203.0.113.80:443" {
+	answer = []netip.Addr{netip.MustParseAddr("203.0.114.80")}
+	if got := dial(plain, "probe.example.com:443"); got != "203.0.114.80:443" {
 		t.Errorf("once the name was at a public address, a probe that reaches no stand-in address connected to %q", got)
 	}
 	if got := dial(standIns, "probe.example.com:443"); got != "198.18.0.13:443" {
@@ -387,7 +388,7 @@ func TestDialerReachesStandInAddressesOnlyForAProbeThatSaysSo(t *testing.T) {
 
 	for address, want := range map[string]string{
 		"198.19.255.254:443":     "198.19.255.254:443",
-		"203.0.113.9:443":        "203.0.113.9:443",
+		"203.0.114.9:443":        "203.0.114.9:443",
 		"198.18.0.13:80":         "",
 		"inside.example.com:443": "",
 		"192.168.5.2:443":        "",
@@ -446,18 +447,18 @@ func TestDialerKeepsWhereANameIs(t *testing.T) {
 	var mu sync.Mutex
 	now := time.Unix(1000, 0)
 	lookups := 0
-	found := netip.MustParseAddr("203.0.113.80")
+	found := netip.MustParseAddr("203.0.114.80")
 	var fail error
 	var connected netip.AddrPort
 	d := &dialer{
-		lookup: func(context.Context, string) ([]netip.Addr, error) {
+		lookup: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			lookups++
 			if fail != nil {
-				return nil, fail
+				return nil, 0, fail
 			}
-			return []netip.Addr{found}, nil
+			return []netip.Addr{found}, lookupEvery, nil
 		},
 		connect: func(_ context.Context, to netip.AddrPort) (net.Conn, error) {
 			mu.Lock()
@@ -502,20 +503,20 @@ func TestDialerKeepsWhereANameIs(t *testing.T) {
 	}
 
 	for range 3 {
-		if to, n := dialed("probe.example.com"); to != "203.0.113.80" || n != 1 {
+		if to, n := dialed("probe.example.com"); to != "203.0.114.80" || n != 1 {
 			t.Fatalf("a probe connected to %s after %d lookups, want one lookup for all of them", to, n)
 		}
 	}
 
 	// The name moves. Once lookupEvery is over, a probe still goes where
 	// the name was, without waiting, and a lookup begins beside it.
-	set(func() { found = netip.MustParseAddr("203.0.113.81"); now = now.Add(lookupEvery) })
-	if to, _ := dialed("probe.example.com"); to != "203.0.113.80" {
+	set(func() { found = netip.MustParseAddr("203.0.114.81"); now = now.Add(lookupEvery) })
+	if to, _ := dialed("probe.example.com"); to != "203.0.114.80" {
 		t.Errorf("the probe that began the lookup connected to %s: it waited for it", to)
 	}
 	eventually("a probe goes where the name is now", func() bool {
 		to, _ := dialed("probe.example.com")
-		return to == "203.0.113.81"
+		return to == "203.0.114.81"
 	})
 	if _, n := dialed("probe.example.com"); n != 2 {
 		t.Errorf("%d lookups, want the first and one more", n)
@@ -528,7 +529,7 @@ func TestDialerKeepsWhereANameIs(t *testing.T) {
 		_, n := dialed("probe.example.com")
 		return n == 3
 	})
-	if to, _ := dialed("probe.example.com"); to != "203.0.113.81" {
+	if to, _ := dialed("probe.example.com"); to != "203.0.114.81" {
 		t.Errorf("after a lookup that failed a probe connected to %s", to)
 	}
 
@@ -537,7 +538,7 @@ func TestDialerKeepsWhereANameIs(t *testing.T) {
 		t.Error("a name whose lookup failed was dialed")
 	}
 	set(func() { fail = nil })
-	if to, n := dialed("other.example.com"); to != "203.0.113.81" || n != 5 {
+	if to, n := dialed("other.example.com"); to != "203.0.114.81" || n != 5 {
 		t.Errorf("a name found at the second try: connected to %s after %d lookups in all", to, n)
 	}
 }
@@ -886,7 +887,7 @@ func TestANameIsLookedUpAtTheResolverAndNotTheHostsFile(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	addrs, err := d.lookup(ctx, "localhost")
+	addrs, _, err := d.lookup(ctx, "localhost")
 	if err == nil || sockets == 0 {
 		t.Errorf("lookup returned %v (%v) with %d resolver sockets; must query resolver and ignore /etc/hosts", addrs, err, sockets)
 	}
@@ -926,7 +927,7 @@ func TestDirectDNSLookup(t *testing.T) {
 		case "direct.example.com.":
 			reply.Answers = []dnsmessage.Resource{{
 				Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
-				Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 10}},
+				Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 114, 10}},
 			}}
 		case "alias.example.com.":
 			target := dnsmessage.MustNewName("target.example.com.")
@@ -937,17 +938,17 @@ func TestDirectDNSLookup(t *testing.T) {
 				},
 				{
 					Header: dnsmessage.ResourceHeader{Name: target, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
-					Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 11}},
+					Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 114, 11}},
 				},
 				{
 					Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("unrelated.example.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
-					Body:   &dnsmessage.AResource{A: [4]byte{198, 51, 100, 99}},
+					Body:   &dnsmessage.AResource{A: [4]byte{198, 51, 101, 99}},
 				},
 			}
 		case "big.example.com.":
 			reply.Answers = []dnsmessage.Resource{{
 				Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
-				Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 12}},
+				Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 114, 12}},
 			}}
 		default:
 			reply.Header.RCode = dnsmessage.RCodeNameError
@@ -1025,16 +1026,16 @@ func TestDirectDNSLookup(t *testing.T) {
 	defer cancel()
 
 	for name, want := range map[string]string{
-		"direct.example.com": "203.0.113.10",
-		"alias.example.com":  "203.0.113.11",
-		"big.example.com":    "203.0.113.12",
+		"direct.example.com": "203.0.114.10",
+		"alias.example.com":  "203.0.114.11",
+		"big.example.com":    "203.0.114.12",
 	} {
-		addrs, err := lookupIPv4(ctx, name, dialResolver)
+		addrs, _, err := lookupIPv4(ctx, name, dialResolver)
 		if err != nil || len(addrs) != 1 || addrs[0].String() != want {
 			t.Errorf("lookupIPv4(%q) = %v (%v), want [%s]", name, addrs, err, want)
 		}
 	}
-	if addrs, err := lookupIPv4(ctx, "missing.example.com", dialResolver); err == nil {
+	if addrs, _, err := lookupIPv4(ctx, "missing.example.com", dialResolver); err == nil {
 		t.Errorf("lookupIPv4(missing) = %v, want error", addrs)
 	}
 }
@@ -1086,7 +1087,7 @@ func TestLookupIPv4FallsBackToTCPOnUDPTransportFailure(t *testing.T) {
 					Questions: []dnsmessage.Question{q},
 					Answers: []dnsmessage.Resource{{
 						Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
-						Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 44}},
+						Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 114, 44}},
 					}},
 				}
 				packed, err := reply.Pack()
@@ -1111,9 +1112,9 @@ func TestLookupIPv4FallsBackToTCPOnUDPTransportFailure(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	addrs, err := lookupIPv4(ctx, "refused.example.com", dialRefused)
-	if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.113.44" {
-		t.Fatalf("refused UDP fallback = %v (%v), want [203.0.113.44]", addrs, err)
+	addrs, _, err := lookupIPv4(ctx, "refused.example.com", dialRefused)
+	if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.114.44" {
+		t.Fatalf("refused UDP fallback = %v (%v), want [203.0.114.44]", addrs, err)
 	}
 
 	// 2. Silently dropped UDP falls back to TCP after udpLookupTimeout.
@@ -1130,9 +1131,9 @@ func TestLookupIPv4FallsBackToTCPOnUDPTransportFailure(t *testing.T) {
 		return d.DialContext(ctx, "tcp4", tcpLn.Addr().String())
 	}
 	start := time.Now()
-	addrs, err = lookupIPv4(ctx, "silent.example.com", dialSilent)
-	if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.113.44" {
-		t.Fatalf("silent UDP fallback = %v (%v), want [203.0.113.44]", addrs, err)
+	addrs, _, err = lookupIPv4(ctx, "silent.example.com", dialSilent)
+	if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.114.44" {
+		t.Fatalf("silent UDP fallback = %v (%v), want [203.0.114.44]", addrs, err)
 	}
 	if elapsed := time.Since(start); elapsed >= 4*time.Second {
 		t.Fatalf("silent UDP fallback took %v, want < 4s", elapsed)
@@ -1179,7 +1180,7 @@ func TestLookupIPv4FallsBackToTCPOnUDPTransportFailure(t *testing.T) {
 		}
 		return d.DialContext(ctx, "tcp4", tcpLn.Addr().String())
 	}
-	if addrs, err := lookupIPv4(ctx, "nxdomain.example.com", dialNX); err == nil {
+	if addrs, _, err := lookupIPv4(ctx, "nxdomain.example.com", dialNX); err == nil {
 		t.Fatalf("UDP NXDOMAIN gave %v, want error", addrs)
 	}
 	mu.Lock()
@@ -1206,7 +1207,7 @@ func TestNameCacheIsScopedToTheInterfaceInUse(t *testing.T) {
 	blockRefresh := false
 
 	d := &dialer{
-		lookup: func(ctx context.Context, _ string) ([]netip.Addr, error) {
+		lookup: func(ctx context.Context, _ string) ([]netip.Addr, time.Duration, error) {
 			mu.Lock()
 			lookups++
 			block := blockRefresh
@@ -1219,7 +1220,7 @@ func TestNameCacheIsScopedToTheInterfaceInUse(t *testing.T) {
 				ans = answer
 				mu.Unlock()
 			}
-			return []netip.Addr{ans}, nil
+			return []netip.Addr{ans}, lookupEvery, nil
 		},
 		connect: func(_ context.Context, to netip.AddrPort) (net.Conn, error) {
 			mu.Lock()
@@ -1287,7 +1288,7 @@ func TestNameCacheIsScopedToTheInterfaceInUse(t *testing.T) {
 
 	// Interface changes to en0 (change 4); lookAgain resolves en0's public IP.
 	mu.Lock()
-	answer = netip.MustParseAddr("203.0.113.50")
+	answer = netip.MustParseAddr("203.0.114.50")
 	blockRefresh = false
 	mu.Unlock()
 	d.useInterface(interfaceScope{iface: "en0", change: 4})
@@ -1318,12 +1319,12 @@ func TestNameCacheIsScopedToTheInterfaceInUse(t *testing.T) {
 func TestNameCacheHonorsTTLAndExpiresStaleEntries(t *testing.T) {
 	var mu sync.Mutex
 	now := time.Unix(2000, 0)
-	found := netip.MustParseAddr("203.0.113.80")
+	found := netip.MustParseAddr("203.0.114.80")
 	ttl := 15 * time.Second
 	var fail error
 	var connected netip.AddrPort
 	d := &dialer{
-		lookupTTL: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+		lookup: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if fail != nil {
@@ -1354,7 +1355,7 @@ func TestNameCacheHonorsTTLAndExpiresStaleEntries(t *testing.T) {
 
 	// After 15s (shorter than 60s lookupEvery), background refresh picks up the new address.
 	mu.Lock()
-	found = netip.MustParseAddr("203.0.113.82")
+	found = netip.MustParseAddr("203.0.114.82")
 	now = now.Add(15 * time.Second)
 	mu.Unlock()
 	c, err = d.dial(context.Background(), "tcp", "short.example.com:443")
@@ -1371,7 +1372,7 @@ func TestNameCacheHonorsTTLAndExpiresStaleEntries(t *testing.T) {
 		mu.Lock()
 		got := connected.Addr().String()
 		mu.Unlock()
-		if got == "203.0.113.82" {
+		if got == "203.0.114.82" {
 			break
 		}
 		if time.Now().After(deadline) {

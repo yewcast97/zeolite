@@ -263,10 +263,10 @@ func TestWhatTheGateKnowsEndsTheHold(t *testing.T) {
 func TestPhysicalExitAddressesThatAreNotKnownEndTheHold(t *testing.T) {
 	g, kernel, now := tunnelGate()
 	g.hold = true
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	sent := *now
 	g.answered(sent, 1, byTunnel)
-	at(g, now, sent.Add(sandbox.LeaseDuration+time.Second), tunnelBeat("203.0.113.7"))
+	at(g, now, sent.Add(sandbox.LeaseDuration+time.Second), tunnelBeat("203.0.114.7"))
 	g.lapse()
 	if tel := g.telemetry(); !tel.Held || tel.LockReason != sandbox.LockProbeUnanswered {
 		t.Fatalf("once the lease was over the gate says %+v", tel)
@@ -484,15 +484,15 @@ func TestAStaleRejudgedAnswerDoesNotOverwriteAnOpenGatesExit(t *testing.T) {
 	}
 	g.heartbeat(beat())
 	t0 := now
-	g.answered(t0, 1, probeAnswer{exit: "198.51.100.9", matches: true})
+	g.answered(t0, 1, probeAnswer{exit: "198.51.101.9", matches: true})
 	// Later probes are answered with another address of the tunnel's.
 	for i := 1; i <= 10; i++ {
 		now = t0.Add(time.Duration(i) * 700 * time.Millisecond)
 		g.heartbeat(beat())
-		g.answered(now, 1, probeAnswer{exit: "192.0.2.44", matches: true})
+		g.answered(now, 1, probeAnswer{exit: "192.0.3.44", matches: true})
 	}
 	before := g.telemetry()
-	g.heartbeat(beat("198.51.100.9")) // the first address is physical after all, 7s after its probe
+	g.heartbeat(beat("198.51.101.9")) // the first address is physical after all, 7s after its probe
 	after := g.telemetry()
 	if after.Open && after.ExitAddress != before.ExitAddress {
 		t.Errorf("the gate is open on %s and shows %s", before.ExitAddress, after.ExitAddress)

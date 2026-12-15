@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	"zeolite/internal/agentfiles"
 	"zeolite/internal/sandbox"
@@ -48,35 +47,11 @@ func (f *Folders) Root() string { return f.root }
 // Path is where the Shared Folder of a name is on the Mac.
 func (f *Folders) Path(name string) string { return filepath.Join(f.root, name) }
 
-// ownDir makes path a directory of the user's alone. The root lives
-// where any user of the Mac may create entries, so one that is already
-// there is trusted only if it is a real directory this user owns: never
-// a symbolic link, never someone else's.
-func ownDir(path string) error {
-	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("%s is not a directory", path)
-	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Getuid() {
-		return fmt.Errorf("%s belongs to another user", path)
-	}
-	// Chmod follows a link, and the check above saw a directory of the
-	// user's. Nobody else can have put a link in its place since: where
-	// any user may create entries, only its owner may replace one.
-	return os.Chmod(path, 0o700)
-}
-
 // makeRoot makes the root and the folder that holds it, or finds them
 // there.
 func (f *Folders) makeRoot() error {
 	for _, dir := range []string{filepath.Dir(f.root), f.root} {
-		if err := ownDir(dir); err != nil {
+		if err := agentfiles.OwnDir(dir); err != nil {
 			return err
 		}
 	}
@@ -143,7 +118,7 @@ func (f *Folders) Create(name string) error {
 	if err := f.makeRoot(); err != nil {
 		return err
 	}
-	return ownDir(f.Path(name))
+	return agentfiles.OwnDir(f.Path(name))
 }
 
 // Remove deletes the Shared Folder of a name and everything in it. It

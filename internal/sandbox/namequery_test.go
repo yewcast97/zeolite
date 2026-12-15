@@ -31,7 +31,7 @@ func TestPrepareNameQueryAllowsCleanStandardQueriesAndStripsExtraSections(t *tes
 					Class: 4096,
 				},
 				Body: &dnsmessage.OPTResource{
-					Options: []dnsmessage.Option{{Code: 8, Data: []byte{0, 1, 24, 0, 198, 51, 100}}},
+					Options: []dnsmessage.Option{{Code: 8, Data: []byte{0, 1, 24, 0, 198, 51, 101}}},
 				},
 			}},
 		})
@@ -202,6 +202,10 @@ func TestRebuildNameReplyFiltersAddressesAndHandlesTruncation(t *testing.T) {
 				Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 10}},
 			},
 			{
+				Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 114, 10}},
+			},
+			{
 				Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
 				Body:   &dnsmessage.TXTResource{TXT: []string{"sneaky"}},
 			},
@@ -212,7 +216,7 @@ func TestRebuildNameReplyFiltersAddressesAndHandlesTruncation(t *testing.T) {
 		}},
 	})
 
-	// Without stand-in addresses: only 203.0.113.10 survives; TXT and OPT are stripped.
+	// Without stand-in addresses: only 203.0.114.10 survives; documentation, private, TXT and OPT are stripped.
 	rebuilt, ok := RebuildNameReply(meta, upstreamReply, false, 512)
 	if !ok {
 		t.Fatal("RebuildNameReply failed")
@@ -227,11 +231,11 @@ func TestRebuildNameReplyFiltersAddressesAndHandlesTruncation(t *testing.T) {
 	if len(parsed.Answers) != 1 {
 		t.Fatalf("answers without stand-ins = %d, want 1", len(parsed.Answers))
 	}
-	if a := parsed.Answers[0].Body.(*dnsmessage.AResource).A; a != [4]byte{203, 0, 113, 10} {
-		t.Errorf("kept answer = %v, want 203.0.113.10", a)
+	if a := parsed.Answers[0].Body.(*dnsmessage.AResource).A; a != [4]byte{203, 0, 114, 10} {
+		t.Errorf("kept answer = %v, want 203.0.114.10", a)
 	}
 
-	// With stand-in addresses enabled: 198.18.0.13 and 203.0.113.10 survive, 127.0.0.1 is still dropped.
+	// With stand-in addresses enabled: 198.18.0.13 and 203.0.114.10 survive, 127.0.0.1 and 203.0.113.10 are dropped.
 	rebuiltStandIn, ok := RebuildNameReply(meta, upstreamReply, true, 512)
 	if !ok {
 		t.Fatal("RebuildNameReply with stand-ins failed")
@@ -307,7 +311,7 @@ func TestRebuildNameReplyFiltersPrivateAAAACNAMEAndSOA(t *testing.T) {
 		{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},                   // link-local fe80::/10
 		{0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1},            // NAT64 64:ff9b::/96
 		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 1},               // ::ffff:192.168.1.1
-		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 10},              // ::ffff:203.0.113.10
+		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 114, 10},              // ::ffff:203.0.114.10
 		{0x20, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},             // Teredo 2001::/32
 		{0x20, 0x02, 0xc0, 0xa8, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},       // 6to4 2002::/16
 	}

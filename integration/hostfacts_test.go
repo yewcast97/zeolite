@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"zeolite/internal/hosttool"
+	"zeolite/internal/orchestrator"
 	"zeolite/internal/sandbox"
 )
 
@@ -138,6 +140,20 @@ func macFacts(t *testing.T) []hostFact {
 	if m := gatewayLine.FindStringSubmatch(commandOutput("route", "-n", "get", "default")); m != nil {
 		add("the Mac's default router", m[1])
 	}
+	if link, err := os.Readlink("/etc/localtime"); err == nil {
+		if _, tz, ok := strings.Cut(link, "zoneinfo/"); ok {
+			switch tz {
+			case "", "UTC", "Etc/UTC", "GMT", "Etc/GMT":
+			default:
+				add("the Mac's timezone", tz)
+			}
+		}
+	}
+	if phys, err := physicalInterface(); err == nil {
+		if w, err := probeWay(phys); err == nil && w.exit != "" {
+			add("this Mac's physical exit address", w.exit)
+		}
+	}
 	return facts
 }
 
@@ -222,8 +238,18 @@ func TestSandboxHoldsNoHostFacts(t *testing.T) {
 		}
 		told[what] = out
 	}
-	// And what it can read of the kernel it runs on.
-	kernel, _ := inSandbox(cfg.ID, "cat /proc/cmdline /proc/version /proc/mounts /proc/self/mountinfo /proc/net/route /proc/net/arp /proc/net/fib_trie /proc/net/if_inet6 2>/dev/null")
+	// And what it can read of the kernel it runs on: required /proc files
+	// must read cleanly and be non-empty, and optional /proc/net files are
+	// included whenever readable without discarding the command exit code.
+	kernelReq, code := inSandbox(cfg.ID, "cat /proc/cmdline /proc/version /proc/mounts /proc/self/mountinfo /proc/net/route")
+	if code != 0 || trimmed(kernelReq) == "" {
+		t.Fatalf("reading required kernel /proc files in the workstation: %q (exit %d)", kernelReq, code)
+	}
+	kernelOpt, code := inSandbox(cfg.ID, `for f in /proc/net/arp /proc/net/fib_trie /proc/net/if_inet6; do [ -r "$f" ] && cat "$f"; done; true`)
+	if code != 0 {
+		t.Fatalf("reading optional kernel /proc/net files in the workstation: %q (exit %d)", kernelOpt, code)
+	}
+	kernel := kernelReq + "\n" + kernelOpt
 
 	for what, text := range told {
 		for _, addr := range foreignAddresses(text, own) {
@@ -266,5 +292,107 @@ func TestSandboxHoldsNoHostFacts(t *testing.T) {
 	}
 	if got := foreignAddresses("nameserver 192.168.5.3\n127.0.0.1 localhost\n"+own.Addr().String()+" sandbox\n", own); len(got) != 1 || got[0] != "192.168.5.3" {
 		t.Errorf("the search for foreign addresses found %v, want the one that is foreign", got)
+	}
+}
+
+// A running sandbox with Host Tools enabled (under wall.sb without GPU or
+// MacName) cannot extract this Mac's host facts — including LAN/VPN IPv4
+// addresses or interface indices via setsockopt(IP_MULTICAST_IF/IP_BOUND_IF),
+// Mac name, timezone, Wi-Fi SSID, DNS resolvers, default gateway, or physical
+// exit address.
+func TestHostToolsHoldNoHostFacts(t *testing.T) {
+	const name = "test-host-facts"
+	_, folder := aSharedFolder(t, name)
+	tools, err := hosttool.Install(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := lockedConfig("host-tools-facts", "Host Tools facts")
+	cfg.SharedFolder = name
+	cfg.HostTools.Enabled = true
+	startWith(t, cfg, orchestrator.StartOptions{
+		SharedFolder: folder,
+		Link:         serveLink(cfg.ID, tools, &hosttool.Settings{SandboxID: cfg.ID, SharedFolder: folder}, nil),
+	})
+	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
+
+	const probeScript = `import errno, locale, os, socket, struct, subprocess, time
+
+def run(cmd):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        print("CMD", cmd[0], "rc=", p.returncode, p.stdout.strip(), p.stderr.strip())
+    except Exception as e:
+        print("CMD", cmd[0], "err=", type(e).__name__, e)
+
+print("ENV", sorted(os.environ.items()))
+print("TZ", time.tzname, "LOCALE", locale.getlocale())
+try:
+    print("LOCALTIME", os.readlink("/etc/localtime"))
+except OSError as e:
+    print("LOCALTIME_ERR", e.errno)
+
+for cmd in (
+    ["/bin/hostname"],
+    ["/usr/bin/defaults", "read", "-g"],
+    ["/sbin/ifconfig"],
+    ["/usr/sbin/scutil", "--dns"],
+    ["/sbin/route", "-n", "get", "default"],
+):
+    run(cmd)
+
+s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s4.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("127.0.0.1"))
+    print("IP_MULTICAST_IF=OK")
+except OSError as e:
+    print("IP_MULTICAST_IF=ERRNO", e.errno)
+
+IP_BOUND_IF = 25
+try:
+    s4.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, struct.pack("i", 1))
+    print("IP_BOUND_IF=OK")
+except OSError as e:
+    print("IP_BOUND_IF=ERRNO", e.errno)
+
+try:
+    s4.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+    print("GETSOCKOPT_INET=OK")
+except OSError as e:
+    print("GETSOCKOPT_INET=ERRNO", e.errno)
+s4.close()
+
+s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+IPV6_BOUND_IF = 125
+try:
+    s6.setsockopt(socket.IPPROTO_IPV6, IPV6_BOUND_IF, struct.pack("i", 1))
+    print("IPV6_BOUND_IF=OK")
+except OSError as e:
+    print("IPV6_BOUND_IF=ERRNO", e.errno)
+s6.close()
+`
+	if out, code := inSandbox(cfg.ID, "cat > /workspace/shared/probe_hostfacts.py <<'PY'\n"+probeScript+"PY"); code != 0 {
+		t.Fatalf("writing Host Tool facts probe: %q (exit %d)", out, code)
+	}
+	out, isErr := callHostTool(t, cfg.ID, `{"argv":["/usr/bin/python3","probe_hostfacts.py"]}`, 5)
+	if isErr {
+		t.Fatalf("running Host Tool facts probe failed: %s", out)
+	}
+	for _, want := range []string{
+		"IP_MULTICAST_IF=ERRNO 1",
+		"IP_BOUND_IF=ERRNO 1",
+		"GETSOCKOPT_INET=ERRNO 1",
+		"IPV6_BOUND_IF=ERRNO 1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("Host Tool socket-option probe missing %q:\n%s", want, out)
+		}
+	}
+	facts := macFacts(t)
+	if len(facts) < 3 {
+		t.Fatalf("only %d host facts could be read from this Mac: the test would prove little", len(facts))
+	}
+	for _, f := range held(out, facts) {
+		t.Errorf("Host Tool output under the Wall holds %s", f.what)
 	}
 }

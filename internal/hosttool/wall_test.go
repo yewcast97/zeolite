@@ -214,6 +214,8 @@ func TestTheWallAsItIsWritten(t *testing.T) {
 			t.Errorf("the Wall reads properties of more than the graphics device: %s", rule)
 		case strings.Contains(rule, "socket-ioctl") && rule != "(allow socket-ioctl (ioctl-command FIONBIO) (ioctl-command FIONREAD) (ioctl-command FIOCLEX) (ioctl-command FIONCLEX) (ioctl-command FIOASYNC))":
 			t.Errorf("the Wall lets a socket be asked: %s", rule)
+		case (strings.Contains(rule, "socket-option-set") || strings.Contains(rule, "socket-option-get")) && rule != "(allow socket-option-set socket-option-get (socket-domain AF_UNIX))":
+			t.Errorf("the Wall allows socket options beyond AF_UNIX: %s", rule)
 		case strings.Contains(rule, "syscall-unix"):
 			t.Errorf("the Wall allows a call by its number: %s", rule)
 		}
@@ -230,6 +232,8 @@ func TestTheWallAsItIsWritten(t *testing.T) {
 		"(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid))",
 		"(deny syscall-unix (syscall-number SYS_shmget) (syscall-number SYS_semget) (syscall-number SYS_msgget) (syscall-number SYS_shmsys) (syscall-number SYS_semsys) (syscall-number SYS_msgsys))",
 		"(deny socket-ioctl)",
+		"(deny socket-option-set)",
+		"(deny socket-option-get)",
 		"(deny syscall-mig (kernel-mig-routine host_get_io_master))",
 		"(deny syscall-mig (kernel-mig-routine io_registry_get_root_entry io_registry_create_iterator io_registry_entry_create_iterator io_registry_iterator_enter_entry io_registry_iterator_exit_entry io_registry_entry_from_path io_registry_entry_from_path_ool io_registry_entry_get_name io_registry_entry_get_name_in_plane io_registry_entry_get_path io_registry_entry_get_path_ool io_registry_entry_get_location_in_plane io_registry_entry_get_child_iterator io_registry_entry_get_parent_iterator io_registry_entry_in_plane io_registry_entry_get_registry_entry_id io_object_get_class io_object_get_superclass io_object_get_bundle_identifier io_catalog_get_data io_catalog_get_gen_count))",
 		`(deny file-read* file-test-existence file-map-executable (subpath "/System/Volumes"))`,

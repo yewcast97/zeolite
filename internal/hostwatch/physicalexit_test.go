@@ -216,7 +216,7 @@ func read(t *testing.T, o *physicalExits, inUse string, gate sandbox.GateConfig)
 
 func TestThisMacsPhysicalExitAddressesAreRead(t *testing.T) {
 	m, o := newMac(t, en0)
-	m.exits["en0"] = "203.0.113.7"
+	m.exits["en0"] = "203.0.114.7"
 
 	// The first time nothing is known yet, and a Round is sent at once,
 	// by the physical Interface, to each probe URL.
@@ -230,7 +230,7 @@ func TestThisMacsPhysicalExitAddressesAreRead(t *testing.T) {
 	if m.changes != 1 {
 		t.Errorf("an address read by two probes of a Round was told %d times", m.changes)
 	}
-	if addrs, known := read(t, o, "utun9", twoURLs); !known || addrs != "203.0.113.7" {
+	if addrs, known := read(t, o, "utun9", twoURLs); !known || addrs != "203.0.114.7" {
 		t.Fatalf("once answered: %q, known %v", addrs, known)
 	}
 
@@ -244,7 +244,7 @@ func TestThisMacsPhysicalExitAddressesAreRead(t *testing.T) {
 		t.Fatalf("within %v of a Round, %d probes had been sent", physicalExitEvery, n)
 	}
 	m.pass(3 * time.Second)
-	if addrs, known := read(t, o, "utun9", twoURLs); !known || addrs != "203.0.113.7" {
+	if addrs, known := read(t, o, "utun9", twoURLs); !known || addrs != "203.0.114.7" {
 		t.Fatalf("at the next Round: %q, known %v", addrs, known)
 	}
 	if n := m.probes("en0"); n != 4 {
@@ -258,7 +258,7 @@ func TestThisMacsPhysicalExitAddressesAreRead(t *testing.T) {
 	// Another sandbox with the same settings shares what was read, and
 	// one whose Interface in use is another asks the same interface. One
 	// with other settings is asked on its own.
-	if addrs, known := read(t, o, "utun10", twoURLs); !known || addrs != "203.0.113.7" || m.probes("en0") != 4 {
+	if addrs, known := read(t, o, "utun10", twoURLs); !known || addrs != "203.0.114.7" || m.probes("en0") != 4 {
 		t.Errorf("a second sandbox with the same settings: %q, known %v, after %d probes", addrs, known, m.probes("en0"))
 	}
 	if _, known := read(t, o, "utun9", oneURL); known || m.probes("en0") != 5 {
@@ -278,7 +278,7 @@ func TestThisMacsPhysicalExitAddressesAreRead(t *testing.T) {
 	// the sandbox leaves by: what it answered is this Mac's physical exit
 	// address, and no probe is sent for it that was not due.
 	sent := m.probes("en0")
-	if addrs, known := read(t, o, "", twoURLs); !known || addrs != "203.0.113.7" || m.probes("en0") != sent {
+	if addrs, known := read(t, o, "", twoURLs); !known || addrs != "203.0.114.7" || m.probes("en0") != sent {
 		t.Errorf("with no interface left out: %q, known %v, after %d more probes", addrs, known, m.probes("en0")-sent)
 	}
 }
@@ -287,14 +287,14 @@ func TestThisMacsPhysicalExitAddressesAreRead(t *testing.T) {
 // is one of this Mac's physical exit addresses, and none that is older.
 func TestAnPhysicalExitAddressIsBelievedForAMinute(t *testing.T) {
 	m, o := newMac(t, en0)
-	m.exits["en0"] = "203.0.113.7"
+	m.exits["en0"] = "203.0.114.7"
 	read(t, o, "utun9", oneURL)
 
 	// The network leaves from another address at the next Round.
 	m.pass(physicalExitEvery)
-	m.set(func() { m.exits["en0"] = "203.0.113.8" })
+	m.set(func() { m.exits["en0"] = "203.0.114.8" })
 	read(t, o, "utun9", oneURL)
-	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.113.7 203.0.113.8" {
+	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.114.7 203.0.114.8" {
 		t.Fatalf("after two addresses in two Rounds: %q, known %v", addrs, known)
 	}
 	if m.changes != 2 {
@@ -304,11 +304,11 @@ func TestAnPhysicalExitAddressIsBelievedForAMinute(t *testing.T) {
 	// A minute after the probe that saw the first was sent, it is not
 	// believed any more; the second is, for ten seconds longer.
 	m.pass(physicalExitBelieved - physicalExitEvery)
-	if addrs, _ := read(t, o, "utun9", oneURL); addrs != "203.0.113.7 203.0.113.8" {
+	if addrs, _ := read(t, o, "utun9", oneURL); addrs != "203.0.114.7 203.0.114.8" {
 		t.Errorf("a minute after the first probe, to the second: %q", addrs)
 	}
 	m.pass(time.Second)
-	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.113.8" {
+	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.114.8" {
 		t.Errorf("past a minute after the first probe: %q, known %v", addrs, known)
 	}
 
@@ -348,10 +348,10 @@ func TestAnPhysicalExitAddressIsBelievedForAMinute(t *testing.T) {
 		t.Errorf("%d Rounds were sent %v after one that went unanswered, with nothing known", got, physicalExitRetry)
 	}
 	// It answers again: known again, and both are said once.
-	m.set(func() { m.exits["en0"] = "203.0.113.8" })
+	m.set(func() { m.exits["en0"] = "203.0.114.8" })
 	m.pass(physicalExitRetry)
 	read(t, o, "utun9", oneURL)
-	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.113.8" {
+	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.114.8" {
 		t.Errorf("once it answered again: %q, known %v", addrs, known)
 	}
 	if len(m.said) != 2 || !strings.Contains(m.said[1], "read again") {
@@ -372,15 +372,15 @@ func TestAnPhysicalExitAddressIsBelievedForAMinute(t *testing.T) {
 // there is.
 func TestEveryPhysicalInterfaceMustBeRead(t *testing.T) {
 	m, o := newMac(t, en0, en5)
-	m.exits["en0"] = "203.0.113.7"
+	m.exits["en0"] = "203.0.114.7"
 	read(t, o, "utun9", oneURL)
-	if addrs, known := read(t, o, "utun9", oneURL); known || addrs != "203.0.113.7" {
+	if addrs, known := read(t, o, "utun9", oneURL); known || addrs != "203.0.114.7" {
 		t.Fatalf("with en5 unanswered: %q, known %v", addrs, known)
 	}
-	m.set(func() { m.exits["en5"] = "198.51.100.5" })
+	m.set(func() { m.exits["en5"] = "198.51.101.5" })
 	m.pass(physicalExitRetry)
 	read(t, o, "utun9", oneURL)
-	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "198.51.100.5 203.0.113.7" {
+	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "198.51.101.5 203.0.114.7" {
 		t.Fatalf("with both answered: %q, known %v", addrs, known)
 	}
 	// Even with two physical Interfaces, leaving by a physical Interface
@@ -392,7 +392,7 @@ func TestEveryPhysicalInterfaceMustBeRead(t *testing.T) {
 
 	// An answer that is no public IPv4 address is no answer.
 	m, o = newMac(t, en0)
-	for _, exit := range []string{"192.168.1.20", "2001:db8::7", "100.64.0.9"} {
+	for _, exit := range []string{"192.168.1.20", "2001:db8::7", "2606:4700:4700::7", "203.0.113.7", "100.64.0.9"} {
 		m.set(func() { m.exits["en0"] = exit })
 		m.pass(physicalExitEvery)
 		read(t, o, "utun9", oneURL)
@@ -422,9 +422,9 @@ func TestWithNoPhysicalInterfaceNothingIsKnown(t *testing.T) {
 		t.Errorf("the log says %q", m.said)
 	}
 	// A physical Interface appears: read at once.
-	m.set(func() { m.lookErr, m.physical, m.exits["en0"] = nil, []physicalInterface{en0}, "203.0.113.7" })
+	m.set(func() { m.lookErr, m.physical, m.exits["en0"] = nil, []physicalInterface{en0}, "203.0.114.7" })
 	read(t, o, "utun9", oneURL)
-	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.113.7" {
+	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.114.7" {
 		t.Errorf("once there was one: %q, known %v", addrs, known)
 	}
 }
@@ -440,7 +440,7 @@ func TestAChangedInterfaceIsReadAgain(t *testing.T) {
 	}
 	for what, change := range changes {
 		m, o := newMac(t, en0)
-		m.exits["en0"] = "203.0.113.7"
+		m.exits["en0"] = "203.0.114.7"
 		read(t, o, "utun9", oneURL)
 		if _, known := read(t, o, "utun9", oneURL); !known {
 			t.Fatal("not known after an answer")
@@ -453,7 +453,7 @@ func TestAChangedInterfaceIsReadAgain(t *testing.T) {
 		o.addresses("utun9", oneURL)
 		changed := en0
 		change(&changed)
-		m.set(func() { m.physical, m.exits["en0"] = []physicalInterface{changed}, "198.51.100.77" })
+		m.set(func() { m.physical, m.exits["en0"] = []physicalInterface{changed}, "198.51.101.77" })
 		sent := m.probes("en0")
 		if addrs, known := o.addresses("utun9", oneURL); known || len(addrs) != 0 {
 			t.Errorf("after %s changed: %q, known %v", what, addrs, known)
@@ -464,13 +464,13 @@ func TestAChangedInterfaceIsReadAgain(t *testing.T) {
 				t.Fatalf("after %s changed no Round was sent at once", what)
 			}
 		}
-		// The answer to the probe sent before arrives: it says 198.51.100.77
+		// The answer to the probe sent before arrives: it says 198.51.101.77
 		// too, and is thrown away all the same when its Round's reading is
 		// gone. The new Round's is taken.
 		m.set(func() { m.hold = nil })
 		close(hold)
 		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-			if addrs, known := o.addresses("utun9", oneURL); known && strings.Join(addrs, " ") == "198.51.100.77" {
+			if addrs, known := o.addresses("utun9", oneURL); known && strings.Join(addrs, " ") == "198.51.101.77" {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -489,7 +489,7 @@ func TestAChangedInterfaceIsReadAgain(t *testing.T) {
 func TestForget(t *testing.T) {
 	m, o := newMac(t, en0)
 	w := &Watchdog{readSSIDs: func() ([]string, bool) { return nil, false }, physical: o}
-	m.exits["en0"] = "203.0.113.7"
+	m.exits["en0"] = "203.0.114.7"
 	read(t, o, "utun9", oneURL)
 	if _, known := w.PhysicalExitAddresses("utun9", oneURL); !known {
 		t.Fatal("not known after an answer")
@@ -528,11 +528,11 @@ func TestForget(t *testing.T) {
 	}
 
 	// Asked again: not known, and read anew.
-	m.set(func() { m.exits["en0"] = "198.51.100.77" })
+	m.set(func() { m.exits["en0"] = "198.51.101.77" })
 	if addrs, known := read(t, o, "utun9", oneURL); known || addrs != "" {
 		t.Fatalf("after Forget: %q, known %v", addrs, known)
 	}
-	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "198.51.100.77" {
+	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "198.51.101.77" {
 		t.Errorf("read anew: %q, known %v", addrs, known)
 	}
 	// The Wi-Fi networks are read afresh too.
@@ -551,7 +551,7 @@ func TestForget(t *testing.T) {
 // physicalExitBelieved is dropped.
 func TestNothingIsReadThatNobodyAsksFor(t *testing.T) {
 	m, o := newMac(t, en0)
-	m.exits["en0"] = "203.0.113.7"
+	m.exits["en0"] = "203.0.114.7"
 	if n := m.probes("en0"); n != 0 {
 		t.Fatalf("%d probes were sent before any sandbox asked", n)
 	}
@@ -577,7 +577,7 @@ func TestNothingIsReadThatNobodyAsksFor(t *testing.T) {
 	}
 	// The one that stopped starts again: read anew, not believed from
 	// before.
-	m.set(func() { m.exits["en0"] = "198.51.100.77" })
+	m.set(func() { m.exits["en0"] = "198.51.101.77" })
 	if addrs, known := read(t, o, "utun9", twoURLs); known || addrs != "" {
 		t.Errorf("asked again after more than a minute: %q, known %v", addrs, known)
 	}
@@ -587,7 +587,7 @@ func TestNothingIsReadThatNobodyAsksFor(t *testing.T) {
 // is sent, however often a sandbox asks.
 func TestOneRoundAtATime(t *testing.T) {
 	m, o := newMac(t, en0)
-	m.exits["en0"] = "203.0.113.7"
+	m.exits["en0"] = "203.0.114.7"
 	hold := make(chan struct{})
 	m.hold = hold
 	for range 10 {
@@ -612,7 +612,7 @@ func TestOneRoundAtATime(t *testing.T) {
 	if addrs, known := read(t, o, "utun9", oneURL); known || addrs != "" {
 		t.Errorf("an answer that came after more than a minute: %q, known %v", addrs, known)
 	}
-	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.113.7" || m.probes("en0") != 2 {
+	if addrs, known := read(t, o, "utun9", oneURL); !known || addrs != "203.0.114.7" || m.probes("en0") != 2 {
 		t.Errorf("once answered: %q, known %v, after %d probes", addrs, known, m.probes("en0"))
 	}
 }
@@ -622,7 +622,7 @@ func TestOneRoundAtATime(t *testing.T) {
 // never delete or remake a live reading.
 func TestConcurrentHeartbeatsKeepALiveReading(t *testing.T) {
 	m, o := newMac(t, en0)
-	m.exits["en0"] = "203.0.113.7"
+	m.exits["en0"] = "203.0.114.7"
 	o.now = func() time.Time { return time.Now().Round(0) }
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
 		if _, known := o.addresses("utun9", oneURL); known {
@@ -696,7 +696,7 @@ func TestSupersededReadingLogsNoSilenceOrRecovery(t *testing.T) {
 	next.Router = netip.MustParseAddr("192.168.1.254")
 	m.set(func() {
 		m.physical = []physicalInterface{next}
-		m.exits["en0"] = "203.0.113.7"
+		m.exits["en0"] = "203.0.114.7"
 		m.hold = nil
 	})
 	o.addresses("utun9", oneURL)
@@ -750,7 +750,7 @@ func TestAProbeBoundToLoopbackReachesNothing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	began := time.Now()
-	if addr, err := a.ExitAddress(ctx, "https://198.51.100.20/ip"); err == nil {
+	if addr, err := a.ExitAddress(ctx, "https://198.51.101.20/ip"); err == nil {
 		t.Fatalf("a probe bound to loopback was answered %v", addr)
 	} else if time.Since(began) > 2*time.Second {
 		t.Errorf("a probe bound to loopback failed with %v only after %v", err, time.Since(began))

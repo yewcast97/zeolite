@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"zeolite/internal/agentfiles"
 	"zeolite/internal/sandbox"
 )
 
@@ -51,7 +52,7 @@ const wrapperLink = "../wrapper"
 // them.
 func (t *Tools) installGPU() error {
 	for _, dir := range []string{t.gpu.dir, t.gpu.wrappers} {
-		if err := ownDir(dir); err != nil {
+		if err := agentfiles.OwnDir(dir); err != nil {
 			return err
 		}
 	}

@@ -132,6 +132,7 @@ type podDaemon struct {
 	onWorkstationStart func(c *fakeContainer)
 	onTun              func(conn io.Writer) bool // returns true to hold open, false to close immediately
 	onExecInspect      func(e *fakeExec) (running bool, exitCode int)
+	onRunOnce          func(entrypoint []string, mounts []mount.Mount) ([]byte, int64)
 	runOnceLogs        []byte
 	runOnceExit        int64
 }
@@ -266,6 +267,7 @@ func (d *podDaemon) serve(w http.ResponseWriter, r *http.Request) {
 
 	case path == "/containers/create" && r.Method == http.MethodPost:
 		var body struct {
+			Entrypoint []string             `json:"Entrypoint"`
 			Labels     map[string]string    `json:"Labels"`
 			HostConfig container.HostConfig `json:"HostConfig"`
 		}
@@ -289,8 +291,12 @@ func (d *podDaemon) serve(w http.ResponseWriter, r *http.Request) {
 			name = id
 		}
 		c := newFakeContainer(id, name, body.Labels, body.HostConfig)
-		c.staticLogs = d.runOnceLogs
-		c.exitCode = d.runOnceExit
+		if d.onRunOnce != nil && len(body.Entrypoint) > 0 {
+			c.staticLogs, c.exitCode = d.onRunOnce(body.Entrypoint, body.HostConfig.Mounts)
+		} else {
+			c.staticLogs = d.runOnceLogs
+			c.exitCode = d.runOnceExit
+		}
 		d.containers[id] = c
 		d.byName[name] = c
 		after := d.onCreateAfter
@@ -343,7 +349,7 @@ func (d *podDaemon) serve(w http.ResponseWriter, r *http.Request) {
 				onGK(c)
 			} else {
 				c.pushLog(`{"ready":{"rulesetHash":"hash1"}}`)
-				c.pushLog(`{"gate":{"open":true,"interface":"en0","interfaceChange":1,"exitAddress":"203.0.113.7"}}`)
+				c.pushLog(`{"gate":{"open":true,"interface":"en0","interfaceChange":1,"exitAddress":"203.0.114.7"}}`)
 			}
 		case roleWorkstation:
 			if onWS != nil {
@@ -1372,9 +1378,9 @@ func TestLateGateReportAfterStopIsDropped(t *testing.T) {
 	stopped = true
 	mu.Unlock()
 
-	gk.pushLog(`{"gate":{"open":true,"interface":"en0","interfaceChange":1,"exitAddress":"203.0.113.7"}}`)
+	gk.pushLog(`{"gate":{"open":true,"interface":"en0","interfaceChange":1,"exitAddress":"203.0.114.7"}}`)
 	// Also test setStatus directly after stopping.
-	o.setStatus(p, sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.113.7"})
+	o.setStatus(p, sandbox.Status{State: sandbox.StateGateOpen, ExitAddress: "203.0.114.7"})
 	gk.closeLogs()
 	<-p.gone
 
@@ -1757,7 +1763,7 @@ func TestAutoTimezoneUsesSandboxValidTimezone(t *testing.T) {
 		d := newPodDaemon(t)
 		d.onGatekeeperStart = func(c *fakeContainer) {
 			c.pushLog(`{"ready":{"rulesetHash":"hash1"}}`)
-			c.pushLog(`{"gate":{"open":true,"interface":"en0","interfaceChange":1,"exitAddress":"203.0.113.7"}}`)
+			c.pushLog(`{"gate":{"open":true,"interface":"en0","interfaceChange":1,"exitAddress":"203.0.114.7"}}`)
 			c.pushLog(fmt.Sprintf(`{"ready":{"rulesetHash":"hash1","timezone":%q}}`, tz))
 		}
 		o, err := New(context.Background(), d.endpoint(), func(sandbox.Update) {})
@@ -1924,5 +1930,101 @@ func TestGatekeeperExitDuringStartFailsAndTearsDown(t *testing.T) {
 	carrier.mu.Unlock()
 	if stopped != 1 {
 		t.Errorf("carrier.Stop called %d times, want 1", stopped)
+	}
+}
+
+// ExposedMacFolders verifies OtherRootPath by reading its marker file inside
+// the VM: a valid marker token omits it from exposed (without treating it as
+// this instance's mounted root), while a missing or malformed marker reports
+// it as exposed. For the default instance (Path == OtherRootPath), exact
+// MarkerToken matching is still required.
+func TestExposedMacFoldersVerifiesOtherRootMarker(t *testing.T) {
+	d := newPodDaemon(t)
+	o, err := New(context.Background(), d.endpoint(), func(sandbox.Update) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { o.Close(context.Background()) })
+
+	const (
+		usersRoot  = "/Users/Shared/zeolite/shared.noindex"
+		customRoot = "/tmp/test-home/shared.noindex"
+		markerName = ".zeolite-shared-folder-root"
+		ownToken   = "A234567BCDEFGHIJKLMNOPQRST"
+		otherToken = "Z765432YXWVUTSRQPONMLKJIHG"
+	)
+
+	var table string
+	markers := map[string]string{}
+	d.onRunOnce = func(entrypoint []string, mounts []mount.Mount) ([]byte, int64) {
+		if len(entrypoint) == 2 && entrypoint[0] == "cat" && entrypoint[1] == "/vm-mounts" {
+			return dockerFrame(1, []byte(table)), 0
+		}
+		if len(entrypoint) == 2 && entrypoint[0] == "cat" && entrypoint[1] == "/shared-folder-root/"+markerName && len(mounts) == 1 {
+			if tok, ok := markers[mounts[0].Source]; ok {
+				return dockerFrame(1, []byte(tok+"\n")), 0
+			}
+			return dockerFrame(2, []byte("cat: no such file")), 1
+		}
+		return dockerFrame(2, []byte("unexpected command")), 1
+	}
+
+	// Custom data dir + VM mounts usersRoot with a valid marker: not exposed, not mounted for this instance.
+	table = "/dev/vda1 / ext4 rw 0 0\nlima " + usersRoot + " virtiofs rw 0 0\n"
+	markers[usersRoot] = otherToken
+	exposed, mounted, err := o.ExposedMacFolders(context.Background(), SharedFolderRoot{
+		Path:          customRoot,
+		MarkerName:    markerName,
+		MarkerToken:   ownToken,
+		OtherRootPath: usersRoot,
+	})
+	if err != nil || len(exposed) != 0 || mounted {
+		t.Fatalf("custom dir with valid usersRoot marker: exposed=%v mounted=%v err=%v", exposed, mounted, err)
+	}
+
+	// Missing marker in usersRoot: fails closed and reports usersRoot as exposed.
+	delete(markers, usersRoot)
+	exposed, mounted, err = o.ExposedMacFolders(context.Background(), SharedFolderRoot{
+		Path:          customRoot,
+		MarkerName:    markerName,
+		MarkerToken:   ownToken,
+		OtherRootPath: usersRoot,
+	})
+	if err != nil || !slices.Equal(exposed, []string{usersRoot}) || mounted {
+		t.Fatalf("custom dir with missing usersRoot marker: exposed=%v mounted=%v err=%v", exposed, mounted, err)
+	}
+
+	// Invalid marker format in usersRoot: fails closed and reports usersRoot as exposed.
+	markers[usersRoot] = "not-a-valid-marker"
+	exposed, mounted, err = o.ExposedMacFolders(context.Background(), SharedFolderRoot{
+		Path:          customRoot,
+		MarkerName:    markerName,
+		MarkerToken:   ownToken,
+		OtherRootPath: usersRoot,
+	})
+	if err != nil || !slices.Equal(exposed, []string{usersRoot}) || mounted {
+		t.Fatalf("custom dir with malformed usersRoot marker: exposed=%v mounted=%v err=%v", exposed, mounted, err)
+	}
+
+	// Default instance (Path == OtherRootPath): another valid-format token is rejected; exact ownToken is required.
+	markers[usersRoot] = otherToken
+	exposed, mounted, err = o.ExposedMacFolders(context.Background(), SharedFolderRoot{
+		Path:          usersRoot,
+		MarkerName:    markerName,
+		MarkerToken:   ownToken,
+		OtherRootPath: usersRoot,
+	})
+	if err != nil || !slices.Equal(exposed, []string{usersRoot}) || mounted {
+		t.Fatalf("default dir with wrong token: exposed=%v mounted=%v err=%v", exposed, mounted, err)
+	}
+	markers[usersRoot] = ownToken
+	exposed, mounted, err = o.ExposedMacFolders(context.Background(), SharedFolderRoot{
+		Path:          usersRoot,
+		MarkerName:    markerName,
+		MarkerToken:   ownToken,
+		OtherRootPath: usersRoot,
+	})
+	if err != nil || len(exposed) != 0 || !mounted {
+		t.Fatalf("default dir with matching token: exposed=%v mounted=%v err=%v", exposed, mounted, err)
 	}
 }

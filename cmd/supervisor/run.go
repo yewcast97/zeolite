@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,15 +39,28 @@ var (
 	browserProfileDir = filepath.Join(browserDir, "profile")
 )
 
+// linuxUserAgentArch maps runtime.GOARCH to the Linux CPU token Chromium
+// reports in its desktop User-Agent and navigator.platform so the UA
+// stays consistent with Client Hints and WebGL/container architecture.
+func linuxUserAgentArch(goarch string) string {
+	switch goarch {
+	case "arm64":
+		return "aarch64"
+	default:
+		return "x86_64"
+	}
+}
+
 // browserUserAgent formats a standard desktop Chrome User-Agent from
-// the output of `chromium --product-version` so sites see Chrome with
-// its real major version instead of HeadlessChrome.
-func browserUserAgent(productVersion string) string {
+// the output of `chromium --product-version` and the container's Go
+// architecture so sites see Chrome with its real major version and
+// matching CPU architecture instead of HeadlessChrome.
+func browserUserAgent(productVersion, goarch string) string {
 	major, _, _ := strings.Cut(strings.TrimSpace(productVersion), ".")
 	if major == "" {
 		return ""
 	}
-	return fmt.Sprintf("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36", major)
+	return fmt.Sprintf("Mozilla/5.0 (X11; Linux %s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36", linuxUserAgentArch(goarch), major)
 }
 
 // chromiumUserAgent asks the installed Chromium binary for its version
@@ -59,7 +73,7 @@ func chromiumUserAgent(dir string, env []string) string {
 	if err != nil {
 		return ""
 	}
-	return browserUserAgent(string(out))
+	return browserUserAgent(string(out), runtime.GOARCH)
 }
 
 // browserCommand starts headless Chromium directly on the workstation's

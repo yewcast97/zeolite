@@ -77,9 +77,9 @@ func (v *sandboxView) mcpCallsView() {
 			}
 			ui.Row().Style(s.Gap(t.Space(2.5)), s.Padding(t.Space(1), t.Space(2)), s.Font(chromeFont)).Children(func() {
 				ui.Text(call.Time.Local().Format("15:04:05")).Style(s.FontSize(textSmall), s.TextColor(t.TextMuted))
-				ui.Text(cleanLine(call.Server)).Style(s.FontSize(textSmall), s.FontWeight(s.Bold), s.MaxLines(1))
+				ui.Text(sandbox.CleanLine(call.Server)).Style(s.FontSize(textSmall), s.FontWeight(s.Bold), s.MaxLines(1))
 				ui.Text(direction).Style(s.FontSize(textSmall), s.TextColor(t.TextMuted))
-				ui.Text(cleanLine(what + " " + call.Summary)).Style(s.FontSize(textSmall), s.MaxLines(1))
+				ui.Text(sandbox.CleanLine(what + " " + call.Summary)).Style(s.FontSize(textSmall), s.MaxLines(1))
 			})
 		},
 	).Style(s.Grow(1), s.Width(s.Fill)).Label(mcpCallsLabel)
@@ -153,16 +153,10 @@ func browserStatus(b sandbox.BrowserState) string {
 	if b.Ready {
 		return "ready"
 	}
-	switch {
-	case b.Error == "it did not start":
-		return "it did not start"
-	case b.Error == "it exited" || strings.HasPrefix(b.Error, "it exited: "):
-		return "it exited"
-	case b.Error == "not accepting connections yet":
-		return "not accepting connections yet"
-	default:
-		return "not ready"
+	if msg := sandbox.SanitizeBrowserError(false, b.Error); msg != "" {
+		return msg
 	}
+	return "not ready"
 }
 
 // expectedAt says what is expected of the exit address at the Interface

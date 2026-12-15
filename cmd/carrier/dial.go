@@ -27,17 +27,19 @@ const dialTimeout = 10 * time.Second
 // connect is the one place where the Carrier makes a socket. The socket
 // is bound to the Interface in use, and goes to a public address, or to
 // a stand-in address where that Interface answers names with those,
-// that is neither this Mac's own, nor on a directly-attached LAN subnet,
-// nor an exit address of the sandbox or this Mac's physical Interfaces.
-// The destination is an address: no name is ever resolved.
+// that is neither this Mac's own, nor on a directly-attached LAN subnet
+// of the Interface in use, nor an expected or measured exit address of
+// the Interface in use. Interfaces not in use and this Mac's other
+// physical exit addresses are not blackholed here, so the Carrier never
+// acts as a destination oracle for them. The destination is an address:
+// no name is ever resolved.
 func (c *carrier) connect(ctx context.Context, network string, dst netip.AddrPort) (net.Conn, error) {
 	addr := dst.Addr()
 	c.mu.Lock()
 	use := c.inUse
 	own := c.own[addr]
-	blockedExit := c.exits[addr] || c.interfaceExits[use.name][addr] ||
-		(c.liveExit.IsValid() && addr == c.liveExit) || c.physicalExits[addr]
-	onLink := !(c.standIns[use.name] && sandbox.StandInAddress(addr)) && inSubnets(c.onLink, addr)
+	blockedExit := c.interfaceExits[use.name][addr] || (c.liveExit.IsValid() && addr == c.liveExit)
+	onLink := !(c.standIns[use.name] && sandbox.StandInAddress(addr)) && inSubnets(c.onLink[use.name], addr)
 	c.mu.Unlock()
 	if use == (chosen{}) {
 		return nil, errNoInterface

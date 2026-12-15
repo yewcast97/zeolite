@@ -33,6 +33,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -151,7 +152,7 @@ func install(root, homebrewBin string) (*Tools, error) {
 		return fail(fmt.Errorf("this Mac has no %s: Host Tools cannot be walled", sandboxExec))
 	}
 	for _, dir := range []string{filepath.Dir(clean), clean} {
-		if err := ownDir(dir); err != nil {
+		if err := agentfiles.OwnDir(dir); err != nil {
 			return fail(err)
 		}
 	}
@@ -162,7 +163,7 @@ func install(root, homebrewBin string) (*Tools, error) {
 	}
 	t.root = resolved
 	t.gpu = gpuFilesIn(resolved)
-	if err := ownDir(t.scratchRoot()); err != nil {
+	if err := agentfiles.OwnDir(t.scratchRoot()); err != nil {
 		return fail(err)
 	}
 	if err := t.installGPU(); err != nil {
@@ -170,25 +171,6 @@ func install(root, homebrewBin string) (*Tools, error) {
 	}
 	t.findCompilers()
 	return t, nil
-}
-
-// ownDir makes a folder that is the user's alone, or says why the one
-// that is there is not: never a symbolic link, never another user's.
-func ownDir(dir string) error {
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("%s is not a folder", dir)
-	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Getuid() {
-		return fmt.Errorf("%s belongs to another user", dir)
-	}
-	return os.Chmod(dir, 0o700)
 }
 
 // verifyExistingDir checks that path, if it exists, is a real folder
@@ -383,7 +365,7 @@ func (t *Tools) prepare(sandboxID string) (scratch, error) {
 	}
 	sc := t.scratchOf(sandboxID)
 	for _, dir := range []string{t.scratchRoot(), sc.dir, sc.home, sc.tmp, sc.cache, sc.userCache} {
-		if err := ownDir(dir); err != nil {
+		if err := agentfiles.OwnDir(dir); err != nil {
 			return scratch{}, fmt.Errorf("the Host Tool Scratch: %w", err)
 		}
 	}
@@ -546,14 +528,16 @@ func (t *Tools) run(ctx context.Context, s Settings, sc scratch, shared string, 
 	if err := errors.Join(stdout.open(), stderr.open()); err != nil {
 		stdout.abandon()
 		stderr.abandon()
-		result.Refused = "the program could not be started: " + err.Error()
+		log.Printf("hosttool: opening output pipes for %s: %v", s.SandboxID, err)
+		result.Refused = "the program could not be started on the Mac: your user has to look into it"
 		return result
 	}
 	cmd.Stdout, cmd.Stderr = stdout.w, stderr.w
 	if err := cmd.Start(); err != nil {
 		stdout.abandon()
 		stderr.abandon()
-		result.Refused = "the program could not be started: " + err.Error()
+		log.Printf("hosttool: starting program for %s: %v", s.SandboxID, err)
+		result.Refused = "the program could not be started on the Mac: your user has to look into it"
 		return result
 	}
 	stdout.started()

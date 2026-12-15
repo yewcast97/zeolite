@@ -157,7 +157,11 @@ func Serve(client io.Reader, clientOut io.Writer, workstation io.ReadWriteCloser
 			closeWorkstation()
 			err = <-agentEnded
 		}
-	case <-writeEnded:
+	case werr := <-writeEnded:
+		if werr == nil {
+			err = <-clientEnded
+			break
+		}
 		// Writing to the workstation failed (for example, the agent
 		// exited 127 because it is not installed). Defer to readAgent
 		// so a clean EOF lets the caller inspect the exit status rather

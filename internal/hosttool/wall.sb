@@ -125,11 +125,16 @@
       (syscall-number SYS_necp_open) (syscall-number SYS_necp_client_action) (syscall-number SYS_necp_match_policy)
       (syscall-number SYS_necp_session_open) (syscall-number SYS_necp_session_action))
 ;; A socket can be made, though nothing is sent on it, and asked about
-;; this Mac's interfaces: which there are, and their addresses. Of a
-;; socket a tool asks only what a pipe would answer.
+;; this Mac's interfaces: which there are, and their addresses, through
+;; ioctl or socket options such as IP_MULTICAST_IF and IP_BOUND_IF. Of a
+;; socket a tool asks only what a pipe would answer, and socket options
+;; are allowed on AF_UNIX alone (for Scratch IPC).
 (deny socket-ioctl)
 (allow socket-ioctl
        (ioctl-command FIONBIO) (ioctl-command FIONREAD) (ioctl-command FIOCLEX) (ioctl-command FIONCLEX) (ioctl-command FIOASYNC))
+(deny socket-option-set)
+(deny socket-option-get)
+(allow socket-option-set socket-option-get (socket-domain AF_UNIX))
 ;; A Host Tool runs in one process group so ending the run ends every
 ;; child with it; leaving the process group or starting a new session
 ;; would let a descendant outlive the run.

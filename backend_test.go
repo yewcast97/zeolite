@@ -24,6 +24,7 @@ type fakeOrchestrator struct {
 	exposed         []string
 	mounted         bool
 	exposedErr      error
+	lastRoot        orchestrator.SharedFolderRoot
 	startErrs       []error
 	startHook       func(ctx context.Context, cfg sandbox.Config, opts orchestrator.StartOptions) error
 	removeHomeErr   error
@@ -56,10 +57,11 @@ func (f *fakeOrchestrator) LoadBackstop(context.Context) error {
 	return f.backstopErr
 }
 
-func (f *fakeOrchestrator) ExposedMacFolders(context.Context, orchestrator.SharedFolderRoot) ([]string, bool, error) {
+func (f *fakeOrchestrator) ExposedMacFolders(_ context.Context, root orchestrator.SharedFolderRoot) ([]string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.exposedCalls++
+	f.lastRoot = root
 	return f.exposed, f.mounted, f.exposedErr
 }
 

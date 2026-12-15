@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -119,19 +120,27 @@ func TestOnlyTheAppReachesTheSharedFolder(t *testing.T) {
 	}
 }
 
-// An app run with a data directory of its own has a Shared Folders' root
-// of its own, which no VM mounts. The VM's mount of the user's root is
-// not that app's to call exposed; any other folder still is.
-func TestATestRunDoesNotJudgeTheUsersSharedFolderRoot(t *testing.T) {
-	users := sharedfolder.DefaultRoot
-	exposed := []string{"/Users/someone", users}
-	if got := withoutUsersRoot(exposed, "/tmp/test-home/shared.noindex"); len(got) != 1 || got[0] != "/Users/someone" {
-		t.Errorf("a test run's app is told that the VM exposes %v", got)
+// An app run with a data directory of its own passes the user's default
+// Shared Folders' root to ExposedMacFolders for marker verification and
+// never exempts it by path equality when ExposedMacFolders reports it as
+// exposed.
+func TestATestRunVerifiesUsersSharedFolderRootViaExposedMacFolders(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	fake := &fakeOrchestrator{
+		exposed: []string{sharedfolder.DefaultRoot},
+		mounted: false,
 	}
-	// The user's own app judges it: a mount at its root that it did not
-	// take for the root, by the marker, is exposed.
-	if got := withoutUsersRoot(exposed, users); len(got) != 2 {
-		t.Errorf("the user's app is told that the VM exposes %v", got)
+	b.openVM = func(context.Context) (vmOrchestrator, error) { return fake, nil }
+	b.connect(context.Background())
+
+	if fake.lastRoot.OtherRootPath != sharedfolder.DefaultRoot {
+		t.Errorf("OtherRootPath passed to ExposedMacFolders = %q, want %q", fake.lastRoot.OtherRootPath, sharedfolder.DefaultRoot)
+	}
+	if b.vmReady {
+		t.Error("vmReady is true even though ExposedMacFolders reported an unverified default root")
+	}
+	if !strings.Contains(b.Runtime().Problem, sharedfolder.DefaultRoot) {
+		t.Errorf("Runtime().Problem = %q, want mention of %s", b.Runtime().Problem, sharedfolder.DefaultRoot)
 	}
 }
 

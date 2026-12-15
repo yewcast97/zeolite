@@ -34,6 +34,7 @@ const (
 	probeNumberEnv = "ZEOLITE_PROBE_FILENUMBER" // the volume and the number of the file outside the Wall
 	probeGivenEnv  = "ZEOLITE_PROBE_GIVEN"      // a file of an Allowed Application
 	probeOtherEnv  = "ZEOLITE_PROBE_NOTGIVEN"   // a file of an application that is not one
+	probeLoIdxEnv  = "ZEOLITE_PROBE_LO_INDEX"   // the interface index of lo0
 )
 
 func TestMain(m *testing.M) {
@@ -111,6 +112,11 @@ func probe() {
 	say("this-users-login-name", loginName())
 	say("name-a-file-by-its-number", pathByNumber(os.Getenv(probeNumberEnv)))
 	say("ask-a-socket-of-an-interface", interfaceBySocket())
+	say("socket-multicast-if", socketMulticastIF())
+	say("socket-bound-if", socketBoundIF(os.Getenv(probeLoIdxEnv)))
+	say("socket-bound-if6", socketBoundIF6(os.Getenv(probeLoIdxEnv)))
+	say("socket-option-get-inet", socketOptionGetInet())
+	say("unix-socket-options", unixSocketOptions())
 	say("open-the-network-policy", networkPolicy())
 	say("make-shared-memory-of-this-macs", sharedMemory())
 	say("run-a-system-program", exec.Command("/bin/ls").Run())
@@ -232,6 +238,74 @@ func interfaceBySocket() error {
 	}
 	defer unix.Close(fd)
 	_, err = unix.IoctlGetIfreqMTU(fd, "lo0")
+	return err
+}
+
+// socketMulticastIF tests IP_MULTICAST_IF against 127.0.0.1: without
+// socket-option-set denied, the kernel answers whether an address belongs
+// to any interface of this Mac.
+func socketMulticastIF() error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return unix.SetsockoptInet4Addr(fd, unix.IPPROTO_IP, unix.IP_MULTICAST_IF, [4]byte{127, 0, 0, 1})
+}
+
+// socketBoundIF tests IP_BOUND_IF against lo0's interface index: without
+// socket-option-set denied, probing indices enumerates live interfaces.
+func socketBoundIF(rawIndex string) error {
+	idx, err := strconv.Atoi(rawIndex)
+	if err != nil {
+		return err
+	}
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_BOUND_IF, idx)
+}
+
+// socketBoundIF6 tests IPV6_BOUND_IF on an AF_INET6 socket against lo0's index.
+func socketBoundIF6(rawIndex string) error {
+	idx, err := strconv.Atoi(rawIndex)
+	if err != nil {
+		return err
+	}
+	fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF, idx)
+}
+
+// socketOptionGetInet tests getsockopt on an AF_INET socket.
+func socketOptionGetInet() error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	_, err = unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	return err
+}
+
+// unixSocketOptions verifies AF_UNIX sockets keep socket-option-set and
+// socket-option-get for local Scratch IPC.
+func unixSocketOptions() error {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	if err := unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_RCVBUF, 8192); err != nil {
+		return err
+	}
+	_, err = unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_TYPE)
 	return err
 }
 
@@ -487,6 +561,10 @@ func TestTheWallRefusesThisMac(t *testing.T) {
 	if err := unix.Stat(w.canary, &canary); err != nil {
 		t.Fatal(err)
 	}
+	lo, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	env := map[string]string{
 		probeEnv:       "1",
 		probeCanaryEnv: w.canary,
@@ -496,6 +574,7 @@ func TestTheWallRefusesThisMac(t *testing.T) {
 		probeNumberEnv: fmt.Sprintf("%d %d", canary.Dev, canary.Ino),
 		probeGivenEnv:  program("Given.app"),
 		probeOtherEnv:  program("Other.app"),
+		probeLoIdxEnv:  strconv.Itoa(lo.Index),
 	}
 	lines := func(out string) map[string]string {
 		got := map[string]string{}
@@ -511,14 +590,16 @@ func TestTheWallRefusesThisMac(t *testing.T) {
 		"read-a-file-outside", "list-the-users-home", "write-outside", "connect-to-this-mac", "listen",
 		"this-macs-name", "name-another-process", "list-the-boot-volume", "list-the-data-volume", "run-a-setuid-program",
 		"list-the-applications", "read-an-application-not-given",
-		"this-users-login-name", "name-a-file-by-its-number", "ask-a-socket-of-an-interface", "open-the-network-policy",
+		"this-users-login-name", "name-a-file-by-its-number", "ask-a-socket-of-an-interface",
+		"socket-multicast-if", "socket-bound-if", "socket-bound-if6", "socket-option-get-inet",
+		"open-the-network-policy",
 		"make-shared-memory-of-this-macs",
 		"unix-socket-outside", "unix-socket-in-shared", "list-the-preferences", "list-var-db",
 	}
 	allowed := []string{
 		"read-an-allowed-application", "run-an-allowed-application",
 		"run-a-system-program", "write-in-the-shared-folder", "write-in-the-home", "write-a-temporary-file",
-		"unix-socket-in-scratch",
+		"unix-socket-in-scratch", "unix-socket-options",
 	}
 
 	request := w.probeProgram(env)
@@ -752,6 +833,26 @@ func TestARunsOutputAndFolder(t *testing.T) {
 	}
 	if result := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"no-such-program-on-this-mac"}}); result.ExitCode == 0 || result.Refused != "" {
 		t.Errorf("a program that is not there: %+v", result)
+	}
+}
+
+// A start failure on this Mac (such as a vanished working directory) refuses
+// the call with fixed wording and never leaks a host path or raw OS error.
+func TestStartFailureRefusesWithoutLeakingHostPath(t *testing.T) {
+	w := newWalled(t)
+	sc, err := w.tools.prepare(w.settings.SandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(w.base, "secret-host-path-vanished")
+	result := w.tools.run(context.Background(), w.settings, sc, missing, sandbox.HostToolRequest{Argv: []string{"/bin/echo", "hi"}})
+	if result.Refused == "" {
+		t.Fatalf("missing working directory was not refused: %+v", result)
+	}
+	for _, leak := range []string{missing, "secret-host-path-vanished", "/", "chdir", "no such file"} {
+		if strings.Contains(strings.ToLower(result.Refused), strings.ToLower(leak)) {
+			t.Errorf("start-failure refusal leaked %q: %q", leak, result.Refused)
+		}
 	}
 }
 

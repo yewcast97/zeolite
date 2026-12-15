@@ -72,7 +72,7 @@ func main() {
 			}
 			var j sandbox.CarrierJudgement
 			if json.Unmarshal(line, &j) == nil {
-				c.judgeNow(j)
+				c.judge(j)
 				if j.Ack != 0 {
 					c.report(sandbox.CarrierReport{Ack: j.Ack})
 				}

@@ -26,7 +26,7 @@ const (
 // explain. about and help are each a string or func() string.
 type formRow func(about, help any, align s.Alignment, build func())
 
-// infoLabel binds about ("string" or "func() string") to "About <about>".
+// infoGlyph binds about ("string" or "func() string") to "About <about>".
 func infoGlyph(about, help any) ui.Element {
 	t := windowTheme
 	el := ui.Box().Style(s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true)).
@@ -112,14 +112,14 @@ func (v *sandboxView) setupView() {
 					v.networkCheck(row)
 					v.interfacesField(row)
 					ui.Field("Probe URLs", func() {
-						row("Probe URLs", "Enter one HTTPS URL per line. Each must return the caller’s exit address as plain text. Probes run every two seconds, or every second while overdue. An expected address keeps the gate open. A mismatch locks it.", s.Start, func() {
+						row("Probe URLs", "Enter one HTTPS URL per line. Each must return the caller’s exit address as plain text. Probes run every two seconds, or every second while overdue. Opening or renewing the gate requires a majority of configured probe URLs to answer with an expected address. A mismatch from any probe URL locks it at once.", s.Start, func() {
 							ui.TextArea(d.probeURLs).Key("probe").Style(s.Height(t.Space(18)), s.Grow(1))
 						})
 					}).Error(fieldErr(sandbox.FieldProbeURLs))
 					field("Probe pin", sandbox.FieldProbePin, "Optional: the base64 SHA-256 of the public key the probe endpoints must present.", func() {
 						ui.TextInput(d.probePin).Placeholder("Optional (base64 SHA-256)").Key("pin").Style(s.Grow(1))
 					})
-					field("Resolver", sandbox.FieldResolver, "Enter the public IPv4 address of the Resolver. All sandbox DNS lookups go there.", func() {
+					field("Resolver", sandbox.FieldResolver, "Enter the public IPv4 address of the Resolver. All sandbox port 53 DNS lookups go there. DNS-over-TLS on port 853 is blocked; custom HTTPS on port 443 is not restricted.", func() {
 						ui.TextInput(d.resolver).Placeholder(sandbox.DefaultResolver).Key("resolver").Style(s.Grow(1))
 					})
 					ui.Field("Hold", func() {

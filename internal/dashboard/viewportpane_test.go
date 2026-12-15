@@ -122,7 +122,7 @@ func TestHeaderBrowserOpensSingleStandaloneWindowAndKeepsTerminalSessions(t *tes
 		t.Fatalf("vpOpens=%d title=%q", h.vpOpens, h.vpWin.title)
 	}
 	if !h.vpTT.HasText("Research") || !h.vpTT.HasText("Web Test Browser") {
-		t.Errorf("Viewport title bar missing sandbox/pack names: %q", h.vpTT.Texts())
+		t.Errorf("Viewport title bar missing sandbox/browser names: %q", h.vpTT.Texts())
 	}
 	// Terminal session stays alive and undivided.
 	if _, over := shell.state(); over || len(v.panes) != 1 || v.panes[0].session == nil {

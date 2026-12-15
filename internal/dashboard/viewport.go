@@ -9,7 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -1072,30 +1071,12 @@ func (vw *viewportWindow) closeTabOn(conn BrowserConn, bctx context.Context, tab
 	})
 }
 
-// cleanLine removes control and bidirectional formatting characters from
-// untrusted display text and collapses whitespace controls to spaces.
-func cleanLine(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch {
-		case r == '\r' || r == '\n' || r == '\t':
-			b.WriteByte(' ')
-		case unicode.IsControl(r) || r == 0x061C || r == 0x200E || r == 0x200F ||
-			(r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069):
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return strings.TrimSpace(b.String())
-}
-
 func (vw *viewportWindow) tabTitles() []string {
 	titles := make([]string, len(vw.tabs))
 	for i, tab := range vw.tabs {
-		title := cleanLine(tab.Title)
+		title := sandbox.CleanLine(tab.Title)
 		if title == "" {
-			title = cleanLine(tab.Address)
+			title = sandbox.CleanLine(tab.Address)
 		}
 		if title == "" {
 			title = "Untitled"

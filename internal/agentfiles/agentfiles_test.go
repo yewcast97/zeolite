@@ -735,3 +735,40 @@ func f(root *os.Root, dir int) {
 		t.Errorf("the search found %v in a file that reaches the disk six wrong ways", got)
 	}
 }
+
+func TestOwnDir(t *testing.T) {
+	base := t.TempDir()
+	created := filepath.Join(base, "owned")
+	if err := OwnDir(created); err != nil {
+		t.Fatalf("OwnDir(new): %v", err)
+	}
+	if mode := modeOf(t, created); mode != 0o700 {
+		t.Errorf("created mode = %o, want 700", mode)
+	}
+	// Loosens a 0000 directory owned by the current user without following links.
+	if err := os.Chmod(created, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(created, 0o700) })
+	if err := OwnDir(created); err != nil {
+		t.Fatalf("OwnDir(0000 dir): %v", err)
+	}
+	if mode := modeOf(t, created); mode != 0o700 {
+		t.Errorf("tightened mode = %o, want 700", mode)
+	}
+	// Rejects a regular file and a symbolic link.
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := OwnDir(file); err == nil || err.Error() != file+" is not a directory" {
+		t.Errorf("OwnDir(file) = %v, want is not a directory", err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(created, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := OwnDir(link); err == nil || err.Error() != link+" is not a directory" {
+		t.Errorf("OwnDir(symlink) = %v, want is not a directory", err)
+	}
+}

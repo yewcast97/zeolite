@@ -45,9 +45,9 @@ const (
 	// carrierMaxLine bounds one line read from the Carrier's stderr or
 	// report stream; longer lines are skipped so draining never stalls.
 	carrierMaxLine = 64 << 10
-	// defaultStopGrace is how long Stop waits for a Carrier to exit
+	// defaultStopTimeout is how long Stop waits for a Carrier to exit
 	// after its control pipe and Packet stream close before killing it.
-	defaultStopGrace = 2 * time.Second
+	defaultStopTimeout = 2 * time.Second
 	// lockAckTimeout is how long Lock waits for the Carrier to confirm
 	// it has ended every flow before killing the process.
 	lockAckTimeout = 500 * time.Millisecond
@@ -108,7 +108,7 @@ type Carrier struct {
 	cmd       *exec.Cmd
 	control   *os.File
 	stream    io.Closer
-	stopGrace time.Duration
+	stopTimeout time.Duration
 
 	closeControlOnce sync.Once
 	mu               sync.Mutex
@@ -169,7 +169,7 @@ func (p *Program) Start(cfg sandbox.CarrierConfig, stream io.ReadWriteCloser, ev
 						cmd:       cmd,
 						control:   controlWrite,
 						stream:    stream,
-						stopGrace: defaultStopGrace,
+						stopTimeout: defaultStopTimeout,
 						wakeup:    make(chan struct{}, 1),
 						done:      make(chan struct{}),
 					}
@@ -462,7 +462,7 @@ func (c *Carrier) Unlock() {
 }
 
 // Stop ends the Carrier: it resets every connection it holds and exits,
-// killing the process if it does not exit within a grace period. The
+// killing the process if it does not exit within its stop timeout. The
 // sandbox's Packet stream is closed.
 func (c *Carrier) Stop() {
 	c.mu.Lock()
@@ -472,7 +472,7 @@ func (c *Carrier) Stop() {
 		return
 	}
 	c.stopped = true
-	grace := c.stopGrace
+	timeout := c.stopTimeout
 	c.mu.Unlock()
 	// The end of what the app tells it is how the Carrier is told to end.
 	c.signalWakeup()
@@ -481,7 +481,7 @@ func (c *Carrier) Stop() {
 	select {
 	case <-c.done:
 		return
-	case <-time.After(grace):
+	case <-time.After(timeout):
 		if c.cmd != nil && c.cmd.Process != nil {
 			_ = c.cmd.Process.Kill()
 		}

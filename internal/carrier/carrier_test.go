@@ -336,7 +336,7 @@ func TestACarrierRunsUnderTheWall(t *testing.T) {
 	// The sandbox tries a public address: bound to loopback there is no
 	// way to it, and the sandbox hears nothing.
 	syn := []byte{
-		0x45, 0, 0, 40, 0, 1, 0, 0, 64, 6, 0, 0, 192, 0, 0, 2, 198, 51, 100, 20,
+		0x45, 0, 0, 40, 0, 1, 0, 0, 64, 6, 0, 0, 192, 0, 0, 2, 198, 51, 101, 20,
 		0x9c, 0x40, 0x01, 0xbb, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xff, 0xff, 0, 0, 0, 0,
 	}
 	frame, _ := sandbox.AppendPacket(nil, syn)
@@ -472,8 +472,8 @@ func TestJudgeRightAfterStartStillDeliversConfigFirst(t *testing.T) {
 }
 
 // A Carrier that stops reading its control pipe and ignores EOF does
-// not block Judge() or deadlock Stop(): Stop() kills it after its grace
-// period.
+// not block Judge() or deadlock Stop(): Stop() kills it after its stop
+// timeout.
 func TestAStuckCarrierDoesNotBlockJudgeOrStop(t *testing.T) {
 	controlRead, controlWrite, err := os.Pipe()
 	if err != nil {
@@ -512,7 +512,7 @@ func TestAStuckCarrierDoesNotBlockJudgeOrStop(t *testing.T) {
 		cmd:       cmd,
 		control:   controlWrite,
 		stream:    st,
-		stopGrace: 100 * time.Millisecond,
+		stopTimeout: 100 * time.Millisecond,
 		wakeup:    make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}
@@ -540,7 +540,7 @@ func TestAStuckCarrierDoesNotBlockJudgeOrStop(t *testing.T) {
 		t.Fatal("Judge blocked on a stuck Carrier")
 	}
 
-	// Stop must kill the stuck process after stopGrace and return promptly.
+	// Stop must kill the stuck process after stopTimeout and return promptly.
 	stopDone := make(chan struct{})
 	go func() {
 		defer close(stopDone)
@@ -619,9 +619,9 @@ func TestACarrierIgnoresSIGPIPEWhenItsPacketStreamBreaks(t *testing.T) {
 	// Build a valid IPv4 TCP ACK to nothing: gVisor replies with an RST
 	// packet written to stdout.
 	tcpAck := []byte{
-		// IPv4 header (20 bytes): src 192.0.0.2, dst 198.51.100.20, proto TCP (6)
+		// IPv4 header (20 bytes): src 192.0.0.2, dst 198.51.101.20, proto TCP (6)
 		0x45, 0x00, 0x00, 0x28, 0x00, 0x01, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00,
-		192, 0, 0, 2, 198, 51, 100, 20,
+		192, 0, 0, 2, 198, 51, 101, 20,
 		// TCP header (20 bytes): sport 40000, dport 443, seq 1, flags ACK (0x10)
 		0x9c, 0x40, 0x01, 0xbb, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
 		0x50, 0x10, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
@@ -642,7 +642,7 @@ func TestACarrierIgnoresSIGPIPEWhenItsPacketStreamBreaks(t *testing.T) {
 	ipSum := checksum(tcpAck[:20])
 	tcpAck[10], tcpAck[11] = byte(ipSum>>8), byte(ipSum)
 	pseudo := make([]byte, 0, 12+20)
-	pseudo = append(pseudo, 192, 0, 0, 2, 198, 51, 100, 20, 0, 6, 0, 20)
+	pseudo = append(pseudo, 192, 0, 0, 2, 198, 51, 101, 20, 0, 6, 0, 20)
 	pseudo = append(pseudo, tcpAck[20:]...)
 	tcpSum := checksum(pseudo)
 	tcpAck[36], tcpAck[37] = byte(tcpSum>>8), byte(tcpSum)
@@ -724,7 +724,7 @@ func TestCarrierLockWaitsForAck(t *testing.T) {
 		cmd:       cmd,
 		control:   controlWrite,
 		stream:    st,
-		stopGrace: 100 * time.Millisecond,
+		stopTimeout: 100 * time.Millisecond,
 		wakeup:    make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}
@@ -800,7 +800,7 @@ func TestCarrierConcurrentLockCoalescesAndSuppressesOpenJudgeWhileSuspended(t *t
 		cmd:       cmd,
 		control:   controlWrite,
 		stream:    st,
-		stopGrace: 100 * time.Millisecond,
+		stopTimeout: 100 * time.Millisecond,
 		wakeup:    make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}

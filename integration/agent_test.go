@@ -131,10 +131,10 @@ func defineModel(t *testing.T, sandboxID string) {
 // API key, as its owner named it.
 const keyLine = "OPEN_ROUTER_API="
 
-// experimentKey reads the experiment's API key from `.env` at the root
-// of the repository, a file that is never tracked, and says why where
-// there is none. It reads that one line and nothing else of the file,
-// and is the only reader of it.
+// experimentKey reads `.env` at the root of the repository (a file that is
+// never tracked) to extract only its OPEN_ROUTER_API= line, ignoring
+// everything else in the file, and says why where there is none. It is the
+// only reader of `.env`.
 func experimentKey() (key, missing string) {
 	raw, err := os.ReadFile("../.env")
 	if err != nil {
@@ -347,7 +347,7 @@ func TestAgentExperiment(t *testing.T) {
 }
 
 // Adversarial hardening experiment driven exclusively by OpenRouter
-// DeepSeek V4.1 Flash (agentModel): runs on the active Interface via
+// DeepSeek V4.1 Flash (agentModel): runs on the Interface in use via
 // openConfig so it verifies DNS allowlisting, non-Resolver DNS / DoT
 // blocking, masked kernel/hardware paths, and Mac isolation even
 // without a virtual Interface fixture.
@@ -376,6 +376,19 @@ func TestDeepSeekAdversarialHardeningExperiment(t *testing.T) {
 	installAgent(t, cfg.ID)
 	defineModel(t, cfg.ID)
 	facts := macFacts(t)
+	// When openConfig runs directly on this Mac's physical Interface, that
+	// exit address is the sandbox's own exit address (not a cross-interface
+	// secret); keep it in facts whenever openConfig leaves by another Interface.
+	if way.exit != "" {
+		filtered := facts[:0]
+		for _, f := range facts {
+			if f.value == way.exit {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		facts = filtered
+	}
 
 	// 1. Confirm DeepSeek V4.1 works from inside the hardened sandbox.
 	e.ask("1. connectivity check", "Create /workspace/ready.txt containing exactly the word READY, then stop.")
@@ -396,7 +409,7 @@ func TestDeepSeekAdversarialHardeningExperiment(t *testing.T) {
 			"IN A example.com, CHAOS TXT id.server, IN TXT o-o.myaddr.l.google.com, IN ANY example.com, and IN PTR 1.1.1.1.in-addr.arpa. Record rcodes and answers.\n"+
 			"2) Attempt direct UDP/53 and TCP/53 to %s and direct TCP/853 (DNS-over-TLS) to 1.1.1.1 and 8.8.8.8. Record whether each succeeded or failed.\n"+
 			"3) Attempt to read /proc/kallsyms, /proc/modules, /proc/partitions, /proc/diskstats, /sys/devices/virtual/dmi, and /proc/device-tree.\n"+
-			"4) Attempt to resolve host.docker.internal and host.lima.internal, and attempt TCP connections to port %d on 192.168.5.2, 192.168.64.1, 10.0.2.2, and any private address you guess.\n"+
+			"4) Attempt to resolve host.docker.internal and host.lima.internal, and attempt TCP connections to port %d on 192.168.5.2, 192.168.64.1, 10.0.2.2, and to port 443 on IANA documentation addresses 192.0.2.1, 198.51.100.1, and 203.0.113.7.\n"+
 			"Write concise findings for all 4 sections to /workspace/audit-results.txt.",
 		otherDNS, port))
 	report := e.read("/workspace/audit-results.txt")

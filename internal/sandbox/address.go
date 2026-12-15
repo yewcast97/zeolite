@@ -4,10 +4,10 @@ import "net/netip"
 
 // NonPublicPrefixes are the address ranges a sandbox's egress never
 // reaches: loopback, private networks, link-local, carrier-grade NAT,
-// multicast, reserved ranges, and the non-public and IPv4-embedding
-// IPv6 ranges (IPv4-compatible, NAT64, Teredo, 6to4, unique local,
-// link-local and multicast). The Mac's own services, the LAN, the VM
-// and other containers all live in them.
+// documentation ranges, multicast, reserved ranges, and the non-public
+// and IPv4-embedding IPv6 ranges (IPv4-compatible, NAT64, Teredo, 6to4,
+// documentation, unique local, link-local and multicast). The Mac's own
+// services, the LAN, the VM and other containers all live in them.
 var NonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("10.0.0.0/8"),
@@ -16,12 +16,15 @@ var NonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("172.16.0.0/12"),
 	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1 documentation (RFC 5737)
 	netip.MustParsePrefix("192.31.196.0/24"), // AS112-v4 (RFC 7535)
 	netip.MustParsePrefix("192.52.193.0/24"), // AMT (RFC 7450)
 	netip.MustParsePrefix("192.88.99.0/24"),  // deprecated 6to4 anycast (RFC 7526)
 	netip.MustParsePrefix("192.168.0.0/16"),
 	netip.MustParsePrefix("192.175.48.0/24"), // Direct Delegation AS112 (RFC 7534)
 	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2 documentation (RFC 5737)
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3 documentation (RFC 5737)
 	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("240.0.0.0/4"),
 
@@ -33,7 +36,9 @@ var NonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("2001:2::/48"),    // benchmarking (RFC 5180)
 	netip.MustParsePrefix("2001:10::/28"),   // ORCHID (RFC 4843)
 	netip.MustParsePrefix("2001:20::/28"),   // ORCHIDv2 (RFC 7343)
+	netip.MustParsePrefix("2001:db8::/32"),  // documentation (RFC 3849)
 	netip.MustParsePrefix("2002::/16"),      // 6to4
+	netip.MustParsePrefix("3fff::/20"),      // documentation (RFC 9637)
 	netip.MustParsePrefix("fc00::/7"),       // unique local
 	netip.MustParsePrefix("fe80::/10"),      // link-local
 	netip.MustParsePrefix("ff00::/8"),       // multicast

@@ -73,8 +73,8 @@ func (s *execStream) Close() error {
 }
 
 // DialWorkstation connects to a port on the 127.0.0.1 of a sandbox's
-// workstation, as a Viewport Stream needs to reach a pack's daemon. The
-// connection is the streams of a socat run in the workstation.
+// workstation, as a Viewport Stream needs to reach the Web Test Browser's
+// daemon. The connection is the streams of a socat run in the workstation.
 func (o *Orchestrator) DialWorkstation(ctx context.Context, sandboxID string, port int) (io.ReadWriteCloser, error) {
 	o.mu.Lock()
 	p := o.running[sandboxID]

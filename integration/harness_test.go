@@ -44,13 +44,14 @@ import (
 	"zeolite/internal/sandboximage"
 )
 
-// Addresses reserved for documentation: no host has one, so a packet to
-// one is answered by nobody.
+// Synthetic public IPv4 test addresses: lockedConfig binds solely to
+// lo0 (so no packet ever leaves this Mac), and elsewhere is only used
+// as an unmatched expected exit address.
 const (
 	// elsewhere is an expected exit address that is nobody's.
-	elsewhere = "203.0.113.7"
-	// silentProbeURL is a probe URL that nobody answers.
-	silentProbeURL = "https://192.0.2.1/"
+	elsewhere = "203.0.114.7"
+	// silentProbeURL is a probe URL dialed over lo0 that nobody answers.
+	silentProbeURL = "https://192.0.3.1/"
 )
 
 // Endpoints on the public internet that the tests reach.
@@ -524,7 +525,7 @@ func lockedConfig(id, name string) sandbox.Config {
 }
 
 // silentProbe is where the packets of lockedConfig's probe go.
-var silentProbe = netip.MustParseAddrPort("192.0.2.1:443")
+var silentProbe = netip.MustParseAddrPort("192.0.3.1:443")
 
 // interfaceWay is what the test process learned by probing one of this
 // Mac's Interfaces with IP_BOUND_IF: its exit address, a probe URL that
@@ -764,7 +765,7 @@ func physicalResolver() string {
 }
 
 // reachableProbeURL returns a public probe URL that answered on the
-// active Interface, falling back to publicProbeURL if none answered.
+// Interface in use, falling back to publicProbeURL if none answered.
 func reachableProbeURL() string {
 	if def, err := defaultInterface(); err == nil && strings.HasPrefix(def, "utun") {
 		if w, err := probeWay(def); err == nil && w.probeURL != "" {
@@ -1164,12 +1165,12 @@ func redactWith(physical string, known bool, secrets map[string]string) func(str
 func TestRedactorLongestFirstAndFailsClosed(t *testing.T) {
 	// Prefix overlap: longer secret must be replaced first so the
 	// trailing suffix of the longer secret is never left behind.
-	r := redactWith("198.51.100.1", true, map[string]string{
-		"198.51.100.10": "the exit address",
+	r := redactWith("198.51.101.1", true, map[string]string{
+		"198.51.101.10": "the exit address",
 		"secret":        "short",
 		"secret-longer": "the API key",
 	})
-	got := r("seen at 198.51.100.10 and 198.51.100.1 with secret-longer and secret")
+	got := r("seen at 198.51.101.10 and 198.51.101.1 with secret-longer and secret")
 	want := "seen at [the exit address] and [this Mac's physical exit address] with [the API key] and [short]"
 	if got != want {
 		t.Errorf("redactWith = %q, want %q", got, want)
@@ -1177,7 +1178,7 @@ func TestRedactorLongestFirstAndFailsClosed(t *testing.T) {
 
 	// Unknown exit address fails closed.
 	closed := redactWith("", false, map[string]string{"secret": "the API key"})
-	if got := closed("leaked 198.51.100.1 and secret"); strings.Contains(got, "198.51.100.1") || strings.Contains(got, "secret") {
+	if got := closed("leaked 198.51.101.1 and secret"); strings.Contains(got, "198.51.101.1") || strings.Contains(got, "secret") {
 		t.Errorf("redactWith when exit unknown leaked text: %q", got)
 	}
 }
@@ -1271,7 +1272,7 @@ func configForWay(w *interfaceWay, id string) sandbox.Config {
 	return cfg
 }
 
-// openConfig is a sandbox whose gate opens on the active Interface: a
+// openConfig is a sandbox whose gate opens on the Interface in use: a
 // utun tunnel when one carries default traffic, or this Mac's Physical
 // Interface otherwise.
 func openConfig(t *testing.T, id string) sandbox.Config {

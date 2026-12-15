@@ -11,7 +11,7 @@ import (
 // gated returns a valid config.
 func gated() Config {
 	c := NewConfig("s1", "Research")
-	c.AllowedInterfaces = []AllowedInterface{{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}}}
+	c.AllowedInterfaces = []AllowedInterface{{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7"}}}
 	c.Gate.ProbeURLs = []string{"https://probe.example.com/ip"}
 	return c
 }
@@ -31,12 +31,12 @@ func TestValidConfigs(t *testing.T) {
 
 	dual := gated()
 	dual.AllowedInterfaces = []AllowedInterface{
-		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.113.7", "198.51.100.9"}},
+		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.114.7", "198.51.101.9"}},
 		{Name: "en0", AnyExitAddress: true},
 		{Name: "utun7", AnyExitAddressButPhysical: true},
 		{Name: "en7", PhysicalExitAddress: true},
 	}
-	dual.Gate.ProbeURLs = []string{"https://probe.example.com:443/ip", "https://192.0.2.1/"}
+	dual.Gate.ProbeURLs = []string{"https://probe.example.com:443/ip", "https://192.0.3.1/"}
 	dual.Gate.Resolver = "9.9.9.9"
 	dual.Gate.ProbePin = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
 	dual.Clock = ClockPolicy{Timezone: TimezoneAuto, TimezoneProbeURL: "https://probe.example.com/timezone"}
@@ -91,7 +91,10 @@ func TestInvalidFields(t *testing.T) {
 		{"loopback exit address", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"127.0.0.1"} }, FieldAllowedInterfaces},
 		{"private exit address", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"192.168.1.7"} }, FieldAllowedInterfaces},
 		{"a stand-in exit address", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"198.18.0.7"} }, FieldAllowedInterfaces},
-		{"IPv6 exit address", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"2001:db8::7"} }, FieldAllowedInterfaces},
+		{"documentation TEST-NET-1 exit address", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"192.0.2.1"} }, FieldAllowedInterfaces},
+		{"documentation TEST-NET-2 exit address", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"198.51.100.9"} }, FieldAllowedInterfaces},
+		{"documentation TEST-NET-3 exit address", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"203.0.113.7"} }, FieldAllowedInterfaces},
+		{"IPv6 exit address", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"2606:4700:4700::7"} }, FieldAllowedInterfaces},
 		{"exit address that is a name", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"example.com"} }, FieldAllowedInterfaces},
 		{"no probe", func(c *Config) { c.Gate.ProbeURLs = nil }, FieldProbeURLs},
 		{"duplicate probe URL", func(c *Config) {
@@ -111,6 +114,7 @@ func TestInvalidFields(t *testing.T) {
 		{"private resolver", func(c *Config) { c.Gate.Resolver = "192.168.1.1" }, FieldResolver},
 		{"IPv6 resolver", func(c *Config) { c.Gate.Resolver = "2606:4700:4700::1111" }, FieldResolver},
 		{"resolver in the benchmarking range", func(c *Config) { c.Gate.Resolver = "198.18.0.2" }, FieldResolver},
+		{"resolver in a documentation range", func(c *Config) { c.Gate.Resolver = "203.0.113.53" }, FieldResolver},
 		{"short pin", func(c *Config) { c.Gate.ProbePin = "AAAA" }, FieldProbePin},
 		{"long SSID", func(c *Config) { c.HostConditions = []HostCondition{{WiFiSSID, strings.Repeat("x", 33)}} }, FieldHostConditions},
 		{"a Host Condition of an unknown kind", func(c *Config) {
@@ -161,11 +165,11 @@ func TestSetupIdentifiesMissingSelections(t *testing.T) {
 }
 
 func TestParseExitAddressUnmaps(t *testing.T) {
-	a, err := ParseExitAddress(" ::ffff:203.0.113.7\n")
+	a, err := ParseExitAddress(" ::ffff:203.0.114.7\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.String() != "203.0.113.7" {
+	if a.String() != "203.0.114.7" {
 		t.Errorf("parsed %s", a)
 	}
 }
@@ -197,8 +201,8 @@ func TestStatusString(t *testing.T) {
 		s    Status
 		want string
 	}{
-		{Status{State: StateGateOpen, ExitAddress: "203.0.113.7"}, "GATE OPEN [203.0.113.7]"},
-		{Status{State: StateGateLocked, LockReason: LockExitAddressMismatch, ExitAddress: "198.51.100.9"}, "GATE LOCKED [Exit Address Mismatch]"},
+		{Status{State: StateGateOpen, ExitAddress: "203.0.114.7"}, "GATE OPEN [203.0.114.7]"},
+		{Status{State: StateGateLocked, LockReason: LockExitAddressMismatch, ExitAddress: "198.51.101.9"}, "GATE LOCKED [Exit Address Mismatch]"},
 		{Status{State: StateStopped}, "STOPPED"},
 	}
 	for _, tt := range tests {

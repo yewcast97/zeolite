@@ -165,9 +165,6 @@ type CarrierConfig struct {
 	// Resolver is the one resolver the sandbox's name queries are
 	// carried to.
 	Resolver string `json:"resolver"`
-	// ExpectedExitAddresses are static addresses the Carrier refuses on
-	// every Interface, kept for direct configurations.
-	ExpectedExitAddresses []string `json:"expectedExitAddresses,omitempty"`
 	// InterfaceExits are the static expected exit addresses per Allowed
 	// Interface: the Carrier refuses an Interface's addresses only while
 	// that Interface is the Interface in use.
@@ -204,11 +201,9 @@ type CarrierJudgement struct {
 	// Locks is the monotonic count of hard locks reported by the
 	// gatekeeper. A change cuts existing flows even if Open is true.
 	Locks uint64 `json:"locks,omitempty"`
-	// ExitAddress and PhysicalExitAddresses are the sandbox's measured
-	// exit address and this Mac's physical exit addresses, which the
-	// Carrier refuses to dial while current.
-	ExitAddress           string   `json:"exitAddress,omitempty"`
-	PhysicalExitAddresses []string `json:"physicalExitAddresses,omitempty"`
+	// ExitAddress is the sandbox's measured exit address on the
+	// Interface in use, which the Carrier refuses to dial while current.
+	ExitAddress string `json:"exitAddress,omitempty"`
 	// Suspend is true while the Mac is going to sleep or asleep: the
 	// Carrier ends every flow (probe flows and flows awaiting a lease
 	// included) and admits none until a judgement with Suspend false.

@@ -64,7 +64,7 @@ const (
 	// back to TCP on silent UDP drops.
 	dnsRetryAfter     = time.Second
 	standInUDPTimeout = 2 * time.Second
-	// queryAnsweredIdle is the brief grace window a DNS socket stays
+	// queryAnsweredIdle is the brief idle window a DNS socket stays
 	// open after all in-flight queries on it have been answered, so
 	// back-to-back A and AAAA lookups sharing one UDP socket (glibc)
 	// receive both replies while answered flows still end promptly.
@@ -145,11 +145,9 @@ func (f *flow) pauseOutbound() {
 type carrier struct {
 	allowed  []string
 	resolver netip.Addr
-	// exits are static addresses refused on every Interface.
-	exits map[netip.Addr]bool
 	// interfaceExits are static expected exit addresses scoped to each
-	// Allowed Interface so inactive Interfaces never create a destination
-	// oracle.
+	// Allowed Interface so Interfaces not in use never create a
+	// destination oracle.
 	interfaceExits map[string]map[netip.Addr]bool
 	// standIns names the Allowed Interfaces where names are answered
 	// with stand-in addresses: those are carried to by such an Interface
@@ -194,18 +192,17 @@ type carrier struct {
 	// pre-lock flows.
 	judgedOnce bool
 	locks      uint64
-	// liveExit and physicalExits are the measured exit address and this
-	// Mac's physical exit addresses reported by current judgements.
-	liveExit      netip.Addr
-	physicalExits map[netip.Addr]bool
+	// liveExit is the measured exit address reported by current
+	// judgements for the Interface in use.
+	liveExit netip.Addr
 	// told is closed when the gate is judged again: what waits for an
 	// open gate then looks once more.
 	told chan struct{}
 	now  func() time.Time
-	// own are this Mac's own addresses, and onLink its directly-attached
-	// LAN subnets, as last looked at.
+	// own are this Mac's own addresses, and onLink the directly-attached
+	// LAN subnets per Interface, as last looked at.
 	own          map[netip.Addr]bool
-	onLink       []netip.Prefix
+	onLink       map[string][]netip.Prefix
 	flows        map[*flow]struct{}
 	sandboxFlows int
 	probeFlows   int
@@ -225,7 +222,6 @@ func newCarrier(cfg sandbox.CarrierConfig) (*carrier, error) {
 	c := &carrier{
 		allowed:        cfg.AllowedInterfaces,
 		resolver:       resolver,
-		exits:          map[netip.Addr]bool{},
 		interfaceExits: map[string]map[netip.Addr]bool{},
 		standIns:       map[string]bool{},
 		maxFlows:       maxFlows,
@@ -236,13 +232,6 @@ func newCarrier(cfg sandbox.CarrierConfig) (*carrier, error) {
 		flows:          map[*flow]struct{}{},
 		told:           make(chan struct{}),
 		now:            time.Now,
-	}
-	for _, exit := range cfg.ExpectedExitAddresses {
-		addr, err := sandbox.ParsePublicIPv4(exit)
-		if err != nil {
-			return nil, errors.New("an expected exit address is not a public IPv4 address")
-		}
-		c.exits[addr] = true
 	}
 	for name, addrs := range cfg.InterfaceExits {
 		if !slices.Contains(cfg.AllowedInterfaces, name) {
@@ -329,22 +318,6 @@ func (c *carrier) leaseRemainingLocked(now time.Time) time.Duration {
 	return rem
 }
 
-// lookNow looks at this Mac's interfaces once using caller-supplied now
-// (for deterministic fake-clock tests). Production code uses lookOnce,
-// which reads c.now() inside c.mu so a concurrent judge cannot advance
-// c.judged ahead of now.
-func (c *carrier) lookNow(now time.Time) {
-	seen := c.look()
-	first := choose(c.allowed, seen)
-	c.mu.Lock()
-	ended, report := c.applyLookLocked(seen, first, now)
-	c.mu.Unlock()
-	endAll(ended)
-	if report != nil {
-		c.report(*report)
-	}
-}
-
 // lookOnce looks at this Mac's interfaces outside c.mu, then reads
 // c.now() strictly inside c.mu so concurrent judgements never make now
 // appear earlier than c.judged.
@@ -370,7 +343,7 @@ func (c *carrier) applyLookLocked(seen []seenInterface, first chosen, now time.T
 		c.first, c.inUse, c.changed = first, chosen{}, now
 		c.change++
 		c.open, c.held, c.openUntil, c.openWallUntil = false, false, time.Time{}, time.Time{}
-		c.liveExit, c.physicalExits = netip.Addr{}, nil
+		c.liveExit = netip.Addr{}
 		ended = c.takeFlows()
 		report = &sandbox.CarrierReport{Interface: first.name, InterfaceChange: c.change}
 	case c.inUse != c.first && now.Sub(c.changed) > sandbox.LeaseDuration+proceedMargin:
@@ -413,21 +386,9 @@ func (c *carrier) watch(ctx context.Context) {
 // An open gate is open for as long as its lease had to run when the
 // gatekeeper said so (clamped to LeaseDuration), counted from now: past
 // that, with no judgement since, the Carrier knows of no lease.
-// judge takes what the gatekeeper last said using caller-supplied now
-// (for deterministic fake-clock tests). Production code uses judgeNow,
-// which reads c.now() strictly inside c.mu.
-func (c *carrier) judge(j sandbox.CarrierJudgement, now time.Time) {
-	c.mu.Lock()
-	ended, paused := c.applyJudgeLocked(j, now)
-	c.mu.Unlock()
-	endAll(ended)
-	pauseAllOutbound(paused)
-}
-
-// judgeNow takes what the gatekeeper last said, reading c.now()
-// strictly inside c.mu so c.judged is always ordered with lookOnce and
-// leaseState.
-func (c *carrier) judgeNow(j sandbox.CarrierJudgement) {
+// c.now() is read strictly inside c.mu so c.judged is always ordered
+// with lookOnce and leaseState.
+func (c *carrier) judge(j sandbox.CarrierJudgement) {
 	c.mu.Lock()
 	ended, paused := c.applyJudgeLocked(j, c.now())
 	c.mu.Unlock()
@@ -450,17 +411,6 @@ func (c *carrier) applyJudgeLocked(j sandbox.CarrierJudgement, now time.Time) (e
 			c.liveExit = addr
 		} else if j.ExitAddress == "" {
 			c.liveExit = netip.Addr{}
-		}
-		if len(j.PhysicalExitAddresses) > 0 {
-			phys := make(map[netip.Addr]bool, len(j.PhysicalExitAddresses))
-			for _, s := range j.PhysicalExitAddresses {
-				if addr, err := sandbox.ParsePublicIPv4(s); err == nil {
-					phys[addr] = true
-				}
-			}
-			c.physicalExits = phys
-		} else {
-			c.physicalExits = nil
 		}
 	}
 	was := c.open || c.held

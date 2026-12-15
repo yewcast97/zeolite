@@ -37,6 +37,27 @@ const (
 // folder's own: a mounted volume that the walk leaves untouched.
 var errOtherVolume = errors.New("entry is on another volume")
 
+// OwnDir creates path as a directory of the current user alone (mode 0700)
+// if it does not exist, verifies without following symbolic links that it is
+// a real directory owned by the current user, and ensures mode 0700 without
+// following symbolic links.
+func OwnDir(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(unix.AT_FDCWD, path, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("%s is not a directory", path)
+	}
+	if int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("%s belongs to another user", path)
+	}
+	return unix.Fchmodat(unix.AT_FDCWD, path, 0o700, unix.AT_SYMLINK_NOFOLLOW)
+}
+
 // Remove deletes the tree of a name in a folder of the app's, and
 // everything in the tree. It is no error for there to be no such tree,
 // or no such folder. Whether the tree may be deleted is for the caller

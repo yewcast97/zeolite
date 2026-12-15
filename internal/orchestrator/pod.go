@@ -1297,9 +1297,8 @@ func (o *Orchestrator) followGatekeeper(ctx context.Context, p *pod, gatekeeperI
 					HoldFor:               r.Gate.HoldFor,
 					Interface:             r.Gate.Interface,
 					InterfaceChange:       r.Gate.InterfaceChange,
-					Locks:                 r.Gate.Locks,
-					ExitAddress:           r.Gate.ExitAddress,
-					PhysicalExitAddresses: r.Gate.PhysicalExitAddresses,
+					Locks:           r.Gate.Locks,
+					ExitAddress:     r.Gate.ExitAddress,
 				}
 				if o.suspended.Load() {
 					j = sandbox.CarrierJudgement{Open: false, Held: false, Locks: r.Gate.Locks}
@@ -1589,7 +1588,7 @@ func (o *Orchestrator) sanitizeWorkstationStatus(p *pod, raw sandbox.Workstation
 	}
 	clean.Browser = sandbox.BrowserState{
 		Ready: raw.Browser.Ready,
-		Error: sanitizeBrowserError(raw.Browser.Ready, raw.Browser.Error),
+		Error: sandbox.SanitizeBrowserError(raw.Browser.Ready, raw.Browser.Error),
 	}
 	if len(raw.Sessions) > 0 {
 		seen := map[string]bool{}
@@ -1628,26 +1627,6 @@ func (o *Orchestrator) sanitizeWorkstationStatus(p *pod, raw sandbox.Workstation
 		clean.MemoryLimit = limit
 	}
 	return clean
-}
-
-// sanitizeBrowserError maps an untrusted browser error string strictly to
-// fixed app-owned phrases.
-func sanitizeBrowserError(ready bool, raw string) string {
-	if ready {
-		return ""
-	}
-	switch {
-	case raw == "":
-		return ""
-	case raw == "it did not start":
-		return "it did not start"
-	case raw == "it exited" || strings.HasPrefix(raw, "it exited:"):
-		return "it exited"
-	case raw == "not accepting connections yet":
-		return "not accepting connections yet"
-	default:
-		return "not ready"
-	}
 }
 
 // sanitizeMCPCall validates and bounds an untrusted MCPCall report,

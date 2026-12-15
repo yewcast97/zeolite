@@ -22,7 +22,7 @@ import (
 func gateConfig() sandbox.GatekeeperConfig {
 	return sandbox.GatekeeperConfig{
 		Resolver:          "1.1.1.1",
-		AllowedInterfaces: []sandbox.AllowedInterface{{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}}},
+		AllowedInterfaces: []sandbox.AllowedInterface{{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7"}}},
 		ProbeURLs:         []string{"https://probe.example.com/ip"},
 	}
 }
@@ -405,8 +405,8 @@ func testGate() (*gate, *fakeLease, *time.Time) {
 
 // What a probe URL answers: the address expected at en0, and another.
 var (
-	matched    = probeAnswer{exit: "203.0.113.7", matches: true, latency: 80 * time.Millisecond}
-	mismatched = probeAnswer{exit: "198.51.100.9", latency: 90 * time.Millisecond}
+	matched    = probeAnswer{exit: "203.0.114.7", matches: true, latency: 80 * time.Millisecond}
+	mismatched = probeAnswer{exit: "198.51.101.9", latency: 90 * time.Millisecond}
 )
 
 func TestGate(t *testing.T) {
@@ -431,7 +431,7 @@ func TestGate(t *testing.T) {
 	if !held.held || held.leaseFor != sandbox.LeaseDuration-800*time.Millisecond {
 		t.Fatalf("open %v, leaseFor %v", held.held, held.leaseFor)
 	}
-	if tel := g.telemetry(); !tel.Open || tel.ExitAddress != "203.0.113.7" || tel.LockReason != "" || tel.ProbeLatency != matched.latency {
+	if tel := g.telemetry(); !tel.Open || tel.ExitAddress != "203.0.114.7" || tel.LockReason != "" || tel.ProbeLatency != matched.latency {
 		t.Errorf("telemetry %+v", tel)
 	}
 
@@ -547,7 +547,7 @@ func TestGateRenewsToTheLatestProbeAnswered(t *testing.T) {
 	second := *now
 	*now = now.Add(200 * time.Millisecond)
 
-	fastest := probeAnswer{exit: "203.0.113.7", matches: true, latency: 200 * time.Millisecond}
+	fastest := probeAnswer{exit: "203.0.114.7", matches: true, latency: 200 * time.Millisecond}
 	g.answered(second, 1, fastest)
 	if want := sandbox.LeaseDuration - 200*time.Millisecond; held.renewed != 1 || held.leaseFor != want {
 		t.Fatalf("the first answer renewed the lease %d times, for %v, want once for %v", held.renewed, held.leaseFor, want)
@@ -587,7 +587,7 @@ func TestGateLocksOnAnAddressThatIsNotExpected(t *testing.T) {
 	if held.held || held.ended != ended+1 || told != before+1 {
 		t.Fatalf("after a mismatch: lease held %v, ended %d times, told %d times", held.held, held.ended-ended, told-before)
 	}
-	if tel := g.telemetry(); tel.Open || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "198.51.100.9" {
+	if tel := g.telemetry(); tel.Open || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "198.51.101.9" {
 		t.Errorf("telemetry %+v", tel)
 	}
 
@@ -599,7 +599,7 @@ func TestGateLocksOnAnAddressThatIsNotExpected(t *testing.T) {
 	g.heartbeat(beat(true))
 	g.lapse()
 	g.answered(*now, 1, matched)
-	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "198.51.100.9" {
+	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "198.51.101.9" {
 		t.Fatalf("while a mismatch is believed: lease held %v, telemetry %+v", held.held, tel)
 	}
 	// A lease that is ended is not ended again.
@@ -625,7 +625,7 @@ func TestGateLocksOnAnAddressThatIsNotExpected(t *testing.T) {
 		t.Errorf("once the mismatch was over the gate says %q", got)
 	}
 	g.answered(*now, 1, matched)
-	if tel := g.telemetry(); !held.held || !tel.Open || tel.ExitAddress != "203.0.113.7" {
+	if tel := g.telemetry(); !held.held || !tel.Open || tel.ExitAddress != "203.0.114.7" {
 		t.Fatalf("once the mismatch was over: lease held %v, telemetry %+v", held.held, tel)
 	}
 
@@ -654,7 +654,7 @@ func TestGateLocksOnAnAddressThatIsNotExpected(t *testing.T) {
 	}
 	*now = now.Add(100 * time.Millisecond)
 	g.answered(earlier, 1, mismatched)
-	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "198.51.100.9" {
+	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "198.51.101.9" {
 		t.Fatalf("a mismatch to the round before, after this round's match: lease held %v, telemetry %+v", held.held, tel)
 	}
 	g.answered(later, 1, matched)
@@ -849,21 +849,21 @@ func proberOf(t *testing.T, a answers, change func(*sandbox.GatekeeperConfig)) *
 // The request itself is internal/probe's, and tested there. Here an
 // answer is judged.
 func TestProbe(t *testing.T) {
-	a := answers{probeURL: "203.0.113.7\n", timezoneURL: "Europe/Berlin\n"}
+	a := answers{probeURL: "203.0.114.7\n", timezoneURL: "Europe/Berlin\n"}
 	ctx := context.Background()
 	p := proberOf(t, a, nil)
 	ask := func() (probeAnswer, error) { return p.ask(ctx, p.urls[0], "en0") }
 
-	if got, err := ask(); err != nil || !got.matches || got.exit != "203.0.113.7" || got.latency <= 0 {
+	if got, err := ask(); err != nil || !got.matches || got.exit != "203.0.114.7" || got.latency <= 0 {
 		t.Fatalf("a probe answered with the expected address gave %+v, %v", got, err)
 	}
-	a[probeURL] = "198.51.100.9"
-	if got, err := ask(); err != nil || got.matches || got.exit != "198.51.100.9" {
+	a[probeURL] = "198.51.101.9"
+	if got, err := ask(); err != nil || got.matches || got.exit != "198.51.101.9" {
 		t.Errorf("a probe answered with another address gave %+v, %v", got, err)
 	}
 	// An address the sandbox cannot leave from is a mismatch like another.
-	a[probeURL] = "2001:db8::7"
-	if got, err := ask(); err != nil || got.matches || got.exit != "2001:db8::7" {
+	a[probeURL] = "2606:4700:4700::7"
+	if got, err := ask(); err != nil || got.matches || got.exit != "2606:4700:4700::7" {
 		t.Errorf("a probe answered with an IPv6 address gave %+v, %v", got, err)
 	}
 	// What is no address is no answer, and neither is no answer at all.
@@ -916,7 +916,7 @@ func TestProberRefusesAConfigItCannotJudge(t *testing.T) {
 			c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"192.168.1.7"}
 		},
 		"an exit address with a space": func(c *sandbox.GatekeeperConfig) {
-			c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"203.0.113.7 x"}
+			c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"203.0.114.7 x"}
 		},
 	} {
 		cfg := gateConfig()
@@ -1084,12 +1084,12 @@ func TestGateEndsTheLeaseWhenTheInterfaceInUseChanges(t *testing.T) {
 // What the probe may see is said for each Interface, and "any" only
 // where it is said.
 func TestTheProbeIsJudgedByTheInterfaceInUse(t *testing.T) {
-	a := answers{probeURL: "203.0.113.7"}
+	a := answers{probeURL: "203.0.114.7"}
 	ctx := context.Background()
 	p := proberOf(t, a, func(c *sandbox.GatekeeperConfig) {
 		c.AllowedInterfaces = []sandbox.AllowedInterface{
-			{Name: "utun4", ExpectedExitAddresses: []string{"198.51.100.9", "198.51.100.10"}},
-			{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}},
+			{Name: "utun4", ExpectedExitAddresses: []string{"198.51.101.9", "198.51.101.10"}},
+			{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7"}},
 			{Name: "en7", AnyExitAddress: true},
 			{Name: "utun9", AnyExitAddressButPhysical: true},
 			{Name: "en5", PhysicalExitAddress: true},
@@ -1101,7 +1101,7 @@ func TestTheProbeIsJudgedByTheInterfaceInUse(t *testing.T) {
 	if got := p.onlyPhysical(); len(got) != 1 || !got["en5"] {
 		t.Errorf("the Interfaces that expect this Mac's physical exit address are %v", got)
 	}
-	// The probe is answered 203.0.113.7: expected at en0, at en7 as anything
+	// The probe is answered 203.0.114.7: expected at en0, at en7 as anything
 	// is, and not at utun4.
 	for iface, want := range map[string]bool{
 		"en0":   true,
@@ -1115,22 +1115,22 @@ func TestTheProbeIsJudgedByTheInterfaceInUse(t *testing.T) {
 		"en9": false,
 		"":    false,
 	} {
-		if got, err := p.ask(ctx, p.urls[0], iface); err != nil || got.matches != want || got.exit != "203.0.113.7" {
+		if got, err := p.ask(ctx, p.urls[0], iface); err != nil || got.matches != want || got.exit != "203.0.114.7" {
 			t.Errorf("by %q the probe is judged %+v (%v), want it expected: %v", iface, got, err, want)
 		}
 	}
-	a[probeURL] = "198.51.100.10"
+	a[probeURL] = "198.51.101.10"
 	for iface, want := range map[string]bool{"utun4": true, "en7": true, "en0": false, "utun9": true} {
 		if got, err := p.ask(ctx, p.urls[0], iface); err != nil || got.matches != want {
-			t.Errorf("by %q an answer of 198.51.100.10 is judged %+v (%v), want it expected: %v", iface, got, err, want)
+			t.Errorf("by %q an answer of 198.51.101.10 is judged %+v (%v), want it expected: %v", iface, got, err, want)
 		}
 	}
 	// This Mac's physical exit addresses are read over IPv4: an answer of
 	// another family cannot be held against them. It is expected only
 	// where anything is.
-	a[probeURL] = "2001:db8::7"
+	a[probeURL] = "2606:4700:4700::7"
 	for iface, want := range map[string]bool{"en7": true, "utun9": false, "en5": false, "utun4": false} {
-		if got, err := p.ask(ctx, p.urls[0], iface); err != nil || got.matches != want || got.exit != "2001:db8::7" {
+		if got, err := p.ask(ctx, p.urls[0], iface); err != nil || got.matches != want || got.exit != "2606:4700:4700::7" {
 			t.Errorf("by %q an answer over IPv6 is judged %+v (%v), want it expected: %v", iface, got, err, want)
 		}
 	}
@@ -1167,8 +1167,8 @@ func tunnelBeat(physical ...string) sandbox.Heartbeat {
 // What a probe answers by the tunnel: the address the tunnel leaves
 // from, and this Mac's physical exit address.
 var (
-	byTunnel = probeAnswer{exit: "198.51.100.9", matches: true, latency: 300 * time.Millisecond}
-	direct   = probeAnswer{exit: "203.0.113.7", matches: true, latency: 40 * time.Millisecond}
+	byTunnel = probeAnswer{exit: "198.51.101.9", matches: true, latency: 300 * time.Millisecond}
+	direct   = probeAnswer{exit: "203.0.114.7", matches: true, latency: 40 * time.Millisecond}
 )
 
 // While the app does not say that it knows this Mac's physical
@@ -1198,11 +1198,11 @@ func TestGateIsLockedWhileThisMacsPhysicalExitAddressesAreNotKnown(t *testing.T)
 		t.Fatal("a heartbeat opened the gate")
 	}
 	g.answered(*now, 1, byTunnel)
-	if tel := g.telemetry(); !held.held || !tel.Open || tel.ExitAddress != "198.51.100.9" || !tel.PhysicalExitKnown || len(tel.PhysicalExitAddresses) != 0 {
+	if tel := g.telemetry(); !held.held || !tel.Open || tel.ExitAddress != "198.51.101.9" || !tel.PhysicalExitKnown || len(tel.PhysicalExitAddresses) != 0 {
 		t.Fatalf("once they were known: lease held %v, telemetry %+v", held.held, tel)
 	}
-	g.heartbeat(tunnelBeat("203.0.113.7", "203.0.113.8"))
-	if tel := g.telemetry(); !tel.Open || strings.Join(tel.PhysicalExitAddresses, " ") != "203.0.113.7 203.0.113.8" {
+	g.heartbeat(tunnelBeat("203.0.114.7", "203.0.114.8"))
+	if tel := g.telemetry(); !tel.Open || strings.Join(tel.PhysicalExitAddresses, " ") != "203.0.114.7 203.0.114.8" {
 		t.Fatalf("with two physical exit addresses the gate says %+v", tel)
 	}
 
@@ -1222,7 +1222,7 @@ func TestGateIsLockedWhileThisMacsPhysicalExitAddressesAreNotKnown(t *testing.T)
 
 	// Addresses that are said to be known but cannot be read are not
 	// known: none of them is taken.
-	for _, unreadable := range [][]string{{"203.0.113.7", "not an address"}, {"192.168.1.20"}, {"2001:db8::7"}, {""}} {
+	for _, unreadable := range [][]string{{"203.0.114.7", "not an address"}, {"192.168.1.20"}, {"2606:4700:4700::7"}, {""}} {
 		g.heartbeat(tunnelBeat())
 		g.answered(*now, 1, byTunnel)
 		if !held.held {
@@ -1239,7 +1239,7 @@ func TestGateIsLockedWhileThisMacsPhysicalExitAddressesAreNotKnown(t *testing.T)
 // any, is not judged by this Mac's physical exit address: a heartbeat
 // that says nothing of them leaves its gate as it is.
 func TestGateWithoutTheExpectationIgnoresThisMacsPhysicalExitAddresses(t *testing.T) {
-	g, held, now := tunnelGate() // en0 expects 203.0.113.7
+	g, held, now := tunnelGate() // en0 expects 203.0.114.7
 	g.heartbeat(beat(true))
 	g.answered(*now, 1, matched)
 	if !held.held {
@@ -1253,7 +1253,7 @@ func TestGateWithoutTheExpectationIgnoresThisMacsPhysicalExitAddresses(t *testin
 	// Nor is the address it expects refused for being this Mac's
 	// physical exit address.
 	physical := beat(true)
-	physical.PhysicalExitAddresses, physical.PhysicalExitKnown = []string{"203.0.113.7"}, true
+	physical.PhysicalExitAddresses, physical.PhysicalExitKnown = []string{"203.0.114.7"}, true
 	g.heartbeat(physical)
 	g.answered(*now, 1, matched)
 	if tel := g.telemetry(); !held.held || !tel.Open {
@@ -1279,7 +1279,7 @@ func TestGateWithoutTheExpectationIgnoresThisMacsPhysicalExitAddresses(t *testin
 // that is not expected, believed for a lease like any other.
 func TestGateLocksOnThisMacsPhysicalExitAddress(t *testing.T) {
 	g, held, now := tunnelGate()
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	g.answered(*now, 1, byTunnel)
 	if !held.held {
 		t.Fatal("the tunnel's address did not open the gate")
@@ -1288,20 +1288,20 @@ func TestGateLocksOnThisMacsPhysicalExitAddress(t *testing.T) {
 	sent := *now
 	*now = now.Add(100 * time.Millisecond)
 	g.answered(sent, 1, direct)
-	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.113.7" {
+	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.114.7" {
 		t.Fatalf("answered with this Mac's physical exit address: lease held %v, telemetry %+v", held.held, tel)
 	}
 	// Another answer of the same round, and the next round's, open
 	// nothing while it is believed.
 	g.answered(sent, 1, byTunnel)
 	*now = now.Add(2 * time.Second)
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	g.answered(*now, 1, byTunnel)
-	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.113.7" {
+	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.114.7" {
 		t.Fatalf("while it was believed: lease held %v, telemetry %+v", held.held, tel)
 	}
 	*now = sent.Add(sandbox.LeaseDuration)
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	g.answered(*now, 1, byTunnel)
 	if !held.held {
 		t.Fatal("the gate stayed locked once the answer was no longer believed")
@@ -1309,8 +1309,8 @@ func TestGateLocksOnThisMacsPhysicalExitAddress(t *testing.T) {
 
 	// An answer over IPv6 is one the prober does not take for expected
 	// there: a mismatch as any.
-	g.answered(*now, 1, probeAnswer{exit: "2001:db8::7"})
-	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "2001:db8::7" {
+	g.answered(*now, 1, probeAnswer{exit: "2606:4700:4700::7"})
+	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "2606:4700:4700::7" {
 		t.Fatalf("answered over IPv6: lease held %v, telemetry %+v", held.held, tel)
 	}
 }
@@ -1325,7 +1325,7 @@ func TestGateLocksWhenTheAddressItIsOpenOnBecomesPhysical(t *testing.T) {
 		g, held, now := tunnelGate()
 		told := 0
 		g.changed = func() { told++ }
-		g.heartbeat(tunnelBeat("203.0.113.200"))
+		g.heartbeat(tunnelBeat("203.0.114.200"))
 
 		// A round: the tunnel's address first, or this Mac's physical
 		// exit address as its second answer, which renews nothing and
@@ -1346,9 +1346,9 @@ func TestGateLocksWhenTheAddressItIsOpenOnBecomesPhysical(t *testing.T) {
 		// The Host Watchdog has read this Mac's physical exit address.
 		*now = now.Add(200 * time.Millisecond)
 		ended, before := held.ended, told
-		g.heartbeat(tunnelBeat("203.0.113.7"))
+		g.heartbeat(tunnelBeat("203.0.114.7"))
 		tel := g.telemetry()
-		if held.held || held.ended != ended+1 || told != before+1 || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.113.7" {
+		if held.held || held.ended != ended+1 || told != before+1 || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.114.7" {
 			t.Fatalf("second answer %v: once the address was this Mac's physical exit address: lease held %v, ended %d times, told %d times, telemetry %+v", second, held.held, held.ended-ended, told-before, tel)
 		}
 		// The answers on their way: this Mac's physical exit
@@ -1362,13 +1362,13 @@ func TestGateLocksWhenTheAddressItIsOpenOnBecomesPhysical(t *testing.T) {
 		// It is believed for a lease from when the later of the probes so
 		// answered was sent, and then the tunnel's address opens the gate.
 		*now = inFlight.Add(sandbox.LeaseDuration - time.Millisecond)
-		g.heartbeat(tunnelBeat("203.0.113.7"))
+		g.heartbeat(tunnelBeat("203.0.114.7"))
 		g.answered(*now, 1, byTunnel)
 		if held.held {
 			t.Fatalf("second answer %v: the gate opened while the address was believed", second)
 		}
 		*now = inFlight.Add(sandbox.LeaseDuration)
-		g.heartbeat(tunnelBeat("203.0.113.7"))
+		g.heartbeat(tunnelBeat("203.0.114.7"))
 		g.answered(*now, 1, byTunnel)
 		if !held.held {
 			t.Fatalf("second answer %v: the gate stayed locked once it was no longer believed", second)
@@ -1383,13 +1383,13 @@ func TestGateLocksWhenTheAddressItIsOpenOnBecomesPhysical(t *testing.T) {
 	*now = now.Add(sandbox.LeaseDuration)
 	g.heartbeat(tunnelBeat())
 	g.answered(*now, 1, byTunnel)
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	if tel := g.telemetry(); !held.held || !tel.Open {
 		t.Fatalf("an answer older than a lease locked the gate: %+v", tel)
 	}
 	g.heartbeat(tunnelBeat())
 	g.answered(*now, 1, direct)
-	change := sandbox.Heartbeat{HostConditionsMet: true, Interface: "utun10", InterfaceChange: 2, PhysicalExitAddresses: []string{"203.0.113.7"}, PhysicalExitKnown: true}
+	change := sandbox.Heartbeat{HostConditionsMet: true, Interface: "utun10", InterfaceChange: 2, PhysicalExitAddresses: []string{"203.0.114.7"}, PhysicalExitKnown: true}
 	g.butPhysical["utun10"] = true
 	g.heartbeat(change)
 	if tel := g.telemetry(); tel.LockReason != sandbox.LockProbeUnanswered || tel.ExitAddress != "" {
@@ -1405,7 +1405,7 @@ func TestTheOrderOfTheReasonsWithThisMacsPhysicalExitAddresses(t *testing.T) {
 	unknown := sandbox.Heartbeat{HostConditionsMet: true, Interface: tunnel, InterfaceChange: 1}
 
 	// A mismatch and unknown: unknown is said.
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	g.answered(*now, 1, direct)
 	if got := g.telemetry().LockReason; got != sandbox.LockExitAddressMismatch {
 		t.Fatalf("answered with this Mac's physical exit address the gate says %q", got)
@@ -1415,7 +1415,7 @@ func TestTheOrderOfTheReasonsWithThisMacsPhysicalExitAddresses(t *testing.T) {
 		t.Errorf("with a mismatch believed and the physical exit addresses unknown the gate says %q", got)
 	}
 	// Known again, the mismatch is what stands, at that heartbeat.
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	if got := g.telemetry().LockReason; got != sandbox.LockExitAddressMismatch {
 		t.Errorf("known again, with the mismatch still believed, the gate says %q", got)
 	}
@@ -1444,16 +1444,16 @@ func TestTheOrderOfTheReasonsWithThisMacsPhysicalExitAddresses(t *testing.T) {
 	// exit addresses that came with it, which are those beside the new
 	// one.
 	g, held, now := tunnelGate()
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	g.answered(*now, 1, byTunnel)
 	held.failEnd = errors.New("nft: busy")
-	g.heartbeat(sandbox.Heartbeat{HostConditionsMet: true, Interface: "en0", InterfaceChange: 2, PhysicalExitAddresses: []string{"198.51.100.9"}, PhysicalExitKnown: true})
-	if tel := g.telemetry(); tel.Open || tel.Interface != tunnel || strings.Join(tel.PhysicalExitAddresses, " ") != "203.0.113.7" {
+	g.heartbeat(sandbox.Heartbeat{HostConditionsMet: true, Interface: "en0", InterfaceChange: 2, PhysicalExitAddresses: []string{"198.51.101.9"}, PhysicalExitKnown: true})
+	if tel := g.telemetry(); tel.Open || tel.Interface != tunnel || strings.Join(tel.PhysicalExitAddresses, " ") != "203.0.114.7" {
 		t.Fatalf("a change that waits for its lease to end: %+v", tel)
 	}
 	held.failEnd = nil
-	g.heartbeat(sandbox.Heartbeat{HostConditionsMet: true, Interface: "en0", InterfaceChange: 2, PhysicalExitAddresses: []string{"198.51.100.9"}, PhysicalExitKnown: true})
-	if tel := g.telemetry(); tel.Interface != "en0" || strings.Join(tel.PhysicalExitAddresses, " ") != "198.51.100.9" {
+	g.heartbeat(sandbox.Heartbeat{HostConditionsMet: true, Interface: "en0", InterfaceChange: 2, PhysicalExitAddresses: []string{"198.51.101.9"}, PhysicalExitKnown: true})
+	if tel := g.telemetry(); tel.Interface != "en0" || strings.Join(tel.PhysicalExitAddresses, " ") != "198.51.101.9" {
 		t.Fatalf("once the lease was ended: %+v", tel)
 	}
 }
@@ -1484,12 +1484,12 @@ func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
 
 	// Known: the answer with this Mac's physical exit
 	// address opens the gate.
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	if held.held {
 		t.Fatal("a heartbeat opened the gate")
 	}
 	g.answered(*now, 1, direct)
-	if tel := g.telemetry(); !held.held || !tel.Open || tel.ExitAddress != "203.0.113.7" || strings.Join(tel.PhysicalExitAddresses, " ") != "203.0.113.7" {
+	if tel := g.telemetry(); !held.held || !tel.Open || tel.ExitAddress != "203.0.114.7" || strings.Join(tel.PhysicalExitAddresses, " ") != "203.0.114.7" {
 		t.Fatalf("an answer with this Mac's physical exit address: lease held %v, telemetry %+v", held.held, tel)
 	}
 
@@ -1497,7 +1497,7 @@ func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
 	// at once, for an address that is not expected, which is shown.
 	*now = now.Add(time.Second)
 	g.answered(*now, 1, byTunnel)
-	if tel := g.telemetry(); held.held || tel.Open || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "198.51.100.9" {
+	if tel := g.telemetry(); held.held || tel.Open || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "198.51.101.9" {
 		t.Fatalf("an answer with another address: lease held %v, telemetry %+v", held.held, tel)
 	}
 	// And no answer with this Mac's physical exit address opens it
@@ -1507,7 +1507,7 @@ func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
 		t.Fatal("an answer opened the gate while another said the sandbox exits elsewhere")
 	}
 	*now = now.Add(sandbox.LeaseDuration)
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	g.answered(*now, 1, direct)
 	if tel := g.telemetry(); !held.held || !tel.Open {
 		t.Fatalf("once the other answer was no longer believed: lease held %v, telemetry %+v", held.held, tel)
@@ -1517,7 +1517,7 @@ func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
 	// Nothing the probe sees is this Mac's physical exit address.
 	*now = now.Add(time.Second)
 	g.heartbeat(tunnelBeat())
-	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.113.7" {
+	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.114.7" {
 		t.Fatalf("with no physical exit address: lease held %v, telemetry %+v", held.held, tel)
 	}
 }
@@ -1529,7 +1529,7 @@ func TestGateExpectsThisMacsPhysicalExitAddress(t *testing.T) {
 // way does not open it.
 func TestGateLocksWhenTheAddressItIsOpenOnIsNoLongerPhysical(t *testing.T) {
 	g, held, now := physicalGate()
-	g.heartbeat(tunnelBeat("203.0.113.7"))
+	g.heartbeat(tunnelBeat("203.0.114.7"))
 	sent := *now
 	g.answered(sent, 1, direct)
 	if !held.held {
@@ -1537,8 +1537,8 @@ func TestGateLocksWhenTheAddressItIsOpenOnIsNoLongerPhysical(t *testing.T) {
 	}
 	*now = now.Add(2 * time.Second)
 	ended := held.ended
-	g.heartbeat(tunnelBeat("203.0.113.99"))
-	if tel := g.telemetry(); held.held || held.ended != ended+1 || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.113.7" {
+	g.heartbeat(tunnelBeat("203.0.114.99"))
+	if tel := g.telemetry(); held.held || held.ended != ended+1 || tel.LockReason != sandbox.LockExitAddressMismatch || tel.ExitAddress != "203.0.114.7" {
 		t.Fatalf("once the address was not this Mac's physical exit address: lease held %v, ended %d times, telemetry %+v", held.held, held.ended-ended, tel)
 	}
 	// A second answer to the same Round, with the same address.
@@ -1550,9 +1550,9 @@ func TestGateLocksWhenTheAddressItIsOpenOnIsNoLongerPhysical(t *testing.T) {
 	// address: open again, once the earlier answer is no longer
 	// believed.
 	*now = sent.Add(sandbox.LeaseDuration)
-	g.heartbeat(tunnelBeat("203.0.113.99"))
-	g.answered(*now, 1, probeAnswer{exit: "203.0.113.99", matches: true})
-	if tel := g.telemetry(); !held.held || !tel.Open || tel.ExitAddress != "203.0.113.99" {
+	g.heartbeat(tunnelBeat("203.0.114.99"))
+	g.answered(*now, 1, probeAnswer{exit: "203.0.114.99", matches: true})
+	if tel := g.telemetry(); !held.held || !tel.Open || tel.ExitAddress != "203.0.114.99" {
 		t.Fatalf("at this Mac's new physical exit address: lease held %v, telemetry %+v", held.held, tel)
 	}
 
@@ -1565,8 +1565,8 @@ func TestGateLocksWhenTheAddressItIsOpenOnIsNoLongerPhysical(t *testing.T) {
 	if tel := g.telemetry(); held.held || tel.LockReason != sandbox.LockPhysicalExitUnknown {
 		t.Fatalf("once they were unknown: lease held %v, telemetry %+v", held.held, tel)
 	}
-	g.heartbeat(tunnelBeat("203.0.113.99"))
-	g.answered(*now, 1, probeAnswer{exit: "203.0.113.99", matches: true})
+	g.heartbeat(tunnelBeat("203.0.114.99"))
+	g.answered(*now, 1, probeAnswer{exit: "203.0.114.99", matches: true})
 	if !held.held {
 		t.Fatal("known again, an answer with this Mac's physical exit address did not open the gate")
 	}
@@ -1579,7 +1579,7 @@ func standInConfig() sandbox.GatekeeperConfig {
 	cfg := gateConfig()
 	cfg.AllowedInterfaces = []sandbox.AllowedInterface{
 		{Name: "utun4", AnyExitAddress: true, StandInAddresses: true},
-		{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}},
+		{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7"}},
 	}
 	return cfg
 }
@@ -1746,7 +1746,7 @@ func TestGateReachesStandInAddressesOnlyByTheInterfaceThatAnswersWithThem(t *tes
 // stand-in addresses says that it reaches them, and so does the
 // timezone's; one sent by another Interface does not.
 func TestAProbeReachesStandInAddressesOnlyByTheInterfaceThatAnswersWithThem(t *testing.T) {
-	a := answers{probeURL: "203.0.113.7\n", timezoneURL: "Europe/Berlin\n", reachedStandIns: ""}
+	a := answers{probeURL: "203.0.114.7\n", timezoneURL: "Europe/Berlin\n", reachedStandIns: ""}
 	cfg := standInConfig()
 	p, err := newProber(cfg, a)
 	if err != nil {
@@ -1775,7 +1775,7 @@ func TestTimezoneIsReadOnlyWhileTheGateIsOpenOnThatInterface(t *testing.T) {
 	if mayAskTimezone(sandbox.GateTelemetry{
 		Open:            false,
 		LockReason:      sandbox.LockExitAddressMismatch,
-		ExitAddress:     "198.51.100.9",
+		ExitAddress:     "198.51.101.9",
 		Interface:       "utun4",
 		InterfaceChange: 1,
 	}, "utun4", 1) {
@@ -1786,7 +1786,7 @@ func TestTimezoneIsReadOnlyWhileTheGateIsOpenOnThatInterface(t *testing.T) {
 	tel := sandbox.GateTelemetry{
 		Open:            false,
 		LockReason:      sandbox.LockExitAddressMismatch,
-		ExitAddress:     "198.51.100.9",
+		ExitAddress:     "198.51.101.9",
 		Interface:       "utun4",
 		InterfaceChange: 1,
 	}
@@ -2033,9 +2033,9 @@ func TestGateRequiresQuorumOfProbeURLs(t *testing.T) {
 	g.quorum = 2 // 3 probe URLs -> majority is 2
 	g.heartbeat(beat(true))
 
-	a1 := probeAnswer{url: "https://one.example.com/ip", exit: "203.0.113.7", matches: true, latency: 50 * time.Millisecond}
-	a2 := probeAnswer{url: "https://two.example.com/ip", exit: "203.0.113.7", matches: true, latency: 60 * time.Millisecond}
-	bad := probeAnswer{url: "https://two.example.com/ip", exit: "198.51.100.9", matches: false, latency: 70 * time.Millisecond}
+	a1 := probeAnswer{url: "https://one.example.com/ip", exit: "203.0.114.7", matches: true, latency: 50 * time.Millisecond}
+	a2 := probeAnswer{url: "https://two.example.com/ip", exit: "203.0.114.7", matches: true, latency: 60 * time.Millisecond}
+	bad := probeAnswer{url: "https://two.example.com/ip", exit: "198.51.101.9", matches: false, latency: 70 * time.Millisecond}
 
 	// First URL alone does not open the gate.
 	g.answered(*now, 1, a1)
@@ -2125,9 +2125,9 @@ func TestGateQuorumRecoversAcrossStaggeredLapseSlots(t *testing.T) {
 	g.quorum = 2
 	g.heartbeat(beat(true))
 
-	a1 := probeAnswer{url: "https://one.example.com/ip", exit: "203.0.113.7", matches: true, latency: 50 * time.Millisecond}
-	a2 := probeAnswer{url: "https://two.example.com/ip", exit: "203.0.113.7", matches: true, latency: 60 * time.Millisecond}
-	bad := probeAnswer{url: "https://two.example.com/ip", exit: "198.51.100.9", matches: false, latency: 70 * time.Millisecond}
+	a1 := probeAnswer{url: "https://one.example.com/ip", exit: "203.0.114.7", matches: true, latency: 50 * time.Millisecond}
+	a2 := probeAnswer{url: "https://two.example.com/ip", exit: "203.0.114.7", matches: true, latency: 60 * time.Millisecond}
+	bad := probeAnswer{url: "https://two.example.com/ip", exit: "198.51.101.9", matches: false, latency: 70 * time.Millisecond}
 
 	// Startup: URL 1 answers, a 333ms slot tick calls lapse(), then URL 2 answers.
 	g.lapse()
@@ -2215,8 +2215,8 @@ func TestGateQuorumUsesLatestFreshVoteTimestamp(t *testing.T) {
 	g.quorum = 2
 	g.heartbeat(beat(true))
 
-	fast := probeAnswer{url: "https://fast.example.com/ip", exit: "203.0.113.7", matches: true, latency: 50 * time.Millisecond}
-	slow := probeAnswer{url: "https://slow.example.com/ip", exit: "203.0.113.7", matches: true, latency: 4800 * time.Millisecond}
+	fast := probeAnswer{url: "https://fast.example.com/ip", exit: "203.0.114.7", matches: true, latency: 50 * time.Millisecond}
+	slow := probeAnswer{url: "https://slow.example.com/ip", exit: "203.0.114.7", matches: true, latency: 4800 * time.Millisecond}
 
 	t0 := *now
 	// Fast URL sent at t=4.0s answers at t=4.05s (single vote: still locked).

@@ -109,14 +109,15 @@ func ownAddresses(seen []seenInterface) map[netip.Addr]bool {
 }
 
 // onLinkSubnets are the directly-attached IPv4 LAN subnets of this Mac's
-// up non-loopback, non-point-to-point interfaces.
-func onLinkSubnets(seen []seenInterface) []netip.Prefix {
-	var out []netip.Prefix
+// up non-loopback, non-point-to-point interfaces, scoped by interface name
+// so an Interface not in use never creates a destination oracle.
+func onLinkSubnets(seen []seenInterface) map[string][]netip.Prefix {
+	out := map[string][]netip.Prefix{}
 	for _, s := range seen {
-		if !s.Up {
+		if !s.Up || len(s.Subnets) == 0 {
 			continue
 		}
-		out = append(out, s.Subnets...)
+		out[s.Name] = append(out[s.Name], s.Subnets...)
 	}
 	return out
 }

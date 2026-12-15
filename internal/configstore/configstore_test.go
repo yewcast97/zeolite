@@ -21,7 +21,7 @@ func TestSaveAndLoad(t *testing.T) {
 
 	a := sandbox.NewConfig("a1", "Research")
 	a.AllowedInterfaces = []sandbox.AllowedInterface{
-		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.113.7"}},
+		{Name: "utun4", ExpectedExitAddresses: []string{"203.0.114.7"}},
 		{Name: "en0", AnyExitAddress: true},
 	}
 	a.Gate = sandbox.GateConfig{

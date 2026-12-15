@@ -59,20 +59,48 @@ type SharedFolderRoot struct {
 	Path string
 	// MarkerName is the marker's file name and MarkerToken its content.
 	MarkerName, MarkerToken string
+	// OtherRootPath, when set and different from Path, is the default
+	// Shared Folders' root belonging to another instance sharing this VM
+	// (when this instance runs with a custom ZEOLITE_DATA_DIR). A virtiofs
+	// mount at OtherRootPath is omitted from exposed only when it holds a
+	// valid marker file of MarkerName; it is never reported as this
+	// instance's mounted root.
+	OtherRootPath string
+}
+
+// validMarkerToken reports whether tok has the shape written by
+// crypto/rand.Text for a Shared Folders' root marker: 26 base32
+// characters (A-Z, 2-7).
+func validMarkerToken(tok string) bool {
+	if len(tok) != 26 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7')) {
+			return false
+		}
+	}
+	return true
 }
 
 // sortMounts tells the mounts that expose the Mac from the one that may
-// be the Shared Folders' root: a mount at the root's path, by virtiofs.
-// Whether it is that folder is for its marker to say.
-func sortMounts(mounts []macMount, rootPath string) (exposed []string, candidate bool) {
+// be the Shared Folders' root (and, when set and distinct, another
+// instance's default root): each must be mounted by virtiofs. Whether
+// either is a real Shared Folders' root is for its marker to say.
+func sortMounts(mounts []macMount, rootPath, otherRootPath string) (exposed []string, candidate, otherCandidate bool) {
 	for _, m := range mounts {
 		if m.point == rootPath && m.fstype == sharedFolderMountType {
 			candidate = true
 			continue
 		}
+		if otherRootPath != "" && otherRootPath != rootPath && m.point == otherRootPath && m.fstype == sharedFolderMountType {
+			otherCandidate = true
+			continue
+		}
 		exposed = append(exposed, m.point)
 	}
-	return exposed, candidate
+	return exposed, candidate, otherCandidate
 }
 
 // ExposedMacFolders reports what the VM the Docker daemon runs in sees
@@ -80,7 +108,9 @@ func sortMounts(mounts []macMount, rootPath string) (exposed []string, candidate
 // which anything that got out of a sandbox into the VM could read, and
 // whether it mounts that root at all. The VM is meant to mount the root
 // or nothing. A mount at the root's path that does not hold the marker
-// is some other folder, and is exposed.
+// is some other folder, and is exposed. When OtherRootPath names the
+// default root for another instance sharing this VM, a virtiofs mount
+// there is accepted as non-exposed only if it holds a valid marker file.
 func (o *Orchestrator) ExposedMacFolders(ctx context.Context, root SharedFolderRoot) (exposed []string, rootMounted bool, err error) {
 	// The VM's mount table is that of its first process.
 	table, err := o.runOnce(ctx, []string{"cat", "/vm-mounts"}, mount.Mount{Type: mount.TypeBind, Source: "/proc/1/mounts", Target: "/vm-mounts", ReadOnly: true})
@@ -90,15 +120,23 @@ func (o *Orchestrator) ExposedMacFolders(ctx context.Context, root SharedFolderR
 	if !strings.Contains(table, " / ") {
 		return nil, false, fmt.Errorf("reading the VM's mount table: unexpected content %q", firstLine(table))
 	}
-	exposed, candidate := sortMounts(macMounts(table), root.Path)
-	if !candidate {
-		return exposed, false, nil
+	exposed, candidate, otherCandidate := sortMounts(macMounts(table), root.Path, root.OtherRootPath)
+	if candidate {
+		marker, err := o.runOnce(ctx, []string{"cat", "/shared-folder-root/" + root.MarkerName}, mount.Mount{Type: mount.TypeBind, Source: root.Path, Target: "/shared-folder-root", ReadOnly: true})
+		if err == nil && root.MarkerToken != "" && strings.TrimSpace(marker) == root.MarkerToken {
+			rootMounted = true
+		} else {
+			exposed = append(exposed, root.Path)
+		}
 	}
-	marker, err := o.runOnce(ctx, []string{"cat", "/shared-folder-root/" + root.MarkerName}, mount.Mount{Type: mount.TypeBind, Source: root.Path, Target: "/shared-folder-root", ReadOnly: true})
-	if err == nil && root.MarkerToken != "" && strings.TrimSpace(marker) == root.MarkerToken {
-		return exposed, true, nil
+	if otherCandidate {
+		marker, err := o.runOnce(ctx, []string{"cat", "/shared-folder-root/" + root.MarkerName}, mount.Mount{Type: mount.TypeBind, Source: root.OtherRootPath, Target: "/shared-folder-root", ReadOnly: true})
+		if err != nil || root.MarkerName == "" || !validMarkerToken(strings.TrimSpace(marker)) {
+			exposed = append(exposed, root.OtherRootPath)
+		}
 	}
-	return append(exposed, root.Path), false, nil
+	sort.Strings(exposed)
+	return exposed, rootMounted, nil
 }
 
 func firstLine(s string) string {

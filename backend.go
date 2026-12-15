@@ -131,24 +131,6 @@ func (b *backend) howToStartColima() string {
 	return "colima start --profile zeolite --cpu 4 --memory 8 --disk 40 --vm-type vz --activate=false --mount " + b.folders.Root() + ":w"
 }
 
-// withoutUsersRoot takes the user's own Shared Folders' root out of what
-// the VM exposes, for an app whose root is another: one run with a data
-// directory of its own, as a test's is. That mount is for the user's app
-// to judge, by a marker this one never wrote; this one neither uses it
-// nor calls it exposed.
-func withoutUsersRoot(exposed []string, root string) []string {
-	if root == sharedfolder.DefaultRoot {
-		return exposed
-	}
-	var others []string
-	for _, folder := range exposed {
-		if folder != sharedfolder.DefaultRoot {
-			others = append(others, folder)
-		}
-	}
-	return others
-}
-
 func newBackend(dir, sharedFolderRoot, hostToolRoot, instance string, tell func(sandbox.Update)) *backend {
 	folders := sharedfolder.New(sharedFolderRoot)
 	hostTools, noHostTools := hosttool.Install(hostToolRoot)
@@ -260,7 +242,12 @@ func (b *backend) prepareVM(ctx context.Context, forceReload bool) (vmOrchestrat
 	// A root that could not be prepared has no marker, and no mount is
 	// taken for it.
 	marker, prepareErr := b.folders.Prepare()
-	root := orchestrator.SharedFolderRoot{Path: b.folders.Root(), MarkerName: sharedfolder.MarkerName, MarkerToken: marker}
+	root := orchestrator.SharedFolderRoot{
+		Path:          b.folders.Root(),
+		MarkerName:    sharedfolder.MarkerName,
+		MarkerToken:   marker,
+		OtherRootPath: sharedfolder.DefaultRoot,
+	}
 	var orphans error
 	if orphansPending {
 		orphans = orch.RemoveOrphans(ctx)
@@ -288,7 +275,6 @@ func (b *backend) prepareVM(ctx context.Context, forceReload bool) (vmOrchestrat
 			problem = "Could not check what the VM sees of this Mac's files: " + err.Error()
 			noSharedFolder = "Could not check the VM's Shared Folders mount."
 		} else {
-			exposed = withoutUsersRoot(exposed, b.folders.Root())
 			if len(exposed) > 0 {
 				problem = "The VM that runs sandboxes mounts " + strings.Join(exposed, ", ") + " of this Mac: anything that escaped a sandbox could read it. Recreate the Colima profile: " + b.howToStartColima()
 			} else {
@@ -802,13 +788,20 @@ func (b *backend) OpenTerminalSession(sandboxID, fromSessionID string) (dashboar
 	return &backendTerminalConn{TerminalSession: sess}, nil
 }
 
-func (b *backend) OpenBrowser(sandboxID string) (dashboard.BrowserConn, error) {
+func (b *backend) browserDial(sandboxID string) (viewport.Dial, error) {
 	orch, err := b.orchestrator()
 	if err != nil {
 		return nil, err
 	}
-	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+	return func(ctx context.Context) (io.ReadWriteCloser, error) {
 		return orch.DialWorkstation(ctx, sandboxID, sandbox.BrowserPort)
+	}, nil
+}
+
+func (b *backend) OpenBrowser(sandboxID string) (dashboard.BrowserConn, error) {
+	dial, err := b.browserDial(sandboxID)
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -820,12 +813,9 @@ func (b *backend) OpenBrowser(sandboxID string) (dashboard.BrowserConn, error) {
 }
 
 func (b *backend) OpenViewport(sandboxID, tab string) (dashboard.ViewportStream, error) {
-	orch, err := b.orchestrator()
+	dial, err := b.browserDial(sandboxID)
 	if err != nil {
 		return nil, err
-	}
-	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
-		return orch.DialWorkstation(ctx, sandboxID, sandbox.BrowserPort)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

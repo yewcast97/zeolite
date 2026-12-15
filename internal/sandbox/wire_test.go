@@ -41,11 +41,11 @@ func TestAnAllowedInterfaceExpectsOneOfThree(t *testing.T) {
 		want int
 	}{
 		{AllowedInterface{Name: "en0"}, 0},
-		{AllowedInterface{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7", "203.0.113.8"}}, 1},
+		{AllowedInterface{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7", "203.0.114.8"}}, 1},
 		{AllowedInterface{Name: "en0", AnyExitAddress: true}, 1},
 		{AllowedInterface{Name: "en0", AnyExitAddressButPhysical: true}, 1},
 		{AllowedInterface{Name: "en0", AnyExitAddress: true, AnyExitAddressButPhysical: true}, 2},
-		{AllowedInterface{Name: "en0", ExpectedExitAddresses: []string{"203.0.113.7"}, AnyExitAddress: true, AnyExitAddressButPhysical: true}, 3},
+		{AllowedInterface{Name: "en0", ExpectedExitAddresses: []string{"203.0.114.7"}, AnyExitAddress: true, AnyExitAddressButPhysical: true}, 3},
 	} {
 		if got := tt.ifc.Expectations(); got != tt.want {
 			t.Errorf("%+v expects %d of the three, want %d", tt.ifc, got, tt.want)

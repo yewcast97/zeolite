@@ -83,10 +83,8 @@ type Control = func(network, address string, c syscall.RawConn) error
 // its change count advances, what was kept is dropped and any background
 // lookup in flight is canceled and its result discarded.
 type dialer struct {
-	// lookup returns the IPv4 addresses of a name. Tests may set lookup
-	// alone; production code also sets lookupTTL to honor record TTLs.
-	lookup    func(ctx context.Context, name string) ([]netip.Addr, error)
-	lookupTTL func(ctx context.Context, name string) ([]netip.Addr, time.Duration, error)
+	// lookup returns the IPv4 addresses of a name and their DNS record TTL.
+	lookup func(ctx context.Context, name string) ([]netip.Addr, time.Duration, error)
 	// connect opens a TCP connection.
 	connect func(ctx context.Context, to netip.AddrPort) (net.Conn, error)
 	now     func() time.Time
@@ -168,11 +166,8 @@ func newDialer(resolver netip.Addr, control Control) *dialer {
 		return d.DialContext(ctx, network, resolverAddr)
 	}
 	return &dialer{
-		lookup: func(ctx context.Context, name string) ([]netip.Addr, error) {
+		lookup: func(ctx context.Context, name string) ([]netip.Addr, time.Duration, error) {
 			return lookupIPv4(ctx, name, dialResolver)
-		},
-		lookupTTL: func(ctx context.Context, name string) ([]netip.Addr, time.Duration, error) {
-			return lookupIPv4TTL(ctx, name, dialResolver)
 		},
 		connect: func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
 			d := net.Dialer{Control: control, Timeout: HoldTimeout}
@@ -180,14 +175,6 @@ func newDialer(resolver netip.Addr, control Control) *dialer {
 		},
 		now: time.Now,
 	}
-}
-
-func (d *dialer) lookupWithTTL(ctx context.Context, name string) ([]netip.Addr, time.Duration, error) {
-	if d.lookupTTL != nil {
-		return d.lookupTTL(ctx, name)
-	}
-	addrs, err := d.lookup(ctx, name)
-	return addrs, lookupEvery, err
 }
 
 var errWrongDNSReply = errors.New("unexpected DNS reply")
@@ -205,13 +192,9 @@ func (e dnsRCodeError) Error() string {
 
 // lookupIPv4 queries the configured resolver directly for IPv4 (A)
 // records of name using dnsmessage over dialResolver, never consulting
-// /etc/hosts or the system resolver.
-func lookupIPv4(ctx context.Context, name string, dialResolver func(ctx context.Context, network string) (net.Conn, error)) ([]netip.Addr, error) {
-	addrs, _, err := lookupIPv4TTL(ctx, name, dialResolver)
-	return addrs, err
-}
-
-func lookupIPv4TTL(ctx context.Context, name string, dialResolver func(ctx context.Context, network string) (net.Conn, error)) ([]netip.Addr, time.Duration, error) {
+// /etc/hosts or the system resolver, returning the addresses and their
+// minimum clamped TTL.
+func lookupIPv4(ctx context.Context, name string, dialResolver func(ctx context.Context, network string) (net.Conn, error)) ([]netip.Addr, time.Duration, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -496,7 +479,8 @@ func (d *dialer) addresses(ctx context.Context, name asked) ([]netip.Addr, error
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			return d.lookup(ctx, name.name)
+			addrs, _, err := d.lookup(ctx, name.name)
+			return addrs, err
 		}
 		if name.scope != d.scope {
 			d.enterScopeLocked(name.scope)
@@ -522,7 +506,7 @@ func (d *dialer) addresses(ctx context.Context, name asked) ([]netip.Addr, error
 		}
 	}
 	d.mu.Unlock()
-	addrs, ttl, err := d.lookupWithTTL(ctx, name.name)
+	addrs, ttl, err := d.lookup(ctx, name.name)
 	if err == nil {
 		d.keep(gen, name, addrs, ttl)
 	}
@@ -535,7 +519,7 @@ func (d *dialer) addresses(ctx context.Context, name asked) ([]netip.Addr, error
 func (d *dialer) lookAgain(scopeCtx context.Context, gen uint64, name asked) {
 	ctx, cancel := context.WithTimeout(scopeCtx, lookupTimeout)
 	defer cancel()
-	if addrs, ttl, err := d.lookupWithTTL(ctx, name.name); err == nil {
+	if addrs, ttl, err := d.lookup(ctx, name.name); err == nil {
 		d.keep(gen, name, addrs, ttl)
 	}
 }
