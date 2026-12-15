@@ -52,8 +52,11 @@ const (
 	minNameTTL    = 10 * time.Second
 	maxNameAge    = 5 * time.Minute
 	lookupTimeout = 15 * time.Second
-	// dnsRetryAfter is how long a UDP query waits before retrying once.
-	dnsRetryAfter = 2 * time.Second
+	// dnsRetryAfter is how long a UDP query waits before retrying once,
+	// and udpLookupTimeout bounds the whole UDP phase before falling back
+	// to TCP when UDP is blocked or dropped.
+	dnsRetryAfter    = time.Second
+	udpLookupTimeout = 2 * time.Second
 )
 
 // Control is the socket option a probe's sockets carry, as a
@@ -189,6 +192,17 @@ func (d *dialer) lookupWithTTL(ctx context.Context, name string) ([]netip.Addr, 
 
 var errWrongDNSReply = errors.New("unexpected DNS reply")
 
+// dnsRCodeError is a non-success RCode returned by a reachable resolver,
+// distinguishing DNS-level failures (such as NXDOMAIN) from UDP transport
+// failures that should fall back to TCP.
+type dnsRCodeError struct {
+	rcode dnsmessage.RCode
+}
+
+func (e dnsRCodeError) Error() string {
+	return fmt.Sprintf("DNS lookup failed: %s", e.rcode)
+}
+
 // lookupIPv4 queries the configured resolver directly for IPv4 (A)
 // records of name using dnsmessage over dialResolver, never consulting
 // /etc/hosts or the system resolver.
@@ -233,15 +247,19 @@ func lookupIPv4TTL(ctx context.Context, name string, dialResolver func(ctx conte
 		deadline = d
 	}
 
-	addrs, ttl, truncated, err := exchangeDNSUDP(ctx, dialResolver, query, id, qname, deadline)
+	udpDeadline := time.Now().Add(udpLookupTimeout)
+	if deadline.Before(udpDeadline) {
+		udpDeadline = deadline
+	}
+	udpCtx, cancelUDP := context.WithDeadline(ctx, udpDeadline)
+	addrs, ttl, truncated, err := exchangeDNSUDP(udpCtx, dialResolver, query, id, qname, udpDeadline)
+	cancelUDP()
+	var rcodeErr dnsRCodeError
+	if truncated || (err != nil && !errors.As(err, &rcodeErr) && ctx.Err() == nil && time.Now().Before(deadline)) {
+		addrs, ttl, err = exchangeDNSTCP(ctx, dialResolver, query, id, qname, deadline)
+	}
 	if err != nil {
 		return nil, 0, err
-	}
-	if truncated {
-		addrs, ttl, err = exchangeDNSTCP(ctx, dialResolver, query, id, qname, deadline)
-		if err != nil {
-			return nil, 0, err
-		}
 	}
 	if len(addrs) == 0 {
 		return nil, 0, fmt.Errorf("no IPv4 address for %s", name)
@@ -359,7 +377,7 @@ func parseDNSReply(id uint16, qname dnsmessage.Name, pkt []byte) ([]netip.Addr, 
 		return nil, 0, true, nil
 	}
 	if hdr.RCode != dnsmessage.RCodeSuccess {
-		return nil, 0, false, fmt.Errorf("DNS lookup failed: %s", hdr.RCode)
+		return nil, 0, false, dnsRCodeError{rcode: hdr.RCode}
 	}
 	cnames := map[string]string{}
 	cnameTTLs := map[string]uint32{}

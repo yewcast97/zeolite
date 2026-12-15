@@ -121,10 +121,18 @@ func (c Config) Validate() []FieldError {
 	if len(c.Gate.ProbeURLs) == 0 {
 		add(FieldProbeURLs, "Enter a probe URL")
 	}
+	seenProbes := map[string]bool{}
 	for _, u := range c.Gate.ProbeURLs {
 		if err := CheckProbeURL(u); err != nil {
 			add(FieldProbeURLs, "%q: %s", u, err)
+			continue
 		}
+		trimmed := strings.TrimSpace(u)
+		if seenProbes[trimmed] {
+			add(FieldProbeURLs, "%q is listed twice", trimmed)
+			continue
+		}
+		seenProbes[trimmed] = true
 	}
 	if c.Gate.ProbePin != "" {
 		if raw, err := base64.StdEncoding.DecodeString(c.Gate.ProbePin); err != nil || len(raw) != sha256.Size {

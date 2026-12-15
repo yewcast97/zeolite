@@ -48,6 +48,7 @@ type fakeBackend struct {
 	// research", "save".
 	did      []string
 	startErr error
+	stopErr  error
 	// homeErr is what deleting a sandbox's Home answers, and scratchErr
 	// what deleting its Host Tool Scratch does.
 	homeErr    error
@@ -86,10 +87,14 @@ type fakeBackend struct {
 	stopPause func()
 	// savePause, if set, runs in Save() before recording or failing the write.
 	savePause func()
-	// selected is what the browser's page says is selected in it, and
-	// closeErr what closing a Browser Tab answers.
-	selected string
-	closeErr error
+	// selected is what the browser's page says is selected in it,
+	// selectionErr is returned from Selection alongside selected,
+	// framePause optionally blocks Next for a tab, and closeErr is what
+	// closing a Browser Tab answers.
+	selected     string
+	selectionErr error
+	framePause   func(tab string)
+	closeErr     error
 }
 
 // Interfaces are the interfaces of the fake Mac.
@@ -134,7 +139,7 @@ func (b *fakeBackend) Start(cfg sandbox.Config) error {
 	return b.startErr
 }
 
-func (b *fakeBackend) Stop(id string) {
+func (b *fakeBackend) Stop(id string) error {
 	b.mu.Lock()
 	pause := b.stopPause
 	b.mu.Unlock()
@@ -145,9 +150,16 @@ func (b *fakeBackend) Stop(id string) {
 	defer b.mu.Unlock()
 	b.stopped = append(b.stopped, id)
 	b.did = append(b.did, "stop "+id)
+	if b.stopErr != nil {
+		if b.tell != nil {
+			b.tell(sandbox.Update{SandboxID: id, Status: &sandbox.Status{State: sandbox.StateError, Error: b.stopErr.Error()}})
+		}
+		return b.stopErr
+	}
 	if b.tell != nil {
 		b.tell(sandbox.Update{SandboxID: id, Status: &sandbox.Status{State: sandbox.StateStopped}})
 	}
+	return nil
 }
 
 func (b *fakeBackend) RemoveHome(id string) error {
@@ -586,7 +598,7 @@ func (s *fakeStream) Selection(context.Context) (string, error) {
 	s.record("selection")
 	s.backend.mu.Lock()
 	defer s.backend.mu.Unlock()
-	return s.backend.selected, nil
+	return s.backend.selected, s.backend.selectionErr
 }
 func (s *fakeStream) Back(context.Context) error    { return s.record("back") }
 func (s *fakeStream) Forward(context.Context) error { return s.record("forward") }
@@ -595,6 +607,12 @@ func (s *fakeStream) Next(ctx context.Context) (viewport.Frame, error) {
 	s.mu.Lock()
 	s.asked++
 	s.mu.Unlock()
+	s.backend.mu.Lock()
+	pause := s.backend.framePause
+	s.backend.mu.Unlock()
+	if pause != nil {
+		pause(s.tab)
+	}
 	// A Browser Tab behind another draws nothing: its stream waits.
 	for s.Behind() {
 		select {
@@ -5835,4 +5853,166 @@ func TestApplicationsLoadsOffTheUIThread(t *testing.T) {
 		_, ok := h.tt.Find("Add Allowed Application")
 		return ok
 	})
+}
+
+// Clicking Stop while a restart's preliminary Stop is still running cancels
+// the pending restart so Backend.Start never runs afterwards and the sandbox
+// stays stopped.
+func TestStopCancelsPendingRestartBeforeStartRuns(t *testing.T) {
+	cfg := gated("s1", "Research")
+	h := newHarness(t, []sandbox.Config{cfg})
+	h.click("Start")
+	h.settle("first start", func() bool {
+		h.backend.mu.Lock()
+		defer h.backend.mu.Unlock()
+		return len(h.backend.started) == 1
+	})
+	h.runs("s1")
+
+	// Show Setup and change a setting so Check triggers a restart (Stop -> Start).
+	h.click("Setup")
+	h.tt.Frame()
+	h.d.view("s1").draft.hold.Set(true)
+
+	stopEntered := make(chan struct{})
+	releaseStop := make(chan struct{})
+	var pauseOnce sync.Once
+	h.backend.mu.Lock()
+	h.backend.stopPause = func() {
+		pauseOnce.Do(func() {
+			close(stopEntered)
+			<-releaseStop
+		})
+	}
+	h.backend.mu.Unlock()
+
+	h.click("Check")
+	select {
+	case <-stopEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("restart did not enter preliminary Stop")
+	}
+
+	// Click Stop while the restart is still blocked in its preliminary Stop.
+	h.tt.Frame()
+	h.click("Stop")
+	close(releaseStop)
+
+	v := h.d.view("s1")
+	h.settle("stop to complete", func() bool { return !v.busy && !v.stopping })
+	h.backend.mu.Lock()
+	starts := len(h.backend.started)
+	h.backend.mu.Unlock()
+	if starts != 1 {
+		t.Fatalf("Backend.Start called %d times after Stop canceled restart, want 1", starts)
+	}
+	if v.status.State != sandbox.StateStopped {
+		t.Fatalf("status after Stop = %+v, want StateStopped", v.status)
+	}
+}
+
+// When Stop fails to remove containers, the dashboard preserves StateError,
+// keeps Stop available for retry, refuses to proceed to RemoveHome during
+// Destroy, and recovers once a retry of Stop succeeds.
+func TestStopErrorPreservesErrorAllowsRetryAndBlocksDestroy(t *testing.T) {
+	cfg := gated("s1", "Research")
+	h := newHarness(t, []sandbox.Config{cfg})
+	h.runs("s1")
+
+	h.backend.mu.Lock()
+	h.backend.stopErr = errors.New("docker rm failed")
+	h.backend.mu.Unlock()
+
+	h.click("Stop")
+	v := h.d.view("s1")
+	h.settle("failed stop", func() bool { return !v.busy && !v.stopping })
+	if v.status.State != sandbox.StateError || !strings.Contains(v.status.Error, "docker rm failed") {
+		t.Fatalf("status after failed Stop = %+v, want StateError with docker rm failed", v.status)
+	}
+	if !v.stopFailed {
+		t.Fatal("stopFailed was not set after Stop error")
+	}
+	if _, hasStop := h.tt.Find("Stop"); !hasStop {
+		t.Fatal("Stop button disappeared after failed Stop; user cannot retry")
+	}
+
+	// Destroy while Stop still fails must NOT call RemoveHome or forget the sandbox.
+	h.click("Destroy")
+	h.settle("destroy dialog", func() bool { return h.tt.HasText("Destroy “Research”?") })
+	h.click("Destroy")
+	h.settle("failed destroy", func() bool { return !v.busy && !v.stopping })
+	if len(h.d.configs) != 1 {
+		t.Fatalf("sandbox was forgotten despite Stop failing: %+v", h.d.configs)
+	}
+	h.backend.mu.Lock()
+	did := slices.Clone(h.backend.did)
+	h.backend.mu.Unlock()
+	for _, action := range did {
+		if strings.HasPrefix(action, "remove-home") {
+			t.Fatalf("RemoveHome ran despite failed Stop: %v", did)
+		}
+	}
+
+	// Clearing stopErr and retrying Stop succeeds and restores Start.
+	h.backend.mu.Lock()
+	h.backend.stopErr = nil
+	h.backend.mu.Unlock()
+	h.click("Stop")
+	h.settle("retry stop", func() bool { return !v.busy && !v.stopping && v.status.State == sandbox.StateStopped })
+	if v.stopFailed {
+		t.Fatal("stopFailed stayed true after retry Stop succeeded")
+	}
+	if _, hasStart := h.tt.Find("Start"); !hasStart {
+		t.Fatal("Start button did not reappear after retry Stop succeeded")
+	}
+}
+
+// ConfigProblem prevents creating, cloning, or starting sandboxes, and a
+// failed Save prevents Start from creating an unrecorded Home volume.
+func TestConfigProblemAndSaveFailurePreventStrandedStart(t *testing.T) {
+	cfg := gated("s1", "Research")
+	h := newHarness(t, []sandbox.Config{cfg})
+	h.backend.runtime.ConfigProblem = "The saved sandboxes could not be read: corrupt json"
+	h.d.NotifyRuntimeChange()
+	h.tt.Frame()
+
+	// Create and Clone are no-ops under ConfigProblem.
+	h.d.create()
+	h.d.clone("s1")
+	if len(h.d.configs) != 1 {
+		t.Fatalf("create/clone added configs under ConfigProblem: %+v", h.d.configs)
+	}
+	h.d.run("s1")
+	h.tt.Frame()
+	if h.d.view("s1").status.State != sandbox.StateError || !strings.Contains(h.d.view("s1").status.Error, "corrupt json") {
+		t.Fatalf("run under ConfigProblem gave status %+v", h.d.view("s1").status)
+	}
+	h.backend.mu.Lock()
+	starts := len(h.backend.started)
+	h.backend.mu.Unlock()
+	if starts != 0 {
+		t.Fatalf("Backend.Start called %d times under ConfigProblem, want 0", starts)
+	}
+
+	// Without ConfigProblem, if Save fails, Start must wait for Save and abort
+	// without calling Backend.Start.
+	h.backend.runtime.ConfigProblem = ""
+	h.backend.mu.Lock()
+	h.backend.saveErr = errors.New("disk full")
+	h.backend.mu.Unlock()
+	h.d.NotifyRuntimeChange()
+	h.tt.Frame()
+
+	h.click("Start")
+	v := h.d.view("s1")
+	h.settle("start aborted by save failure", func() bool { return !v.busy && v.status.State == sandbox.StateError })
+	if !strings.Contains(v.status.Error, "disk full") {
+		t.Fatalf("status after failed Save = %+v, want disk full", v.status)
+	}
+	h.backend.mu.Lock()
+	starts = len(h.backend.started)
+	h.backend.mu.Unlock()
+	if starts != 0 {
+		t.Fatalf("Backend.Start ran %d times despite Save failing, want 0", starts)
+	}
 }

@@ -59,8 +59,11 @@ const (
 	// queryIdle is how long an unanswered name query's socket waits.
 	queryIdle = 10 * time.Second
 	// dnsRetryAfter is how long an upstream UDP name query waits before
-	// retrying once on an Interface that answers with stand-in addresses.
-	dnsRetryAfter = 2 * time.Second
+	// retrying once on an Interface that answers with stand-in addresses,
+	// and standInUDPTimeout bounds the whole UDP phase before falling
+	// back to TCP on silent UDP drops.
+	dnsRetryAfter     = time.Second
+	standInUDPTimeout = 2 * time.Second
 	// queryAnsweredIdle is the brief grace window a DNS socket stays
 	// open after all in-flight queries on it have been answered, so
 	// back-to-back A and AAAA lookups sharing one UDP socket (glibc)
@@ -1002,7 +1005,9 @@ func (c *carrier) answerNameQuery(f *flow, rawQuery []byte, maxReplyBytes int) (
 		ok    bool
 	)
 	if standIns {
-		reply, ok = c.exchangeNameQueryUDP(exCtx, cleanQuery, meta, maxReplyBytes)
+		udpCtx, cancelUDP := context.WithTimeout(exCtx, standInUDPTimeout)
+		reply, ok = c.exchangeNameQueryUDP(udpCtx, cleanQuery, meta, maxReplyBytes)
+		cancelUDP()
 		if !ok && exCtx.Err() == nil && c.leaves(f) {
 			if rawReply, tcpOK := c.exchangeNameQueryTCP(exCtx, cleanQuery); tcpOK {
 				reply, ok = sandbox.RebuildNameReply(meta, rawReply, true, maxReplyBytes)

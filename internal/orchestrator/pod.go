@@ -95,6 +95,10 @@ type pod struct {
 	status    sandbox.Status
 	stopping  bool
 	suspended bool
+	// cancelStart cancels Start's Docker context if followGatekeeper
+	// observes the gatekeeper dying before the workstation is ready.
+	cancelStart    context.CancelFunc
+	gatekeeperFail string
 	// inUse is the Interface in use as the sandbox's Carrier last
 	// reported it: what the next heartbeat tells the gatekeeper.
 	inUse sandbox.CarrierReport
@@ -229,6 +233,14 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, opts Start
 	// Start promptly.
 	startCtx, cancelStart := context.WithCancel(ctx)
 	defer cancelStart()
+	p.mu.Lock()
+	p.cancelStart = cancelStart
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.cancelStart = nil
+		p.mu.Unlock()
+	}()
 	stopStart := context.AfterFunc(podCtx, cancelStart)
 	defer stopStart()
 
@@ -238,6 +250,12 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, opts Start
 	defer func() {
 		if err == nil {
 			return
+		}
+		p.mu.Lock()
+		gkFail := p.gatekeeperFail
+		p.mu.Unlock()
+		if gkFail != "" && errors.Is(err, context.Canceled) {
+			err = errors.New(gkFail)
 		}
 		// If Stop or a fault handler already claimed stopping, it owns
 		// teardown and the terminal status: never overwrite StateStopped
@@ -302,7 +320,13 @@ func (o *Orchestrator) Start(ctx context.Context, cfg sandbox.Config, opts Start
 			return err
 		}
 	}
-	if p.isStopping() {
+	p.mu.Lock()
+	stopping, gkFail := p.stopping, p.gatekeeperFail
+	p.mu.Unlock()
+	if gkFail != "" {
+		return errors.New(gkFail)
+	}
+	if stopping {
 		return context.Canceled
 	}
 	return nil
@@ -433,19 +457,20 @@ func (o *Orchestrator) heartbeat(p *pod, opts StartOptions) sandbox.Heartbeat {
 // on the Mac's, stay. If container removal fails, the sandbox stays
 // registered and enters StateError so SharedFolderMounted remains true,
 // RemoveHome refuses, and Stop can be retried.
-func (o *Orchestrator) Stop(ctx context.Context, sandboxID string) {
+func (o *Orchestrator) Stop(ctx context.Context, sandboxID string) error {
 	o.mu.Lock()
 	p := o.running[sandboxID]
 	o.mu.Unlock()
 	if p == nil {
-		return
+		return nil
 	}
 	p.claimStop()
 	if err := o.teardown(ctx, p); err != nil {
 		o.setTerminalStatus(p, sandbox.Status{State: sandbox.StateError, Error: err.Error()})
-		return
+		return err
 	}
 	o.setTerminalStatus(p, sandbox.Status{State: sandbox.StateStopped})
+	return nil
 }
 
 // teardown stops p's goroutines, removes p's own containers by ID, stops
@@ -1269,6 +1294,7 @@ func (o *Orchestrator) followGatekeeper(ctx context.Context, p *pod, gatekeeperI
 					Open:                  r.Gate.Open,
 					LeaseFor:              r.Gate.LeaseFor,
 					Held:                  r.Gate.Held,
+					HoldFor:               r.Gate.HoldFor,
 					Interface:             r.Gate.Interface,
 					InterfaceChange:       r.Gate.InterfaceChange,
 					Locks:                 r.Gate.Locks,
@@ -1309,18 +1335,24 @@ func (o *Orchestrator) followGatekeeper(ctx context.Context, p *pod, gatekeeperI
 	// The gatekeeper is gone (taking the TUN device with it, even though
 	// the namespace lives while the workstation is still in it): the
 	// workstation has no way out, and nothing is gained by keeping it.
+	why := "the gatekeeper stopped"
+	if tailErr != nil {
+		why += ": " + tailErr.Error()
+	}
 	p.mu.Lock()
 	wsReady := p.workstationReady
+	if !p.stopping {
+		p.gatekeeperFail = why
+	}
 	if !wsReady || p.stopping {
+		if !p.stopping && p.cancelStart != nil {
+			p.cancelStart()
+		}
 		p.mu.Unlock()
 		return
 	}
 	p.stopping = true
 	p.mu.Unlock()
-	why := "the gatekeeper stopped"
-	if tailErr != nil {
-		why += ": " + tailErr.Error()
-	}
 	if teardownErr := o.teardown(context.Background(), p); teardownErr != nil {
 		why += "; " + teardownErr.Error()
 	}
@@ -1442,6 +1474,11 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 	env = append(env, sandbox.SupervisorConfigEnv+"="+string(supervisorJSON))
 
 	p.mu.Lock()
+	if p.gatekeeperFail != "" {
+		gkFail := p.gatekeeperFail
+		p.mu.Unlock()
+		return errors.New(gkFail)
+	}
 	if p.stopping {
 		p.mu.Unlock()
 		return context.Canceled
@@ -1468,8 +1505,11 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 	ws := created.ID
 	p.mu.Lock()
 	p.workstation = ws
-	stopping := p.stopping
+	stopping, gkFail := p.stopping, p.gatekeeperFail
 	p.mu.Unlock()
+	if gkFail != "" {
+		return errors.New(gkFail)
+	}
 	if stopping {
 		return context.Canceled
 	}
@@ -1478,6 +1518,11 @@ func (o *Orchestrator) startWorkstation(ctx, podCtx context.Context, p *pod, ima
 		return fmt.Errorf("starting the workstation: %w", err)
 	}
 	p.mu.Lock()
+	if p.gatekeeperFail != "" {
+		gkFail := p.gatekeeperFail
+		p.mu.Unlock()
+		return errors.New(gkFail)
+	}
 	if p.stopping {
 		p.mu.Unlock()
 		return context.Canceled

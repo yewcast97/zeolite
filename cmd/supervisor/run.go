@@ -192,13 +192,17 @@ func run() error {
 		}
 	}()
 
+	// Probe Chromium's version before starting PID 1's catch-all reaper,
+	// otherwise exits.reap's Wait4(-1) can steal the child's exit status
+	// from exec.Cmd.Output inside newBrowserDaemon.
+	browser := newBrowserDaemon()
+
 	// As PID 1 the supervisor inherits every orphan in the workstation,
 	// so one loop reaps all children and tells the browser daemon's
 	// goroutine about its own.
 	exits := newExitTable()
 	go exits.reap()
 
-	browser := newBrowserDaemon()
 	go browser.keepRunning(exits)
 
 	ticker := time.NewTicker(reportInterval)

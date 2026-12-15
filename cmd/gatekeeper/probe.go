@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -207,10 +208,16 @@ func newProber(cfg sandbox.GatekeeperConfig, probes asker) (*prober, error) {
 	if len(p.urls) == 0 {
 		return nil, errors.New("no probe URL")
 	}
+	seen := map[string]bool{}
 	for _, u := range p.urls {
 		if err := sandbox.CheckProbeURL(u); err != nil {
 			return nil, fmt.Errorf("probe URL %q: %w", u, err)
 		}
+		trimmed := strings.TrimSpace(u)
+		if seen[trimmed] {
+			return nil, fmt.Errorf("probe URL %q is listed twice", trimmed)
+		}
+		seen[trimmed] = true
 	}
 	if cfg.TimezoneProbeURL != "" {
 		if err := sandbox.CheckProbeURL(cfg.TimezoneProbeURL); err != nil {

@@ -301,13 +301,25 @@ command = "/usr/local/bin/supervisor"
 		t.Errorf("with one server fewer the registry is:\n%s", got)
 	}
 
-	// A server of the user's own under a name of the app's: writing the
-	// app's would say the table twice, so the registry is left as it is.
+	// A server of the user's own under a name of the app's keeps its
+	// table untouched and is reported as shadowed, while the sandbox's
+	// other servers are still written.
 	const taken = "[mcp_servers.macos]\ncommand = \"my-own-macos\"\n"
 	h.put("grok", taken)
 	errs := h.write("macos")
-	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "config.toml is left as it is") || h.read("grok") != taken {
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "has servers of its own named macos") || h.read("grok") != taken {
 		t.Errorf("a table of the user's under a name of the app's: %v\n%s", errs, h.read("grok"))
+	}
+	const userBrowser = "[mcp_servers.browser]\ncommand = \"npx\"\nargs = [\"-y\", \"custom-browser\"]\n"
+	h3 := newHome(t)
+	h3.put("codex", userBrowser)
+	errs = h3.write("sandbox", "browser", "macos")
+	gotCodex := h3.read("codex")
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "has servers of its own named browser") {
+		t.Errorf("multi-server collision errors = %v, want shadowed browser warning", errs)
+	}
+	if !strings.Contains(gotCodex, userBrowser) || !strings.Contains(gotCodex, "[mcp_servers.sandbox]") || !strings.Contains(gotCodex, "[mcp_servers.macos]") {
+		t.Errorf("multi-server collision registry:\n%s", gotCodex)
 	}
 	// A name that is no bare word is written as a string.
 	h2 := newHome(t)

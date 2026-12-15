@@ -2,6 +2,7 @@ package viewport
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"unicode/utf16"
 )
@@ -170,11 +171,17 @@ const selection = `(() => {
 // maxSelection is how many bytes of a selection are taken.
 const maxSelection = 1 << 20
 
+// ErrSelectionTruncated is returned alongside the truncated UTF-8 prefix
+// when the page's selection exceeds maxSelection bytes.
+var ErrSelectionTruncated = errors.New("the selection is larger than 1 MiB")
+
 // Selection is the text selected in the Browser Tab the stream shows,
 // which the page is asked for as long as ctx lasts: empty where nothing
 // is selected, in a field for a password, and in a frame of another
 // site, which the page cannot read. It is the page's word, and no more
-// than maxSelection of it.
+// than maxSelection of it; when truncated, ErrSelectionTruncated is
+// returned alongside the valid UTF-8 prefix so callers can refuse
+// destructive operations such as Cut.
 func (s *Stream) Selection(ctx context.Context) (string, error) {
 	var answer struct {
 		Result struct {
@@ -186,7 +193,7 @@ func (s *Stream) Selection(ctx context.Context) (string, error) {
 	}
 	text, _ := answer.Result.Value.(string)
 	if len(text) > maxSelection {
-		text = strings.ToValidUTF8(text[:maxSelection], "")
+		return strings.ToValidUTF8(text[:maxSelection], ""), ErrSelectionTruncated
 	}
 	return text, nil
 }

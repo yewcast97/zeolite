@@ -4,13 +4,16 @@ package dashboard
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -41,10 +44,15 @@ type Dashboard struct {
 
 	configs []sandbox.Config
 	// saves holds the latest pending snapshot. Only the UI thread sends or closes it.
-	saves     chan saveRequest
-	savesDone chan struct{}
-	saveSeq   atomic.Uint64
-	views     map[string]*sandboxView
+	saves       chan saveRequest
+	savesDone   chan struct{}
+	saveSeq     atomic.Uint64
+	saveMu      sync.Mutex
+	saveCond    *sync.Cond
+	savedSeq    uint64
+	savedErr    error
+	savesClosed bool
+	views       map[string]*sandboxView
 	// selected is what the page shows: the ID of a sandbox, or the key
 	// of a Shared Folder.
 	selected *ui.Signal[string]
@@ -107,6 +115,7 @@ func New(backend Backend, configs []sandbox.Config, update func(func()), setMini
 		opening:        ui.NewSignal[*opening](nil),
 		rev:            ui.NewSignal[uint64](0),
 	}
+	d.saveCond = sync.NewCond(&d.saveMu)
 	d.update = func(fn func()) {
 		update(func() {
 			if fn != nil {
@@ -169,6 +178,9 @@ func (d *Dashboard) Apply(u sandbox.Update) {
 		if v.stopping && (running(u.Status.State) || u.Status.State == sandbox.StateStarting) {
 			return
 		}
+		if u.Status.State != sandbox.StateError {
+			v.stopFailed = false
+		}
 		was := running(v.status.State)
 		v.status = *u.Status
 		switch {
@@ -206,6 +218,9 @@ func (d *Dashboard) Apply(u sandbox.Update) {
 // Close ends what the dashboard holds open: Terminal Sessions and
 // Viewport Streams. It waits for the latest config save to finish.
 func (d *Dashboard) Close() {
+	for _, v := range d.views {
+		v.cancelRun()
+	}
 	if d.saves != nil {
 		close(d.saves)
 		<-d.savesDone
@@ -273,6 +288,9 @@ func (d *Dashboard) save() uint64 {
 		configs[i] = copyConfig(cfg)
 	}
 	if d.saves == nil {
+		d.saveMu.Lock()
+		d.savesClosed = false
+		d.saveMu.Unlock()
 		d.saves = make(chan saveRequest, 1)
 		d.savesDone = make(chan struct{})
 		go d.writeConfigs(d.saves, d.savesDone)
@@ -288,9 +306,20 @@ func (d *Dashboard) save() uint64 {
 }
 
 func (d *Dashboard) writeConfigs(saves <-chan saveRequest, done chan<- struct{}) {
-	defer close(done)
+	defer func() {
+		d.saveMu.Lock()
+		d.savesClosed = true
+		d.saveCond.Broadcast()
+		d.saveMu.Unlock()
+		close(done)
+	}()
 	for req := range saves {
 		err := d.backend.Save(req.configs)
+		d.saveMu.Lock()
+		d.savedSeq = req.seq
+		d.savedErr = err
+		d.saveCond.Broadcast()
+		d.saveMu.Unlock()
 		d.update(func() {
 			if err != nil {
 				d.saveProblem = "Saving the sandboxes failed: " + err.Error()
@@ -308,9 +337,39 @@ func (d *Dashboard) writeConfigs(saves <-chan saveRequest, done chan<- struct{})
 					v.pendingSave = 0
 					v.saved = true
 				}
+				if v.needSaveSeq > 0 && v.needSaveSeq <= req.seq {
+					v.needSaveSeq = 0
+				}
 			}
 		})
 	}
+}
+
+// awaitSave waits until the background config saver has persisted a snapshot
+// at or after seq, returning any save error or ctx cancellation.
+func (d *Dashboard) awaitSave(ctx context.Context, seq uint64) error {
+	if seq == 0 {
+		return nil
+	}
+	stop := context.AfterFunc(ctx, func() {
+		d.saveMu.Lock()
+		d.saveCond.Broadcast()
+		d.saveMu.Unlock()
+	})
+	defer stop()
+
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
+	for d.savedSeq < seq && !d.savesClosed && ctx.Err() == nil {
+		d.saveCond.Wait()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if d.savedSeq < seq {
+		return errors.New("saving the sandboxes did not finish")
+	}
+	return d.savedErr
 }
 
 func copyConfig(cfg sandbox.Config) sandbox.Config {
@@ -357,11 +416,14 @@ func (d *Dashboard) nameErrors(cfg sandbox.Config) []sandbox.FieldError {
 
 // create adds a sandbox with the defaults and shows it: its Setup.
 func (d *Dashboard) create() {
+	if d.backend.Runtime().ConfigProblem != "" {
+		return
+	}
 	cfg := sandbox.NewConfig(newID(), d.freeName(func(n int) string { return fmt.Sprintf("Sandbox %d", n) }))
 	d.configs = append(d.configs, cfg)
 	d.selected.Set(cfg.ID)
+	d.view(cfg.ID).needSaveSeq = d.save()
 	d.touch()
-	d.save()
 }
 
 // applicationsEvery is how long the dashboard keeps a listing of this
@@ -395,6 +457,9 @@ func (d *Dashboard) maybeListApplications() {
 // clone adds a copy of a sandbox, stopped, under another name bounded
 // to the sandbox name length limit.
 func (d *Dashboard) clone(id string) {
+	if d.backend.Runtime().ConfigProblem != "" {
+		return
+	}
 	src := d.config(id)
 	if src == nil {
 		return
@@ -421,21 +486,22 @@ func (d *Dashboard) clone(id string) {
 	})
 	d.configs = append(d.configs, cfg)
 	d.selected.Set(cfg.ID)
+	d.view(cfg.ID).needSaveSeq = d.save()
 	d.touch()
-	d.save()
 }
 
 // destroy stops a sandbox, deletes its Home and its Host Tool Scratch,
 // and forgets it. A sandbox whose Home could not be deleted is not
 // forgotten: its Home would be left in the VM, the agents' logins in
-// it, with nothing to find it by. Nor is one whose Scratch could not be.
-// A Shared Folder it was given stays on this Mac: it is deleted from its
-// own page, and by nothing else.
+// it, with nothing to find it by. Nor is one whose Scratch could not be,
+// nor one whose containers failed to stop. A Shared Folder it was given
+// stays on this Mac: it is deleted from its own page, and by nothing else.
 func (d *Dashboard) destroy(id string) {
 	v := d.view(id)
 	if v == nil || v.busy {
 		return
 	}
+	v.cancelRun()
 	v.busy = true
 	v.stopping = true
 	v.startSeq++
@@ -444,7 +510,15 @@ func (d *Dashboard) destroy(id string) {
 	v.status = sandbox.Status{State: sandbox.StateStopped}
 	d.touch()
 	go func() {
-		d.backend.Stop(id)
+		if err := d.backend.Stop(id); err != nil {
+			d.update(func() {
+				v.stopping = false
+				v.busy = false
+				v.stopFailed = true
+				v.status = sandbox.Status{State: sandbox.StateError, Error: "Could not destroy sandbox: failed to stop it: " + err.Error()}
+			})
+			return
+		}
 		what := "Home"
 		err := d.backend.RemoveHome(id)
 		if err == nil {
@@ -454,6 +528,7 @@ func (d *Dashboard) destroy(id string) {
 		d.update(func() {
 			v.stopping = false
 			v.busy = false
+			v.stopFailed = false
 			if err != nil {
 				v.status = sandbox.Status{State: sandbox.StateError, Error: "Could not destroy sandbox: failed to delete " + what + ": " + err.Error()}
 				return
@@ -517,6 +592,11 @@ func (d *Dashboard) run(id string) {
 	if v == nil || cfg == nil || v.busy {
 		return
 	}
+	if prob := d.backend.Runtime().ConfigProblem; prob != "" {
+		v.status = sandbox.Status{State: sandbox.StateError, Error: prob}
+		d.touch()
+		return
+	}
 	if errs := d.backend.Validate(*cfg); len(errs) > 0 {
 		v.status = sandbox.Status{State: sandbox.StateError, Error: "Setup has errors: " + errs[0].Message}
 		v.errs = errs
@@ -524,9 +604,14 @@ func (d *Dashboard) run(id string) {
 		return
 	}
 	live := v.live()
+	wasLive := live || v.stopFailed
 	if live && sameStart(v.running, *cfg) {
 		return
 	}
+	v.cancelRun()
+	runCtx, runCancel := context.WithCancel(context.Background())
+	v.runCancel = runCancel
+	needSave := v.needSaveSeq
 	v.busy = true
 	v.starting = true
 	v.startSeq++
@@ -538,16 +623,66 @@ func (d *Dashboard) run(id string) {
 	d.touch()
 	started := copyConfig(*cfg)
 	go func() {
-		if live {
-			d.backend.Stop(id)
+		defer runCancel()
+		if err := d.awaitSave(runCtx, needSave); err != nil {
+			if runCtx.Err() != nil {
+				return
+			}
+			d.update(func() {
+				if v.startSeq != seq {
+					return
+				}
+				v.runCancel = nil
+				v.starting = false
+				v.busy = false
+				v.status = sandbox.Status{State: sandbox.StateError, Error: "Could not save sandbox config: " + err.Error()}
+				v.showSetup = false
+			})
+			return
 		}
+		if runCtx.Err() != nil {
+			return
+		}
+		if wasLive {
+			if err := d.backend.Stop(id); err != nil {
+				if runCtx.Err() != nil {
+					return
+				}
+				d.update(func() {
+					if v.startSeq != seq {
+						return
+					}
+					v.runCancel = nil
+					v.starting = false
+					v.busy = false
+					v.stopFailed = true
+					v.status = sandbox.Status{State: sandbox.StateError, Error: "Could not stop sandbox before restart: " + err.Error()}
+					v.showSetup = false
+				})
+				return
+			}
+		}
+		if runCtx.Err() != nil {
+			return
+		}
+		stopWatch := context.AfterFunc(runCtx, func() {
+			_ = d.backend.Stop(id)
+		})
 		err := d.backend.Start(started)
+		if !stopWatch() {
+			if err == nil {
+				_ = d.backend.Stop(id)
+			}
+			return
+		}
 		d.update(func() {
 			if v.startSeq != seq {
 				return
 			}
+			v.runCancel = nil
 			v.starting = false
 			v.busy = false
+			v.stopFailed = false
 			if err != nil {
 				v.status = sandbox.Status{State: sandbox.StateError, Error: err.Error()}
 				v.showSetup = false
@@ -560,12 +695,17 @@ func (d *Dashboard) run(id string) {
 	}()
 }
 
-// stop stops a sandbox, including one whose start is still in flight.
+// stop stops a sandbox, including one whose start is still in flight or
+// whose previous stop failed.
 func (d *Dashboard) stop(id string) {
 	v := d.view(id)
 	if v == nil || (v.busy && !v.starting) || v.stopping {
 		return
 	}
+	if !v.live() && !v.stopFailed {
+		return
+	}
+	v.cancelRun()
 	v.busy = true
 	v.starting = false
 	v.stopping = true
@@ -575,11 +715,17 @@ func (d *Dashboard) stop(id string) {
 	v.status = sandbox.Status{State: sandbox.StateStopped}
 	d.touch()
 	go func() {
-		d.backend.Stop(id)
+		err := d.backend.Stop(id)
 		d.update(func() {
 			v.stopping = false
 			v.busy = false
 			v.showSetup = false
+			if err != nil {
+				v.stopFailed = true
+				v.status = sandbox.Status{State: sandbox.StateError, Error: "Could not stop sandbox: " + err.Error()}
+				return
+			}
+			v.stopFailed = false
 			v.status = sandbox.Status{State: sandbox.StateStopped}
 		})
 	}()

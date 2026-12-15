@@ -441,10 +441,14 @@ func TestEditingSelectionAndClosing(t *testing.T) {
 	if got := selects(map[string]any{"not": "text"}); got != "" {
 		t.Errorf("a selection that is no text is %q", got)
 	}
-	// A long one is cut, and never in the middle of a character.
+	// A long one is cut, never in the middle of a character, and reports
+	// ErrSelectionTruncated alongside the truncated prefix.
 	long := strings.Repeat("好", maxSelection/3+10)
-	if got := selects(long); len(got) > maxSelection || len(got) < maxSelection-3 || !strings.HasPrefix(long, got) {
-		t.Errorf("a selection of %d bytes was taken as %d", len(long), len(got))
+	b.mu.Lock()
+	b.selected = long
+	b.mu.Unlock()
+	if got, err := s.Selection(ctx); !errors.Is(err, ErrSelectionTruncated) || len(got) > maxSelection || len(got) < maxSelection-3 || !strings.HasPrefix(long, got) {
+		t.Errorf("a selection of %d bytes was taken as %d (%v), want ErrSelectionTruncated", len(long), len(got), err)
 	}
 
 	if err := s.CloseTab(ctx); err != nil {

@@ -25,8 +25,8 @@ type Backend interface {
 	// Start starts a sandbox and returns once its workstation runs.
 	// What happens to it afterwards comes in Updates.
 	Start(cfg sandbox.Config) error
-	// Stop stops a sandbox.
-	Stop(sandboxID string)
+	// Stop stops a sandbox and reports any failure to remove its containers.
+	Stop(sandboxID string) error
 	// RemoveHome deletes a sandbox's Home, and everything in it, from
 	// the VM. It refuses while the sandbox is starting or running, and
 	// it is no error for there to be none. Where the VM does not

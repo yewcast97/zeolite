@@ -498,3 +498,25 @@ func TestAStaleRejudgedAnswerDoesNotOverwriteAnOpenGatesExit(t *testing.T) {
 		t.Errorf("the gate is open on %s and shows %s", before.ExitAddress, after.ExitAddress)
 	}
 }
+
+// Telemetry reports HoldFor while a Hold is active (both when the gate
+// is open and when it is held) and clears it when locked for a standing
+// reason.
+func TestGateTelemetryReportsHoldFor(t *testing.T) {
+	g, _, now := holdGate()
+	sent := *now
+	*now = sent.Add(200 * time.Millisecond)
+	g.answered(sent, 1, matched)
+	if tel := g.telemetry(); !tel.Open || tel.Held || tel.HoldFor != sandbox.HoldDuration-200*time.Millisecond {
+		t.Fatalf("open with Hold: %+v", tel)
+	}
+	at(g, now, sent.Add(sandbox.LeaseDuration), beat(true))
+	g.lapse()
+	if tel := g.telemetry(); tel.Open || !tel.Held || tel.HoldFor != sandbox.HoldDuration-sandbox.LeaseDuration {
+		t.Fatalf("held after lease expired: %+v", tel)
+	}
+	g.heartbeat(beat(false))
+	if tel := g.telemetry(); tel.Open || tel.Held || tel.HoldFor != 0 {
+		t.Fatalf("after HostCondition lock: %+v", tel)
+	}
+}

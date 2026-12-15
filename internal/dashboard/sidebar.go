@@ -146,7 +146,9 @@ func (d *Dashboard) sidebarView() {
 			})
 		}).Style(s.Grow(1), s.Width(s.Fill), s.Background(s.Transparent))
 		ui.Row().Style(s.Padding(t.Space(2))).Children(func() {
-			glyphButton("new-sandbox", glyphAdd, "New Sandbox").OnClick(d.create)
+			glyphButton("new-sandbox", glyphAdd, "New Sandbox").
+				Disabled(func() bool { d.rev.Get(); return d.backend.Runtime().ConfigProblem != "" }).
+				OnClick(d.create)
 		})
 	})
 }

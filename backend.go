@@ -36,7 +36,7 @@ type vmOrchestrator interface {
 	SetSuspended(suspended bool)
 	BeatNow()
 	Start(ctx context.Context, cfg sandbox.Config, opts orchestrator.StartOptions) error
-	Stop(ctx context.Context, sandboxID string)
+	Stop(ctx context.Context, sandboxID string) error
 	HasSession(sandboxID, sessionID string) bool
 	SharedFolderMounted(path string) bool
 	RemoveHome(ctx context.Context, sandboxID string) error
@@ -86,11 +86,13 @@ type backend struct {
 	// cancellation.
 	connectSem chan struct{}
 
-	mu        sync.Mutex
-	orch      vmOrchestrator
-	vmReady   bool
-	suspended bool
-	runtime   dashboard.Runtime
+	mu             sync.Mutex
+	orch           vmOrchestrator
+	vmReady        bool
+	connectDone    chan struct{}
+	orphansPending bool
+	suspended      bool
+	runtime        dashboard.Runtime
 	// noSharedFolder is why no sandbox can be started with a Shared
 	// Folder, or empty: the VM does not mount the root that holds them,
 	// or has not been asked yet.
@@ -184,11 +186,35 @@ func (b *backend) notifyRuntimeChange() {
 	}
 }
 
+// beginConnect marks an asynchronous startup connect as in flight before
+// its goroutine is scheduled so RemoveSharedFolder waits for orphan
+// cleanup to settle instead of racing ahead of it.
+func (b *backend) beginConnect() {
+	b.mu.Lock()
+	if b.connectDone == nil {
+		b.connectDone = make(chan struct{})
+	}
+	b.mu.Unlock()
+}
+
 // connect reaches the VM's Docker daemon, removes what an earlier run
 // left there, loads the Backstop, and checks what the VM mounts of this
 // Mac: the Shared Folders' root, or nothing. It is slow the first time,
 // when the gatekeeper's image is built.
 func (b *backend) connect(ctx context.Context) {
+	b.mu.Lock()
+	done := b.connectDone
+	b.mu.Unlock()
+	defer func() {
+		if done != nil {
+			b.mu.Lock()
+			if b.connectDone == done {
+				b.connectDone = nil
+			}
+			b.mu.Unlock()
+			close(done)
+		}
+	}()
 	_, _ = b.prepareVM(ctx, false)
 }
 
@@ -203,12 +229,12 @@ func (b *backend) prepareVM(ctx context.Context, forceReload bool) (vmOrchestrat
 	b.mu.Lock()
 	orch := b.orch
 	ready := b.vmReady
+	orphansPending := b.orphansPending
 	b.mu.Unlock()
-	if !forceReload && orch != nil && ready {
+	if !forceReload && orch != nil && ready && !orphansPending {
 		return orch, nil
 	}
 
-	fresh := false
 	if orch == nil {
 		opened, err := b.openVM(ctx)
 		if err != nil {
@@ -221,9 +247,10 @@ func (b *backend) prepareVM(ctx context.Context, forceReload bool) (vmOrchestrat
 			return nil, errors.New("the VM is not available")
 		}
 		orch = opened
-		fresh = true
+		orphansPending = true
 		b.mu.Lock()
 		b.orch = orch
+		b.orphansPending = true
 		if b.suspended {
 			orch.SetSuspended(true)
 		}
@@ -235,8 +262,13 @@ func (b *backend) prepareVM(ctx context.Context, forceReload bool) (vmOrchestrat
 	marker, prepareErr := b.folders.Prepare()
 	root := orchestrator.SharedFolderRoot{Path: b.folders.Root(), MarkerName: sharedfolder.MarkerName, MarkerToken: marker}
 	var orphans error
-	if fresh {
+	if orphansPending {
 		orphans = orch.RemoveOrphans(ctx)
+		if orphans == nil {
+			b.mu.Lock()
+			b.orphansPending = false
+			b.mu.Unlock()
+		}
 	}
 	// The Backstop is loaded whether or not an orphan stayed.
 	backstop := orch.LoadBackstop(ctx)
@@ -605,6 +637,40 @@ func (b *backend) SharedFolders() ([]string, error) { return b.folders.Names() }
 // the disk walk so deleting one folder does not stall starts or deletes
 // on other folders.
 func (b *backend) RemoveSharedFolder(name string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	// Wait for an in-flight startup connect so orphaned containers from an
+	// earlier run are removed before deleting a Shared Folder they may
+	// still mount. Offline deletion (when no connect is in flight and the
+	// VM is not connected) proceeds immediately.
+	b.mu.Lock()
+	wait := b.connectDone
+	b.mu.Unlock()
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return errors.New("checking whether an earlier run's containers still mount the Shared Folder timed out: try again in a moment")
+		}
+	}
+	b.mu.Lock()
+	pending := b.orphansPending
+	b.mu.Unlock()
+	if pending {
+		_, _ = b.prepareVM(ctx, true)
+		b.mu.Lock()
+		pending = b.orphansPending
+		problem := b.runtime.Problem
+		b.mu.Unlock()
+		if pending {
+			if problem != "" {
+				return errors.New(problem)
+			}
+			return errors.New("could not verify whether an earlier run's containers still mount the Shared Folder")
+		}
+	}
+
 	b.folderMu.Lock()
 	if b.removing[name] {
 		b.folderMu.Unlock()
@@ -637,7 +703,7 @@ func (b *backend) ShowSharedFolder(name string) {
 	}
 }
 
-func (b *backend) Stop(sandboxID string) {
+func (b *backend) Stop(sandboxID string) error {
 	b.mu.Lock()
 	var cancels []context.CancelFunc
 	for entry := range b.starting[sandboxID] {
@@ -650,9 +716,10 @@ func (b *backend) Stop(sandboxID string) {
 	}
 	if orch != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		orch.Stop(ctx, sandboxID)
-		cancel()
+		defer cancel()
+		return orch.Stop(ctx, sandboxID)
 	}
+	return nil
 }
 
 // RemoveHome deletes a sandbox's Home from the VM. A VM that does not
@@ -700,6 +767,23 @@ func (b *backend) close() {
 	}
 }
 
+// backendTerminalConn wraps *orchestrator.TerminalSession so Close
+// detaches the session and closes the stream synchronously (so UI code
+// and raised-hand checks see the closure immediately) while hanging up
+// the shell via Docker exec asynchronously off the UI thread.
+type backendTerminalConn struct {
+	*orchestrator.TerminalSession
+	closeOnce sync.Once
+}
+
+func (c *backendTerminalConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.Detach()
+		go func() { _ = c.TerminalSession.Close() }()
+	})
+	return nil
+}
+
 // OpenTerminalSession starts a login shell in a sandbox's workstation,
 // optionally inheriting the working directory of fromSessionID.
 // The app installs no agent there, and starts none in a session: its
@@ -715,7 +799,7 @@ func (b *backend) OpenTerminalSession(sandboxID, fromSessionID string) (dashboar
 	if err != nil {
 		return nil, err
 	}
-	return sess, nil
+	return &backendTerminalConn{TerminalSession: sess}, nil
 }
 
 func (b *backend) OpenBrowser(sandboxID string) (dashboard.BrowserConn, error) {

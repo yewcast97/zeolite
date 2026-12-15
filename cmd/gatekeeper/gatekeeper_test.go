@@ -888,6 +888,7 @@ func TestProbe(t *testing.T) {
 func TestProberRefusesAConfigItCannotJudge(t *testing.T) {
 	for what, change := range map[string]func(*sandbox.GatekeeperConfig){
 		"no probe URL":             func(c *sandbox.GatekeeperConfig) { c.ProbeURLs = nil },
+		"duplicate probe URL":      func(c *sandbox.GatekeeperConfig) { c.ProbeURLs = []string{probeURL, probeURL} },
 		"plain HTTP probe URL":     func(c *sandbox.GatekeeperConfig) { c.ProbeURLs = []string{"http://probe.example.com:443/ip"} },
 		"private probe URL":        func(c *sandbox.GatekeeperConfig) { c.ProbeURLs = []string{"https://10.0.0.1/ip"} },
 		"non-443 probe URL":        func(c *sandbox.GatekeeperConfig) { c.ProbeURLs = []string{"https://probe.example.com:8443/ip"} },
@@ -2202,5 +2203,52 @@ func TestGateQuorumRecoversAcrossStaggeredLapseSlots(t *testing.T) {
 	g.answered(*now, 1, a2)
 	if !held.held || !g.telemetry().Open {
 		t.Fatalf("staggered quorum failed to recover after expired lease: held=%v tel=%+v", held.held, g.telemetry())
+	}
+}
+
+// When a slow probe URL answers late and completes quorum with a faster
+// probe URL whose vote is newer, the lease runs from the newest fresh
+// vote in the quorum rather than clamping to the slow probe's send time
+// and immediately hard-locking.
+func TestGateQuorumUsesLatestFreshVoteTimestamp(t *testing.T) {
+	g, held, now := testGate()
+	g.quorum = 2
+	g.heartbeat(beat(true))
+
+	fast := probeAnswer{url: "https://fast.example.com/ip", exit: "203.0.113.7", matches: true, latency: 50 * time.Millisecond}
+	slow := probeAnswer{url: "https://slow.example.com/ip", exit: "203.0.113.7", matches: true, latency: 4800 * time.Millisecond}
+
+	t0 := *now
+	// Fast URL sent at t=4.0s answers at t=4.05s (single vote: still locked).
+	*now = t0.Add(4050 * time.Millisecond)
+	g.heartbeat(beat(true))
+	g.answered(t0.Add(4*time.Second), 1, fast)
+	if g.telemetry().Open {
+		t.Fatal("single fast URL opened the gate despite quorum=2")
+	}
+
+	// Slow URL sent at t=0.0s answers at t=4.8s (within LeaseDuration).
+	// Quorum is satisfied and the lease must be anchored to t=4.0s (until t=9.0s),
+	// leaving 4.2s of lease instead of clamping to t=0.0s+5.0s (200ms).
+	*now = t0.Add(4800 * time.Millisecond)
+	g.heartbeat(beat(true))
+	g.answered(t0, 1, slow)
+	tel := g.telemetry()
+	if !held.held || !tel.Open {
+		t.Fatalf("quorum with slow URL did not open the gate: held=%v tel=%+v", held.held, tel)
+	}
+	wantLease := 4200 * time.Millisecond
+	if tel.LeaseFor != wantLease || held.leaseFor != wantLease {
+		t.Fatalf("lease = %v (kernel %v), want %v", tel.LeaseFor, held.leaseFor, wantLease)
+	}
+	if tel.Locks != 0 {
+		t.Fatalf("Locks = %d, want 0", tel.Locks)
+	}
+	// Advancing 1s past t0+5s must keep the gate open without lapsing.
+	*now = t0.Add(6 * time.Second)
+	g.heartbeat(beat(true))
+	g.lapse()
+	if tel := g.telemetry(); !tel.Open || tel.Locks != 0 {
+		t.Fatalf("gate lapsed early at t+6s: %+v", tel)
 	}
 }

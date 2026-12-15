@@ -18,13 +18,15 @@ import (
 // shell in a sandbox's workstation, on a TTY. What it prints is read
 // from the connection and what is typed is written to it.
 type TerminalSession struct {
-	o         *Orchestrator
-	pod       *pod
-	container string
-	id        string
-	execID    string
-	stream    client.HijackedResponse
-	closeOnce sync.Once
+	o           *Orchestrator
+	pod         *pod
+	container   string
+	id          string
+	execID      string
+	stream      client.HijackedResponse
+	detachOnce  sync.Once
+	wasStopping bool
+	closeOnce   sync.Once
 }
 
 // sessionCommand is the command a Terminal Session runs in the
@@ -127,15 +129,28 @@ func (s *TerminalSession) Resize(cols, rows int) error {
 	return err
 }
 
+// Detach immediately drops the session from the pod's open sessions and
+// closes its hijacked stream without blocking on Docker exec. It reports
+// whether the pod was already stopping when detached.
+func (s *TerminalSession) Detach() bool {
+	s.detachOnce.Do(func() {
+		s.pod.mu.Lock()
+		delete(s.pod.sessions, s.id)
+		s.wasStopping = s.pod.stopping
+		s.pod.mu.Unlock()
+		s.stream.Close()
+	})
+	return s.wasStopping
+}
+
 // Close ends the session: the connection closes, and the shell and
-// everything started from it are hung up.
+// everything started from it are hung up unless the pod is already stopping.
 func (s *TerminalSession) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
-		s.pod.mu.Lock()
-		delete(s.pod.sessions, s.id)
-		s.pod.mu.Unlock()
-		s.stream.Close()
+		if s.Detach() {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), dockerCallTimeout)
 		defer cancel()
 		out, code, execErr := s.o.exec(ctx, s.container, sandboximage.WorkstationUser, nil, sandboximage.SupervisorPath, "hangup", s.id)

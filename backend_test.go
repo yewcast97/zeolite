@@ -91,10 +91,11 @@ func (f *fakeOrchestrator) Start(ctx context.Context, cfg sandbox.Config, opts o
 	return err
 }
 
-func (f *fakeOrchestrator) Stop(_ context.Context, sandboxID string) {
+func (f *fakeOrchestrator) Stop(_ context.Context, sandboxID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stopCalls = append(f.stopCalls, sandboxID)
+	return nil
 }
 
 func (f *fakeOrchestrator) HasSession(sandboxID, sessionID string) bool {
@@ -568,5 +569,74 @@ func TestExposedMacFoldersBlocksSandboxStart(t *testing.T) {
 	}
 	if fake.startCalls != 0 {
 		t.Errorf("orch.Start was called %d times, want 0", fake.startCalls)
+	}
+}
+
+// RemoveSharedFolder waits for an in-flight startup connect to finish
+// orphan cleanup before deleting, refuses deletion if RemoveOrphans
+// failed, and succeeds once a retry of RemoveOrphans clears the failure.
+func TestRemoveSharedFolderWaitsForConnectAndOrphanCleanup(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	if _, err := b.folders.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.folders.Create("research"); err != nil {
+		t.Fatal(err)
+	}
+
+	connectEntered := make(chan struct{})
+	releaseConnect := make(chan struct{})
+	fake := &fakeOrchestrator{
+		mounted:    true,
+		orphansErr: errors.New("docker rm failed"),
+	}
+	b.openVM = func(context.Context) (vmOrchestrator, error) {
+		close(connectEntered)
+		<-releaseConnect
+		return fake, nil
+	}
+
+	b.beginConnect()
+	go b.connect(context.Background())
+	<-connectEntered
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- b.RemoveSharedFolder("research")
+	}()
+
+	// Must block while startup connect is still running.
+	select {
+	case err := <-removeDone:
+		t.Fatalf("RemoveSharedFolder returned %v before startup connect finished", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Release startup connect with RemoveOrphans failing: RemoveSharedFolder
+	// retries RemoveOrphans, still sees failure, and refuses to delete.
+	close(releaseConnect)
+	select {
+	case err := <-removeDone:
+		if err == nil || !strings.Contains(err.Error(), "docker rm failed") {
+			t.Fatalf("RemoveSharedFolder after RemoveOrphans failure = %v, want error mentioning docker rm failed", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RemoveSharedFolder did not return after connect finished")
+	}
+	names, err := b.SharedFolders()
+	if err != nil || !slices.Equal(names, []string{"research"}) {
+		t.Fatalf("SharedFolders after refused delete = %v (%v), want [research]", names, err)
+	}
+
+	// Once RemoveOrphans succeeds on retry, RemoveSharedFolder deletes cleanly.
+	fake.mu.Lock()
+	fake.orphansErr = nil
+	fake.mu.Unlock()
+	if err := b.RemoveSharedFolder("research"); err != nil {
+		t.Fatalf("RemoveSharedFolder after RemoveOrphans recovered = %v", err)
+	}
+	names, err = b.SharedFolders()
+	if err != nil || len(names) != 0 {
+		t.Fatalf("SharedFolders after recovered delete = %v (%v), want empty", names, err)
 	}
 }

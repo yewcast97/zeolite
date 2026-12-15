@@ -26,10 +26,12 @@ package acpbridge
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"zeolite/internal/sandbox"
 )
@@ -51,6 +53,10 @@ const (
 // errAgentWrite marks that writing to the workstation ended, so Serve
 // defers to readAgent to report why the workstation's stream ended.
 var errAgentWrite = errors.New("writing to the workstation ended")
+
+// agentQueueStall bounds how long enqueue waits on a full queue whose
+// drain goroutine makes no progress before treating the agent as wedged.
+var agentQueueStall = 30 * time.Second
 
 // The protocol's methods that cross, by who asks.
 const (
@@ -166,23 +172,70 @@ func Serve(client io.Reader, clientOut io.Writer, workstation io.ReadWriteCloser
 
 // readClient takes the client's messages until its stream ends. A line
 // too long is dropped: the client is this Mac's user's own program, and
-// its next message is taken.
+// its next message is taken. Reading runs in a 1-ahead goroutine so a
+// client disconnect wakes a blocked agent-queue enqueue immediately.
 func (b *bridge) readClient(r io.Reader) error {
-	in := bufio.NewReaderSize(r, 64<<10)
-	for {
-		line, err := sandbox.ReadLine(in, sandbox.ACPMaxLine)
-		if errors.Is(err, sandbox.ErrLineTooLong) {
-			if err = sandbox.SkipLine(in); err == nil {
-				continue
+	type readItem struct {
+		line []byte
+		err  error
+	}
+	items := make(chan readItem)
+	stop := make(chan struct{})
+	defer close(stop)
+
+	var (
+		endMu     sync.Mutex
+		clientEnd bool
+		clientErr error
+	)
+	go func() {
+		defer close(items)
+		in := bufio.NewReaderSize(r, 64<<10)
+		for {
+			line, err := sandbox.ReadLine(in, sandbox.ACPMaxLine)
+			if errors.Is(err, sandbox.ErrLineTooLong) {
+				if err = sandbox.SkipLine(in); err == nil {
+					continue
+				}
+			}
+			if err != nil {
+				endMu.Lock()
+				clientEnd = true
+				clientErr = streamEnd(err)
+				endMu.Unlock()
+				if b.toAgent != nil && b.toAgent.queue != nil {
+					b.toAgent.queue.close(errAgentWrite)
+				}
+				select {
+				case items <- readItem{err: err}:
+				case <-stop:
+				}
+				return
+			}
+			cloned := bytes.Clone(line)
+			select {
+			case items <- readItem{line: cloned}:
+			case <-stop:
+				return
 			}
 		}
-		if err != nil {
-			return streamEnd(err)
+	}()
+
+	for item := range items {
+		if item.err != nil {
+			return streamEnd(item.err)
 		}
-		if err := b.clientLine(line); err != nil {
+		if err := b.clientLine(item.line); err != nil {
+			endMu.Lock()
+			ended, endErr := clientEnd, clientErr
+			endMu.Unlock()
+			if ended && errors.Is(err, errAgentWrite) {
+				return endErr
+			}
 			return err
 		}
 	}
+	return nil
 }
 
 // readAgent takes the agent's messages until its stream ends. A line
@@ -427,6 +480,7 @@ type agentQueue struct {
 	cond     *sync.Cond
 	pending  [][]byte
 	bytes    int
+	drained  uint64
 	closed   bool
 	closeErr error
 }
@@ -448,7 +502,26 @@ func (q *agentQueue) enqueue(line []byte, block bool) error {
 		if !block {
 			return errors.New("the agent is not reading its input")
 		}
-		q.cond.Wait()
+		lastDrained := q.drained
+		stalled := false
+		timer := time.AfterFunc(agentQueueStall, func() {
+			q.mu.Lock()
+			if !q.closed && q.drained == lastDrained {
+				stalled = true
+				q.cond.Broadcast()
+			}
+			q.mu.Unlock()
+		})
+		for !q.closed && !q.hasRoom(len(line)) && !stalled {
+			q.cond.Wait()
+		}
+		timer.Stop()
+		if stalled && !q.closed && !q.hasRoom(len(line)) && q.drained == lastDrained {
+			q.closed = true
+			q.closeErr = errAgentWrite
+			q.cond.Broadcast()
+			return errors.New("the agent is not reading its input")
+		}
 	}
 	if q.closed {
 		if q.closeErr != nil {
@@ -478,6 +551,7 @@ func (q *agentQueue) next() ([]byte, bool) {
 		q.pending = q.pending[:0]
 	}
 	q.bytes -= len(line)
+	q.drained++
 	q.cond.Broadcast()
 	return line, true
 }

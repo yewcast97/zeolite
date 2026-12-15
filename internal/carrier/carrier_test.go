@@ -887,3 +887,56 @@ func TestCarrierConcurrentLockCoalescesAndSuppressesOpenJudgeWhileSuspended(t *t
 		}
 	}
 }
+
+// When a queued open judgement's lease expires before delivery but its
+// Hold still has time left, adjustQueuedJudgement transitions to Held
+// instead of dropping Hold and cutting flows; once HoldFor also expires,
+// Held is cleared.
+func TestAdjustQueuedJudgementPreservesActiveHold(t *testing.T) {
+	j := sandbox.CarrierJudgement{
+		Open:     true,
+		LeaseFor: 2 * time.Second,
+		HoldFor:  30 * time.Second,
+	}
+	got := adjustQueuedJudgement(j, 3*time.Second)
+	if got.Open || got.LeaseFor != 0 || !got.Held || got.HoldFor != 27*time.Second {
+		t.Fatalf("after lease expired under Hold = %+v, want Open=false Held=true HoldFor=27s", got)
+	}
+	expired := adjustQueuedJudgement(j, 31*time.Second)
+	if expired.Open || expired.LeaseFor != 0 || expired.Held || expired.HoldFor != 0 {
+		t.Fatalf("after both lease and Hold expired = %+v, want Open=false Held=false HoldFor=0", expired)
+	}
+	noHold := adjustQueuedJudgement(sandbox.CarrierJudgement{Open: true, LeaseFor: 2 * time.Second}, 3*time.Second)
+	if noHold.Open || noHold.Held || noHold.LeaseFor != 0 {
+		t.Fatalf("without Hold after lease expired = %+v, want Open=false Held=false", noHold)
+	}
+}
+
+// If Judge queues a clamped Suspend=true judgement while suspended and
+// Unlock runs before writeControl drains it, Unlock clears Suspend on
+// that pending judgement instead of leaving the Carrier wedged suspended.
+func TestUnlockClearsSuspendOnQueuedPendingJudgement(t *testing.T) {
+	c := &Carrier{
+		suspended: true,
+		wakeup:    make(chan struct{}, 1),
+		done:      make(chan struct{}),
+	}
+	c.Judge(sandbox.CarrierJudgement{Open: true, LeaseFor: sandbox.LeaseDuration, HoldFor: sandbox.HoldDuration})
+	c.mu.Lock()
+	if c.pending == nil || !c.pending.j.Suspend || c.pending.j.Open || c.pending.j.HoldFor != 0 {
+		p := c.pending
+		c.mu.Unlock()
+		t.Fatalf("clamped pending judgement while suspended = %+v", p)
+	}
+	c.mu.Unlock()
+
+	c.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.suspended {
+		t.Fatal("Carrier remained suspended after Unlock")
+	}
+	if c.pending == nil || c.pending.j.Suspend || c.pending.j.Open || c.pending.j.Held {
+		t.Fatalf("pending judgement after Unlock = %+v, want Open=false Held=false Suspend=false", c.pending)
+	}
+}

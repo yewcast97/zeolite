@@ -349,6 +349,7 @@ func main() {
 		// Host Condition is looked at again.
 		mygo.Power.OnSuspend(func() { b.setSuspended(true) })
 		mygo.Power.OnResume(func() { b.setSuspended(false) })
+		b.beginConnect()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()

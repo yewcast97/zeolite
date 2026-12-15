@@ -251,12 +251,26 @@ func (c *Carrier) writeControl(first []byte, done chan<- struct{}) {
 }
 
 func adjustQueuedJudgement(j sandbox.CarrierJudgement, elapsed time.Duration) sandbox.CarrierJudgement {
-	if !j.Open || j.LeaseFor <= 0 || elapsed <= 0 {
+	if elapsed <= 0 {
+		return j
+	}
+	if j.HoldFor > 0 {
+		if elapsed >= j.HoldFor {
+			j.HoldFor = 0
+			j.Held = false
+		} else {
+			j.HoldFor -= elapsed
+		}
+	}
+	if !j.Open || j.LeaseFor <= 0 {
 		return j
 	}
 	if elapsed >= j.LeaseFor {
 		j.Open = false
 		j.LeaseFor = 0
+		if j.HoldFor > 0 {
+			j.Held = true
+		}
 		return j
 	}
 	j.LeaseFor -= elapsed
@@ -368,6 +382,7 @@ func (c *Carrier) Judge(j sandbox.CarrierJudgement) {
 			j.Open = false
 			j.LeaseFor = 0
 			j.Held = false
+			j.HoldFor = 0
 			j.Suspend = true
 		}
 		c.pending = &pendingJudgement{j: j, queuedAt: now}
@@ -438,6 +453,8 @@ func (c *Carrier) Unlock() {
 				j:        sandbox.CarrierJudgement{Open: false, Held: false, Suspend: false},
 				queuedAt: time.Now(),
 			}
+		} else {
+			c.pending.j.Suspend = false
 		}
 	}
 	c.mu.Unlock()

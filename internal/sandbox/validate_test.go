@@ -94,6 +94,9 @@ func TestInvalidFields(t *testing.T) {
 		{"IPv6 exit address", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"2001:db8::7"} }, FieldAllowedInterfaces},
 		{"exit address that is a name", func(c *Config) { c.AllowedInterfaces[0].ExpectedExitAddresses = []string{"example.com"} }, FieldAllowedInterfaces},
 		{"no probe", func(c *Config) { c.Gate.ProbeURLs = nil }, FieldProbeURLs},
+		{"duplicate probe URL", func(c *Config) {
+			c.Gate.ProbeURLs = []string{"https://probe.example.com/ip", "https://probe.example.com/ip"}
+		}, FieldProbeURLs},
 		{"plain HTTP probe", func(c *Config) { c.Gate.ProbeURLs = []string{"http://probe.example.com/ip"} }, FieldProbeURLs},
 		{"probe with credentials", func(c *Config) { c.Gate.ProbeURLs = []string{"https://user:pw@probe.example.com/ip"} }, FieldProbeURLs},
 		{"probe on another port", func(c *Config) { c.Gate.ProbeURLs = []string{"https://probe.example.com:8443/ip"} }, FieldProbeURLs},

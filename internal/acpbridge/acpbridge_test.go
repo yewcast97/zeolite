@@ -978,6 +978,77 @@ func TestClientLeavesWhileAWriteToTheAgentWaits(t *testing.T) {
 	}
 }
 
+// Even when the client fills the entire agent write queue against a
+// non-reading agent and blocks in enqueue, closing the client stream
+// wakes readClient and ends Serve immediately without waiting for the
+// stall timeout.
+func TestClientDisconnectUnblocksSaturatedAgentQueue(t *testing.T) {
+	clientIn, clientSends := io.Pipe()
+	agentIn, _ := io.Pipe()
+	release := make(chan struct{})
+	defer close(release)
+	ended := make(chan error, 1)
+	go func() {
+		ended <- Serve(clientIn, io.Discard, workstationEnd{agentIn, blockedWriter{release}, func() { agentIn.Close() }}, mac)
+	}()
+
+	// Send maxAgentQueue + 2 notifications: 1 in drain, maxAgentQueue in
+	// queue.pending, and 1 blocking readClient inside enqueue.
+	go func() {
+		for i := range maxAgentQueue + 2 {
+			if _, err := fmt.Fprintf(clientSends, `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s%d"}}`+"\n", i); err != nil {
+				return
+			}
+		}
+		clientSends.Close()
+	}()
+
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Errorf("Serve returned %v after saturated client disconnected, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve deadlocked after client disconnected with a saturated agent write queue")
+	}
+}
+
+// If the agent stops draining its input while the client stays connected
+// and saturates the agent write queue, Serve fails after agentQueueStall
+// instead of hanging forever.
+func TestStalledAgentWriteQueueTimesOutWhenClientStaysOpen(t *testing.T) {
+	prev := agentQueueStall
+	agentQueueStall = 50 * time.Millisecond
+	t.Cleanup(func() { agentQueueStall = prev })
+
+	clientIn, clientSends := io.Pipe()
+	defer clientSends.Close()
+	agentIn, _ := io.Pipe()
+	release := make(chan struct{})
+	defer close(release)
+	ended := make(chan error, 1)
+	go func() {
+		ended <- Serve(clientIn, io.Discard, workstationEnd{agentIn, blockedWriter{release}, func() { agentIn.Close() }}, mac)
+	}()
+
+	go func() {
+		for i := range maxAgentQueue + 2 {
+			if _, err := fmt.Fprintf(clientSends, `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s%d"}}`+"\n", i); err != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case err := <-ended:
+		if err == nil || !strings.Contains(err.Error(), "not reading its input") {
+			t.Fatalf("Serve returned %v, want stalled agent error", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not time out on a stalled agent write queue")
+	}
+}
+
 // A non-reading agent that floods disallowed requests cannot deadlock
 // the bridge: once the write queue fills, Serve ends with an error.
 func TestAgentRefusalFloodEndsTheBridge(t *testing.T) {

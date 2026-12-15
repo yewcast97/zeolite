@@ -1039,6 +1039,157 @@ func TestDirectDNSLookup(t *testing.T) {
 	}
 }
 
+// A probe DNS lookup falls back to TCP when UDP is refused or silently
+// dropped, while a DNS-level error (such as NXDOMAIN) fails immediately
+// without retrying over TCP.
+func TestLookupIPv4FallsBackToTCPOnUDPTransportFailure(t *testing.T) {
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
+	var (
+		mu       sync.Mutex
+		tcpCalls int
+	)
+	go func() {
+		for {
+			conn, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			tcpCalls++
+			mu.Unlock()
+			go func(c net.Conn) {
+				defer c.Close()
+				var hdr [2]byte
+				if _, err := io.ReadFull(c, hdr[:]); err != nil {
+					return
+				}
+				pkt := make([]byte, int(binary.BigEndian.Uint16(hdr[:])))
+				if _, err := io.ReadFull(c, pkt); err != nil {
+					return
+				}
+				var req dnsmessage.Message
+				if err := req.Unpack(pkt); err != nil || len(req.Questions) == 0 {
+					return
+				}
+				q := req.Questions[0]
+				reply := dnsmessage.Message{
+					Header: dnsmessage.Header{
+						ID:               req.ID,
+						Response:         true,
+						RecursionDesired: true,
+					},
+					Questions: []dnsmessage.Question{q},
+					Answers: []dnsmessage.Resource{{
+						Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+						Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 44}},
+					}},
+				}
+				packed, err := reply.Pack()
+				if err != nil {
+					return
+				}
+				framed := make([]byte, 2+len(packed))
+				binary.BigEndian.PutUint16(framed[:2], uint16(len(packed)))
+				copy(framed[2:], packed)
+				_, _ = c.Write(framed)
+			}(conn)
+		}
+	}()
+
+	// 1. UDP ECONNREFUSED falls back immediately to TCP.
+	dialRefused := func(ctx context.Context, network string) (net.Conn, error) {
+		if network == "udp4" {
+			return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp4", tcpLn.Addr().String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addrs, err := lookupIPv4(ctx, "refused.example.com", dialRefused)
+	if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.113.44" {
+		t.Fatalf("refused UDP fallback = %v (%v), want [203.0.113.44]", addrs, err)
+	}
+
+	// 2. Silently dropped UDP falls back to TCP after udpLookupTimeout.
+	silentPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentPC.Close()
+	dialSilent := func(ctx context.Context, network string) (net.Conn, error) {
+		var d net.Dialer
+		if network == "udp4" {
+			return d.DialContext(ctx, "udp4", silentPC.LocalAddr().String())
+		}
+		return d.DialContext(ctx, "tcp4", tcpLn.Addr().String())
+	}
+	start := time.Now()
+	addrs, err = lookupIPv4(ctx, "silent.example.com", dialSilent)
+	if err != nil || len(addrs) != 1 || addrs[0].String() != "203.0.113.44" {
+		t.Fatalf("silent UDP fallback = %v (%v), want [203.0.113.44]", addrs, err)
+	}
+	if elapsed := time.Since(start); elapsed >= 4*time.Second {
+		t.Fatalf("silent UDP fallback took %v, want < 4s", elapsed)
+	}
+
+	// 3. UDP NXDOMAIN fails immediately without falling back to TCP.
+	nxPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nxPC.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := nxPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if err := req.Unpack(buf[:n]); err != nil || len(req.Questions) == 0 {
+				continue
+			}
+			reply := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID:               req.ID,
+					Response:         true,
+					RecursionDesired: true,
+					RCode:            dnsmessage.RCodeNameError,
+				},
+				Questions: []dnsmessage.Question{req.Questions[0]},
+			}
+			if packed, err := reply.Pack(); err == nil {
+				_, _ = nxPC.WriteTo(packed, addr)
+			}
+		}
+	}()
+	mu.Lock()
+	beforeTCP := tcpCalls
+	mu.Unlock()
+	dialNX := func(ctx context.Context, network string) (net.Conn, error) {
+		var d net.Dialer
+		if network == "udp4" {
+			return d.DialContext(ctx, "udp4", nxPC.LocalAddr().String())
+		}
+		return d.DialContext(ctx, "tcp4", tcpLn.Addr().String())
+	}
+	if addrs, err := lookupIPv4(ctx, "nxdomain.example.com", dialNX); err == nil {
+		t.Fatalf("UDP NXDOMAIN gave %v, want error", addrs)
+	}
+	mu.Lock()
+	afterTCP := tcpCalls
+	mu.Unlock()
+	if afterTCP != beforeTCP {
+		t.Fatalf("UDP NXDOMAIN triggered %d TCP retries, want 0", afterTCP-beforeTCP)
+	}
+}
+
 // Cached name lookups are scoped to (Interface, InterfaceChange): two
 // stand-in Interfaces do not share entries, a recreated tunnel does not
 // reuse stale stand-in mappings, and a background lookAgain is canceled

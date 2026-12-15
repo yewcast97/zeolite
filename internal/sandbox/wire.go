@@ -127,8 +127,11 @@ type GateTelemetry struct {
 	LeaseFor time.Duration `json:"leaseFor,omitempty"`
 	// Held is whether the Hold lasts while the gate is locked: the
 	// connections the sandbox has are kept, what they send waits, and it
-	// makes no new one.
-	Held bool `json:"held,omitempty"`
+	// makes no new one. HoldFor is how long the Hold has left to run
+	// (whether the gate is currently open or held), when no standing lock
+	// reason forbids it.
+	Held    bool          `json:"held,omitempty"`
+	HoldFor time.Duration `json:"holdFor,omitempty"`
 	// Interface and InterfaceChange are the Interface in use and the
 	// count of its changes that the gatekeeper has taken note of: the
 	// lease kept before that change is ended.
@@ -187,8 +190,12 @@ type CarrierJudgement struct {
 	LeaseFor time.Duration `json:"leaseFor,omitempty"`
 	// Held is whether the Hold lasts while the gate is locked: the
 	// Carrier keeps the connections it has, and sends on nothing the
-	// sandbox sends on them until the gate is open again.
-	Held bool `json:"held,omitempty"`
+	// sandbox sends on them until the gate is open again. HoldFor is how
+	// long the Hold had left to run when the gatekeeper said so, so a
+	// queued judgement whose lease expires before delivery still enters
+	// Hold instead of cutting flows.
+	Held    bool          `json:"held,omitempty"`
+	HoldFor time.Duration `json:"holdFor,omitempty"`
 	// Interface and InterfaceChange are the Interface in use and the
 	// count of its changes that the gatekeeper acknowledged: it has ended
 	// the lease that was kept under the one before.

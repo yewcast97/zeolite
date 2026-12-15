@@ -186,7 +186,7 @@ func TestAClientsURIAsTheAgentIsGivenIt(t *testing.T) {
 func TestThePackageReadsOnlyWhatCrosses(t *testing.T) {
 	allowed := map[string]bool{
 		"bufio": true, "bytes": true, "encoding/json": true, "errors": true, "fmt": true, "io": true,
-		"net/url": true, "path": true, "strconv": true, "strings": true, "sync": true,
+		"net/url": true, "path": true, "strconv": true, "strings": true, "sync": true, "time": true,
 		"zeolite/internal/sandbox": true,
 	}
 	entries, err := os.ReadDir(".")

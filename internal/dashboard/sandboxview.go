@@ -1,6 +1,8 @@
 package dashboard
 
 import (
+	"context"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -24,10 +26,12 @@ type sandboxView struct {
 	// updates while a stop or destroy is stopping the sandbox. startSeq
 	// invalidates an earlier Start completion once Stop, Destroy, or another
 	// Start supersedes it.
-	busy     bool
-	starting bool
-	stopping bool
-	startSeq int
+	busy       bool
+	starting   bool
+	stopping   bool
+	stopFailed bool
+	startSeq   int
+	runCancel  context.CancelFunc
 
 	// What the sandbox last reported.
 	status      sandbox.Status
@@ -47,6 +51,7 @@ type sandboxView struct {
 	errs        []sandbox.FieldError
 	saved       bool
 	pendingSave uint64
+	needSaveSeq uint64
 
 	// The Sandbox Terminal: the Panes.
 	// sessions are the sandbox's Terminal Sessions, in the order they
@@ -90,6 +95,13 @@ func newSandboxView(d *Dashboard, cfg sandbox.Config) *sandboxView {
 
 func (v *sandboxView) bumpTree() {
 	v.treeRev.Set(v.treeRev.Peek() + 1)
+}
+
+func (v *sandboxView) cancelRun() {
+	if v.runCancel != nil {
+		v.runCancel()
+		v.runCancel = nil
+	}
 }
 
 func (v *sandboxView) roomBounds() ui.Rect {
@@ -245,7 +257,7 @@ func (v *sandboxView) view() {
 					},
 				).OnClick(func() { d.openViewport(v.id, "") })
 			})
-			ui.Show(func() bool { d.rev.Get(); return !v.live() },
+			ui.Show(func() bool { d.rev.Get(); return !v.live() && !v.stopFailed },
 				func() {
 					glyphButtonIn("start", glyphStart, "Start", "Start", t.Accent).
 						Disabled(func() bool { d.rev.Get(); return v.busy }).
@@ -257,16 +269,20 @@ func (v *sandboxView) view() {
 						OnClick(func() { d.stop(v.id) })
 					// Setup shows the Setup in the page's place while the
 					// sandbox starts or runs, and the page again.
-					toggle("setup", glyphSetup, "Setup", func() bool {
-						d.rev.Get()
-						return v.showSetup
-					}).OnClick(func() {
-						v.showSetup = !v.showSetup
-						d.touch()
+					ui.Show(func() bool { d.rev.Get(); return v.live() }, func() {
+						toggle("setup", glyphSetup, "Setup", func() bool {
+							d.rev.Get()
+							return v.showSetup
+						}).OnClick(func() {
+							v.showSetup = !v.showSetup
+							d.touch()
+						})
 					})
 				},
 			)
-			glyphButton("clone", glyphCopy, "Clone").OnClick(func() { d.clone(v.id) })
+			glyphButton("clone", glyphCopy, "Clone").
+				Disabled(func() bool { d.rev.Get(); return d.backend.Runtime().ConfigProblem != "" }).
+				OnClick(func() { d.clone(v.id) })
 			// A start under way would race the deletion of the Home.
 			glyphButton("destroy", glyphTrash, "Destroy").
 				Disabled(func() bool { d.rev.Get(); return v.busy }).

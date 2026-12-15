@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"errors"
 	"image"
 	"slices"
 	"strings"
@@ -72,6 +73,7 @@ type viewportWindow struct {
 	// Isolated signals owned by this window.
 	rev       *ui.Signal[uint64]
 	targetKey *ui.Signal[int]
+	everShown *ui.Signal[bool]
 	bitmap    *ui.Signal[*ui.Bitmap]
 	behind    *ui.Signal[bool]
 	chosen    *ui.Signal[int]
@@ -102,6 +104,8 @@ type viewportWindow struct {
 	wantFront     bool
 	stream        ViewportStream
 	streamOpening bool
+	streamShown   bool
+	streamCtx     context.Context
 	streamCancel  context.CancelFunc
 	err           string
 	inputs        chan func()
@@ -143,9 +147,10 @@ type viewportWindow struct {
 func newViewportWindow(d *Dashboard, snap viewportSnapshot, initialLink string) *viewportWindow {
 	vw := &viewportWindow{
 		d:           d,
-		rev:         ui.NewSignal[uint64](0),
-		targetKey:   ui.NewSignal(0),
-		bitmap:      ui.NewSignal[*ui.Bitmap](nil),
+		rev:              ui.NewSignal[uint64](0),
+		targetKey:        ui.NewSignal(0),
+		everShown:        ui.NewSignal(false),
+		bitmap:           ui.NewSignal[*ui.Bitmap](nil),
 		behind:      ui.NewSignal(false),
 		chosen:      ui.NewSignal(0),
 		address:     ui.NewSignal(""),
@@ -317,15 +322,27 @@ func (vw *viewportWindow) closeStream() {
 		vw.streamCancel()
 		vw.streamCancel = nil
 	}
+	vw.streamCtx = nil
 	if stream := vw.stream; stream != nil {
 		vw.stream = nil
 		go stream.Close()
 	}
 	vw.clearPendingMove()
 	vw.streamOpening = false
+	vw.streamShown = false
 	vw.fronting = false
 	vw.composing = false
 	vw.sentW, vw.sentH = 0, 0
+}
+
+// clearFrame drops the previously painted tab's bitmap and geometry so
+// neither stale visuals nor stale coordinate scaling reach a newly
+// selected tab before its first frame arrives.
+func (vw *viewportWindow) clearFrame() {
+	vw.streamShown = false
+	vw.bitmap.Set(nil)
+	vw.frameW, vw.frameH = 0, 0
+	vw.pageW, vw.pageH = 0, 0
 }
 
 func (vw *viewportWindow) applyTarget(snap viewportSnapshot, initialLink string) {
@@ -350,6 +367,7 @@ func (vw *viewportWindow) applyTarget(snap viewportSnapshot, initialLink string)
 	vw.err = ""
 	vw.sent, vw.sentFrom = "", ""
 	vw.toBar = false
+	vw.streamShown = false
 	vw.frameW, vw.frameH = 0, 0
 	vw.pageW, vw.pageH = 0, 0
 
@@ -358,6 +376,7 @@ func (vw *viewportWindow) applyTarget(snap viewportSnapshot, initialLink string)
 		if vw.targetSeq != seq {
 			return
 		}
+		vw.everShown.Set(false)
 		vw.bitmap.Set(nil)
 		vw.behind.Set(false)
 		vw.chosen.Set(0)
@@ -386,6 +405,7 @@ func (vw *viewportWindow) applyUpdate(snap viewportSnapshot) {
 		vw.wantFront = true
 		vw.err = ""
 		vw.sent, vw.sentFrom = "", ""
+		vw.streamShown = false
 		vw.frameW, vw.frameH = 0, 0
 		vw.pageW, vw.pageH = 0, 0
 	}
@@ -394,6 +414,7 @@ func (vw *viewportWindow) applyUpdate(snap viewportSnapshot) {
 	}
 	vw.post(func() {
 		if dropped {
+			vw.everShown.Set(false)
 			vw.bitmap.Set(nil)
 			vw.behind.Set(false)
 			vw.chosen.Set(0)
@@ -563,6 +584,7 @@ func (vw *viewportWindow) openStream() {
 	vw.wantFront = false
 	vw.sentW, vw.sentH = 0, 0
 	ctx, cancel := context.WithCancel(context.Background())
+	vw.streamCtx = ctx
 	vw.streamCancel = cancel
 	inputs := make(chan func(), inputBacklog)
 	vw.inputs = inputs
@@ -642,6 +664,7 @@ func (vw *viewportWindow) openStream() {
 					}
 					gone := vw.tab
 					vw.closeStream()
+					vw.clearFrame()
 					vw.tab = ""
 					vw.behind.Set(false)
 					if other := vw.otherTab(gone); other != "" {
@@ -662,7 +685,7 @@ func (vw *viewportWindow) openStream() {
 			default:
 			}
 			vw.post(func() {
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && vw.stream == stream {
 					vw.show(frame)
 				}
 			})
@@ -817,10 +840,11 @@ func (vw *viewportWindow) openTab(address string, typing bool, then func(shown b
 	}()
 }
 
-// switchTo replaces the active stream with tab. The prior frame stays on
-// screen until the new tab's first frame arrives.
+// switchTo replaces the active stream with tab and clears the previous
+// tab's bitmap and geometry while keeping the chrome mounted.
 func (vw *viewportWindow) switchTo(tab string, bringFront bool) {
 	vw.closeStream()
+	vw.clearFrame()
 	vw.tab, vw.wantFront, vw.sent = tab, bringFront, ""
 	vw.behind.Set(false)
 	vw.chosen.Set(vw.shownIndex())
@@ -961,24 +985,49 @@ func withBrowserTimeout(question func(context.Context)) {
 }
 
 // copy puts the text selected in the page on this Mac's clipboard, as its
-// user asked by Copy or Cut, and with Cut has the page cut it. It is the
-// page's word, and goes nowhere else.
+// user asked by Copy or Cut, and with Cut has the page cut it only after
+// the full selection has reached this Mac's clipboard. It is the page's
+// word, and goes nowhere else.
 func (vw *viewportWindow) copy(cut bool) {
-	stream := vw.stream
-	if stream == nil {
+	stream, sctx := vw.stream, vw.streamCtx
+	if stream == nil || sctx == nil {
 		return
 	}
 	vw.send(func() {
-		withBrowserTimeout(func(ctx context.Context) {
-			text, err := stream.Selection(ctx)
-			if err != nil || text == "" {
+		ctx, cancel := context.WithTimeout(sctx, browserPatience)
+		defer cancel()
+		text, err := stream.Selection(ctx)
+		truncated := errors.Is(err, viewport.ErrSelectionTruncated)
+		if (err != nil && !truncated) || text == "" {
+			return
+		}
+		if cut && truncated {
+			return
+		}
+		if !cut {
+			vw.post(func() {
+				if sctx.Err() == nil && vw.stream == stream {
+					vw.writeClipboard(text)
+				}
+			})
+			return
+		}
+		wrote := make(chan bool, 1)
+		vw.post(func() {
+			if sctx.Err() != nil || vw.stream != stream {
+				wrote <- false
 				return
 			}
-			vw.post(func() { vw.writeClipboard(text) })
-			if cut {
+			vw.writeClipboard(text)
+			wrote <- true
+		})
+		select {
+		case ok := <-wrote:
+			if ok && sctx.Err() == nil {
 				stream.Edit(viewport.EditCut)
 			}
-		})
+		case <-ctx.Done():
+		}
 	})
 }
 
@@ -1061,6 +1110,10 @@ func (vw *viewportWindow) tabTitles() []string {
 
 // show updates the bitmap in place without touching vw.rev or d.rev.
 func (vw *viewportWindow) show(f viewport.Frame) {
+	vw.streamShown = true
+	if !vw.everShown.Peek() {
+		vw.everShown.Set(true)
+	}
 	b := f.Image.Bounds()
 	bm := vw.bitmap.Peek()
 	if bm == nil || b.Dx() != vw.frameW || b.Dy() != vw.frameH {
@@ -1141,6 +1194,22 @@ func (vw *viewportWindow) onPointer(ev ui.PointerEvent) {
 	if stream == nil {
 		return
 	}
+	if !vw.streamShown {
+		switch ev.Kind {
+		case ui.PointerPress:
+			if stream.Behind() {
+				vw.caretX, vw.caretY = ev.Window.X, ev.Window.Y
+				vw.frames.Focus()
+				vw.fronting = true
+				vw.send(func() { stream.Front() })
+			}
+		case ui.PointerRelease:
+			if vw.fronting {
+				vw.fronting = false
+			}
+		}
+		return
+	}
 	vw.ensureBoxBounds()
 	x, y := vw.toPage(ev.X, ev.Y)
 	mods := viewportMods(ev.Mods)
@@ -1170,7 +1239,7 @@ func (vw *viewportWindow) onPointer(ev ui.PointerEvent) {
 
 func (vw *viewportWindow) onPointerMove(lx, ly float32) {
 	stream := vw.stream
-	if stream == nil {
+	if stream == nil || !vw.streamShown {
 		return
 	}
 	vw.ensureBoxBounds()
@@ -1181,7 +1250,7 @@ func (vw *viewportWindow) onPointerMove(lx, ly float32) {
 
 func (vw *viewportWindow) onScroll(ev ui.ScrollEvent) bool {
 	stream := vw.stream
-	if stream == nil {
+	if stream == nil || !vw.streamShown {
 		return false
 	}
 	vw.ensureBoxBounds()
@@ -1217,6 +1286,9 @@ func (vw *viewportWindow) handleKey(ev ui.KeyEvent, down bool) bool {
 		}
 		return true
 	}
+	if !vw.streamShown {
+		return false
+	}
 	key, ok := viewportKeys[ev.Key]
 	if !ok {
 		return false
@@ -1229,17 +1301,19 @@ func (vw *viewportWindow) handleKey(ev ui.KeyEvent, down bool) bool {
 // InsertText implements ui.TextClient.
 func (vw *viewportWindow) InsertText(text string, _ bool, _, _ int) {
 	vw.composing = false
-	if stream := vw.stream; stream != nil {
+	if stream := vw.stream; stream != nil && vw.streamShown {
 		vw.send(func() { stream.Text(text) })
 	}
 }
 
 // Compose implements ui.TextClient.
 func (vw *viewportWindow) Compose(text string, caret int, _ bool, _, _ int) {
-	vw.composing = text != ""
-	if stream := vw.stream; stream != nil {
+	if stream := vw.stream; stream != nil && vw.streamShown {
+		vw.composing = text != ""
 		vw.send(func() { stream.Compose(text, caret) })
+		return
 	}
+	vw.composing = false
 }
 
 // EndComposition implements ui.TextClient.
@@ -1262,7 +1336,7 @@ func (vw *viewportWindow) TextInputState() ui.TextInputState {
 // Command handles Edit menu commands while the Viewport frames have focus.
 func (vw *viewportWindow) Command(name string, run bool) bool {
 	stream := vw.stream
-	if stream == nil {
+	if stream == nil || !vw.streamShown {
 		return false
 	}
 	if command, edits := editCommands[name]; edits {
@@ -1424,7 +1498,7 @@ func (vw *viewportWindow) bodyView() {
 					})
 				},
 				func() {
-					ui.Show(func() bool { return vw.bitmap.Get() != nil || vw.behind.Get() },
+					ui.Show(func() bool { return vw.everShown.Get() || vw.bitmap.Get() != nil || vw.behind.Get() },
 						func() {
 							ui.Show(func() bool { vw.rev.Get(); return len(vw.tabs) > 1 }, func() {
 								tabStrip("Browser Tabs", vw.chosen, func() []string {

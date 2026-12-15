@@ -177,15 +177,20 @@ func newGate(l lease, failed func(error)) *gate {
 func (g *gate) telemetry() sandbox.GateTelemetry {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	var leaseFor time.Duration
+	var leaseFor, holdFor time.Duration
+	now := g.now()
 	if g.open {
-		leaseFor = max(g.until.Sub(g.now()), 0)
+		leaseFor = max(g.until.Sub(now), 0)
+	}
+	if g.standingLocked() == "" && now.Before(g.heldUntil) {
+		holdFor = g.heldUntil.Sub(now)
 	}
 	return sandbox.GateTelemetry{
 		Open:                  g.open,
 		LeaseFor:              leaseFor,
 		LockReason:            g.reason,
 		Held:                  g.heldLocked(),
+		HoldFor:               holdFor,
 		Interface:             g.iface,
 		InterfaceChange:       g.change,
 		Locks:                 g.locks,
@@ -480,6 +485,7 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 	}
 	now := g.now()
 	freshLease, freshHold := 0, 0
+	var latestLease, latestHold time.Time
 	for u, at := range g.vouched {
 		if !now.Before(at.Add(g.belief())) {
 			delete(g.vouched, u)
@@ -491,31 +497,43 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 		}
 		if now.Before(at.Add(sandbox.LeaseDuration)) {
 			freshLease++
+			if at.After(latestLease) {
+				latestLease = at
+			}
 		}
 		if g.hold && now.Before(at.Add(sandbox.HoldDuration)) {
 			freshHold++
+			if at.After(latestHold) {
+				latestHold = at
+			}
 		}
 	}
 	need := max(g.quorum, 1)
-	until := g.leaseUntil(start)
-	inTime := now.Before(until)
 	// Of the answers to the probes sent together, the first is shown.
 	if start.After(g.shown) {
 		g.exit, g.latency, g.shown = a.exit, a.latency, start
 	}
-	// The lease is counted from when the probe was sent, and so is the
-	// Hold. An answer to an earlier probe, or a second one to the same,
-	// has nothing to add; one that came too late for the lease renews
-	// the Hold alone, unless a later probe was answered with an address
-	// that is not expected. Opening or renewing requires at least quorum
-	// distinct probe URLs to vouch for an expected exit address.
+	// The lease is counted from when the latest probe in the current
+	// quorum was sent, and so is the Hold. A late answer from a slow
+	// probe URL that completes a quorum with a newer probe URL must not
+	// clamp the lease to the slow probe's stale send time; one that came
+	// too late for the lease renews the Hold alone, unless a later probe
+	// was answered with an address that is not expected. Opening or
+	// renewing requires at least quorum distinct probe URLs to vouch for
+	// an expected exit address.
 	var leaseFor, holdFor time.Duration
-	if freshLease >= need && inTime && !(g.open && !until.After(g.until)) {
-		leaseFor = until.Sub(now)
+	var until, heldUntil time.Time
+	if freshLease >= need && now.Before(start.Add(sandbox.LeaseDuration)) {
+		until = g.leaseUntil(latestLease)
+		if now.Before(until) && !(g.open && !until.After(g.until)) {
+			leaseFor = until.Sub(now)
+		}
 	}
-	heldUntil := start.Add(sandbox.HoldDuration)
-	if g.hold && freshHold >= need && start.After(g.mismatchAt) && heldUntil.After(g.heldUntil) {
-		holdFor = heldUntil.Sub(now)
+	if g.hold && freshHold >= need && now.Before(start.Add(sandbox.HoldDuration)) && latestHold.After(g.mismatchAt) {
+		heldUntil = latestHold.Add(sandbox.HoldDuration)
+		if heldUntil.After(g.heldUntil) {
+			holdFor = heldUntil.Sub(now)
+		}
 	}
 	if leaseFor == 0 && holdFor == 0 {
 		return
@@ -527,7 +545,7 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 		return
 	}
 	if holdFor > 0 {
-		g.heldFrom, g.heldUntil = start, heldUntil
+		g.heldFrom, g.heldUntil = latestHold, heldUntil
 		g.held(holdFor)
 	}
 	if leaseFor > 0 {

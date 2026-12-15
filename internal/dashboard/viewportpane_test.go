@@ -929,6 +929,7 @@ func TestAttentionMarkIsNotClearedWhileWindowHiddenOrInactive(t *testing.T) {
 func TestStopCancelsAnInFlightStart(t *testing.T) {
 	startEntered := make(chan struct{})
 	releaseStart := make(chan struct{})
+	var releaseOnce sync.Once
 	base := &fakeBackend{
 		runtime: Runtime{SharedFolderRoot: "/Users/Shared/zeolite/shared.noindex"},
 	}
@@ -940,11 +941,7 @@ func TestStopCancelsAnInFlightStart(t *testing.T) {
 			return context.Canceled
 		},
 		onStop: func(string) {
-			select {
-			case <-releaseStart:
-			default:
-				close(releaseStart)
-			}
+			releaseOnce.Do(func() { close(releaseStart) })
 		},
 	}
 	queue := make(chan func(), 256)
@@ -996,9 +993,127 @@ func (b *blockingStartBackend) Start(cfg sandbox.Config) error {
 	return b.onStart(cfg)
 }
 
-func (b *blockingStartBackend) Stop(id string) {
-	b.fakeBackend.Stop(id)
+func (b *blockingStartBackend) Stop(id string) error {
+	err := b.fakeBackend.Stop(id)
 	if b.onStop != nil {
 		b.onStop(id)
 	}
+	return err
+}
+
+// A truncated browser selection (ErrSelectionTruncated) may still be copied
+// to the Mac clipboard, but Cut refuses to send EditCut or overwrite the
+// clipboard so oversized text is never destructively deleted from the page.
+func TestViewportTruncatedSelectionAllowsCopyAndRefusesCut(t *testing.T) {
+	h, _ := browsing(t, 1280, 900, homeTab)
+	vw := h.showBrowser()
+	h.settle("Viewport first frame", func() bool { return vw.bitmap.Peek() != nil && vw.stream != nil })
+	stream := h.backend.opens()[0]
+
+	h.backend.mu.Lock()
+	h.backend.selected = "truncated-prefix"
+	h.backend.selectionErr = viewport.ErrSelectionTruncated
+	h.backend.mu.Unlock()
+	h.vpTT.SetClipboard("keep-me")
+
+	// Cut must query selection, see ErrSelectionTruncated, keep clipboard
+	// untouched, and never dispatch EditCut.
+	if !vw.Command("cut", true) {
+		t.Fatal("Command(cut) returned false on shown Viewport")
+	}
+	h.settle("selection queried for cut", func() bool { return stream.sawInput("selection") })
+	time.Sleep(30 * time.Millisecond)
+	h.vpTT.Frame()
+	if got := h.vpTT.Clipboard(); got != "keep-me" {
+		t.Errorf("clipboard after refused truncated Cut = %q, want keep-me", got)
+	}
+	if stream.sawInput("edit cut") {
+		t.Errorf("truncated Cut dispatched edit cut: %v", stream.inputsSince(0))
+	}
+
+	// Copy on the same truncated selection writes the prefix without EditCut.
+	if !vw.Command("copy", true) {
+		t.Fatal("Command(copy) returned false on shown Viewport")
+	}
+	h.settle("truncated prefix copied", func() bool { return h.vpTT.Clipboard() == "truncated-prefix" })
+	if stream.sawInput("edit cut") {
+		t.Errorf("Copy dispatched edit cut: %v", stream.inputsSince(0))
+	}
+}
+
+// Switching Browser Tabs clears the prior tab's bitmap and suppresses
+// page-directed clicks until the newly selected tab's first frame arrives,
+// while keeping the Address Bar mounted across the switch.
+func TestViewportTabSwitchClearsStaleBitmapAndSuppressesPreFrameInput(t *testing.T) {
+	h, _ := browsing(t, 1280, 900, homeTab, docsTab)
+	vw := h.showBrowser()
+	h.settle("homeTab first frame", func() bool {
+		return vw.bitmap.Peek() != nil && vw.stream != nil && vw.stream.Tab() == homeTab.ID
+	})
+
+	docsBlocked := make(chan struct{})
+	releaseDocs := make(chan struct{})
+	var blockOnce sync.Once
+	h.backend.mu.Lock()
+	h.backend.framePause = func(tab string) {
+		if tab != docsTab.ID {
+			return
+		}
+		blockOnce.Do(func() {
+			close(docsBlocked)
+			<-releaseDocs
+		})
+	}
+	h.backend.mu.Unlock()
+
+	vw.chosen.Set(1)
+	h.settle("docsTab stream opened before first frame", func() bool {
+		return vw.stream != nil && vw.stream.Tab() == docsTab.ID
+	})
+	select {
+	case <-docsBlocked:
+	case <-time.After(2 * time.Second):
+		close(releaseDocs)
+		t.Fatal("docsTab Next did not hit framePause")
+	}
+
+	// Stale bitmap is cleared while the Address Bar stays mounted.
+	if vw.bitmap.Peek() != nil {
+		close(releaseDocs)
+		t.Fatal("prior tab's bitmap stayed painted after switching tabs")
+	}
+	if _, hasAddr := h.vpTT.Find("Address"); !hasAddr {
+		close(releaseDocs)
+		t.Fatal("Address Bar unmounted during tab switch")
+	}
+
+	// Clicking the canvas before docsTab's first frame arrives must not send
+	// stale pointer coordinates into docsTab.
+	if err := h.vpTT.Click("Viewport"); err != nil {
+		close(releaseDocs)
+		t.Fatalf("clicking Viewport before first frame: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	docsStream := h.backend.opens()[1]
+	for _, in := range docsStream.inputsSince(0) {
+		if strings.HasPrefix(in, "mouse") {
+			close(releaseDocs)
+			t.Fatalf("pre-frame click leaked into new tab: %v", docsStream.inputsSince(0))
+		}
+	}
+
+	// Once docsTab's first frame paints, clicks reach docsTab normally.
+	close(releaseDocs)
+	h.settle("docsTab first frame", func() bool { return vw.bitmap.Peek() != nil && vw.streamShown })
+	if err := h.vpTT.Click("Viewport"); err != nil {
+		t.Fatalf("clicking Viewport after first frame: %v", err)
+	}
+	h.settle("post-frame click delivered", func() bool {
+		for _, in := range docsStream.inputsSince(0) {
+			if strings.HasPrefix(in, "mousePressed ") {
+				return true
+			}
+		}
+		return false
+	})
 }

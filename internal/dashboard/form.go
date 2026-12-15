@@ -369,7 +369,9 @@ func (v *sandboxView) save() bool {
 		v.draft.folderChoice.Set(next.SharedFolder)
 		v.draft.newFolder.Set("")
 	}
-	v.pendingSave = v.d.save()
+	seq := v.d.save()
+	v.pendingSave = seq
+	v.needSaveSeq = seq
 	v.d.touch()
 	return true
 }

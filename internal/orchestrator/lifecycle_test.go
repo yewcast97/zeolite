@@ -1855,3 +1855,74 @@ func TestRemoveContainerWaitsOutConcurrentRemovalInProgress(t *testing.T) {
 		t.Fatalf("removeContainer stuck in removing = %v, want DeadlineExceeded", err)
 	}
 }
+
+// If the gatekeeper's log stream ends after GateReady but before the
+// workstation becomes ready, followGatekeeper cancels the in-flight Start
+// so the sandbox fails cleanly into StateError and tears down instead of
+// running on without gate telemetry.
+func TestGatekeeperExitDuringStartFailsAndTearsDown(t *testing.T) {
+	d := newPodDaemon(t)
+	errStatus := make(chan sandbox.Status, 1)
+	o, err := New(context.Background(), d.endpoint(), func(u sandbox.Update) {
+		if u.Status != nil && u.Status.State == sandbox.StateError {
+			select {
+			case errStatus <- *u.Status:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { o.Close(context.Background()) })
+	if err := o.LoadBackstop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	wsCanceled := make(chan bool, 1)
+	d.onCreateAfter = func(c *fakeContainer, ctx context.Context) bool {
+		if c.labels[labelRole] != roleWorkstation {
+			return false
+		}
+		if gk := d.findByRole(roleGatekeeper); gk != nil {
+			gk.closeLogs()
+		}
+		select {
+		case <-ctx.Done():
+			wsCanceled <- true
+			return true
+		case <-time.After(3 * time.Second):
+			wsCanceled <- false
+			return false
+		}
+	}
+
+	opts, carrier := testStartOptions()
+	startErr := o.Start(context.Background(), testSandboxConfig("s1"), opts)
+	if startErr == nil || !strings.Contains(startErr.Error(), "the gatekeeper stopped") {
+		t.Fatalf("Start = %v, want error mentioning 'the gatekeeper stopped'", startErr)
+	}
+	if !<-wsCanceled {
+		t.Error("workstation creation was not canceled when gatekeeper exited mid-Start")
+	}
+	select {
+	case st := <-errStatus:
+		if !strings.Contains(st.Error, "the gatekeeper stopped") {
+			t.Errorf("StateError = %q, want 'the gatekeeper stopped'", st.Error)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for StateError")
+	}
+	o.mu.Lock()
+	_, stillRunning := o.running["s1"]
+	o.mu.Unlock()
+	if stillRunning {
+		t.Error("pod stayed in o.running after mid-Start gatekeeper exit")
+	}
+	carrier.mu.Lock()
+	stopped := carrier.stopped
+	carrier.mu.Unlock()
+	if stopped != 1 {
+		t.Errorf("carrier.Stop called %d times, want 1", stopped)
+	}
+}

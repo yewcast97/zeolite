@@ -556,9 +556,18 @@ func mergeTOMLRegistry(file, home, shared, self string, r sandbox.Registry, serv
 	if text != "" && !strings.HasSuffix(text, "\n") {
 		text += "\n"
 	}
+	existingServers, _ := before[r.Servers].(map[string]any)
 	sorted := append([]string(nil), servers...)
 	sort.Strings(sorted)
+	var shadowed, toWrite []string
 	for _, name := range sorted {
+		// A server of the user's own that has a name of the app's keeps it:
+		// the app's is not written over it, and is said to be missing.
+		if _, exists := existingServers[name]; exists && !stale[name] {
+			shadowed = append(shadowed, name)
+			continue
+		}
+		toWrite = append(toWrite, name)
 		if text != "" && !strings.HasSuffix(text, "\n\n") {
 			text += "\n"
 		}
@@ -573,15 +582,17 @@ func mergeTOMLRegistry(file, home, shared, self string, r sandbox.Registry, serv
 	}
 	wrote := appsTOMLServers(self, r, after)
 	if !reflect.DeepEqual(withoutServers(r, before, stale), withoutServers(r, after, wrote)) ||
-		len(wrote) != len(servers) ||
+		len(wrote) != len(toWrite) ||
 		!reflect.DeepEqual(tomlCommentLines(string(data)), tomlCommentLines(text)) {
 		return registryError(file, "writing the sandbox's servers would change what else it says")
 	}
-	if text == string(data) {
-		return nil
+	if text != string(data) {
+		if err := replaceFile(target, []byte(text)); err != nil {
+			return registryError(file, err)
+		}
 	}
-	if err := replaceFile(target, []byte(text)); err != nil {
-		return registryError(file, err)
+	if len(shadowed) > 0 {
+		return fmt.Errorf("the MCP registry %s has servers of its own named %s: the sandbox's are not written over them", file, strings.Join(shadowed, ", "))
 	}
 	return nil
 }

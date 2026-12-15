@@ -2427,7 +2427,7 @@ func TestStandInInterfaceQueriesUDPFirstAndFallsBackToTCP(t *testing.T) {
 
 	var (
 		mu      sync.Mutex
-		udpMode = "answer" // "answer", "truncated", "refuse"
+		udpMode = "answer" // "answer", "truncated", "refuse", "silent"
 	)
 	r.mu.Lock()
 	r.answer = func(ctx context.Context, d dialed) (net.Conn, error) {
@@ -2442,6 +2442,14 @@ func TestStandInInterfaceQueriesUDPFirstAndFallsBackToTCP(t *testing.T) {
 			go func() {
 				defer far.Close()
 				buf := make([]byte, dnsBufferSize)
+				if mode == "silent" {
+					// Drain UDP attempts without answering until the Carrier closes the socket.
+					for {
+						if _, err := far.Read(buf); err != nil {
+							return
+						}
+					}
+				}
 				n, err := far.Read(buf)
 				if err != nil {
 					return
@@ -2527,7 +2535,7 @@ func TestStandInInterfaceQueriesUDPFirstAndFallsBackToTCP(t *testing.T) {
 		}
 		defer conn.Close()
 		conn.Write(dnsQueryPacket(t, id, "standin.example.com.", dnsmessage.TypeA, dnsmessage.ClassINET))
-		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		conn.SetReadDeadline(time.Now().Add(4 * time.Second))
 		buf := make([]byte, 512)
 		n, err := conn.Read(buf)
 		if err != nil {
@@ -2574,7 +2582,23 @@ func TestStandInInterfaceQueriesUDPFirstAndFallsBackToTCP(t *testing.T) {
 		t.Fatalf("refused UDP fallback dials = %+v, want [udp4 tcp4]", dials)
 	}
 
-	// 4. Switching to non-stand-in en0 uses tcp4 exclusively.
+	// 4. Silently dropped UDP falls back to TCP well within the query budget.
+	mu.Lock()
+	udpMode = "silent"
+	mu.Unlock()
+	before = len(r.dialsTo(toStr))
+	start := time.Now()
+	if got := ask(0x7005); got != [4]byte{198, 18, 0, 88} {
+		t.Fatalf("silent UDP fallback answer = %v, want 198.18.0.88", got)
+	}
+	if elapsed := time.Since(start); elapsed >= 4*time.Second {
+		t.Fatalf("silent UDP fallback took %v, want < 4s", elapsed)
+	}
+	if dials := r.dialsTo(toStr)[before:]; len(dials) != 2 || dials[0].network != "udp4" || dials[1].network != "tcp4" {
+		t.Fatalf("silent UDP fallback dials = %+v, want [udp4 tcp4]", dials)
+	}
+
+	// 5. Switching to non-stand-in en0 uses tcp4 exclusively.
 	r.set(ethernet())
 	r.acknowledge(true)
 	r.mu.Lock()
