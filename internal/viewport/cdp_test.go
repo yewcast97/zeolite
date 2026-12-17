@@ -1386,6 +1386,7 @@ func TestStreamResizeClampsAndUpdatesScreencast(t *testing.T) {
 	if err := s.Resize(1440, 900); err != nil {
 		t.Fatal(err)
 	}
+	b.waitCommand("Page.stopScreencast")
 	m := b.waitCommand("Emulation.setDeviceMetricsOverride")
 	if m.Params["width"] != float64(1440) || m.Params["height"] != float64(900) || m.Params["deviceScaleFactor"] != float64(1) || m.Params["mobile"] != false {
 		t.Errorf("Resize(1440, 900) sent metrics %v", m.Params)

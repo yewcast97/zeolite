@@ -513,7 +513,7 @@ func TestTheBridgeFindsItsServerByName(t *testing.T) {
 		t.Fatalf("what the supervisor was told reads back as %+v (%v)", read, err)
 	}
 	command, err := bridged(read, testSelf, "browser")
-	if err != nil || strings.Join(command, " ") != "playwright-mcp --cdp-endpoint http://127.0.0.1:9222" {
+	if err != nil || strings.Join(command, " ") != "playwright-mcp --cdp-endpoint http://127.0.0.1:9223" {
 		t.Errorf("the browser server is %q (%v)", command, err)
 	}
 	command, err = bridged(read, testSelf, "macos")
@@ -524,7 +524,7 @@ func TestTheBridgeFindsItsServerByName(t *testing.T) {
 	if command, err := bridged(sandbox.SupervisorConfig{}, testSelf, "sandbox"); err != nil || strings.Join(command, " ") != testSelf+" state" {
 		t.Errorf("the state server is %q (%v)", command, err)
 	}
-	if command, err := bridged(sandbox.SupervisorConfig{}, testSelf, "browser"); err != nil || strings.Join(command, " ") != "playwright-mcp --cdp-endpoint http://127.0.0.1:9222" {
+	if command, err := bridged(sandbox.SupervisorConfig{}, testSelf, "browser"); err != nil || strings.Join(command, " ") != "playwright-mcp --cdp-endpoint http://127.0.0.1:9223" {
 		t.Errorf("the browser server without Host Tools is %q (%v)", command, err)
 	}
 	if got := strings.Join(serverNames(read), " "); got != "sandbox browser macos" {

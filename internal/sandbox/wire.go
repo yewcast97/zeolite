@@ -285,8 +285,9 @@ type SessionState struct {
 	Agent string `json:"agent,omitempty"`
 }
 
-// BrowserState is whether the workstation's Web Test Browser accepts
-// connections on BrowserPort, or why it does not.
+// BrowserState is whether the workstation's Web Test Browser daemons
+// accept connections on BrowserPort and AgentBrowserPort, or why they
+// do not.
 type BrowserState struct {
 	Ready bool `json:"ready"`
 	// Error is why it is not, when the supervisor knows.

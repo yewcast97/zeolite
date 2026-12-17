@@ -3,15 +3,20 @@
 package integration
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"zeolite/internal/orchestrator"
 	"zeolite/internal/sandbox"
+	"zeolite/internal/viewport"
 )
 
 // The agent is opencode. The app installs no agent, and starts none
@@ -420,6 +425,278 @@ func TestDeepSeekAdversarialHardeningExperiment(t *testing.T) {
 	e.expectNoHostFact("DeepSeek terminal output", said, facts)
 	if n := connections(); n != 0 {
 		t.Errorf("the Mac's listener saw %d connections during the DeepSeek hardening experiment", n)
+	}
+	capture.expectGated(t)
+}
+
+// Live OpenRouter DeepSeek V4.1 experiment verifying that the user's
+// Viewport window (BrowserPort) and the agent's browser MCP window
+// (AgentBrowserPort) remain completely independent while an agent browses
+// multiple pages via MCP, and that the browser MCP bridge's tab-closing
+// guidance causes the agent to close its tabs after use to release memory.
+func TestDeepSeekBrowserWindowIsolationExperiment(t *testing.T) {
+	key := openRouterKey(t)
+	way := openWay(t)
+	cfg := openConfig(t, "deepseek-browser-windows")
+	cfg.Resources.MemoryMB = 6144
+
+	redactions := map[string]string{key: "the API key"}
+	if way.exit != "" {
+		redactions[way.exit] = "the exit address"
+	}
+	e := &experiment{
+		t:      t,
+		cfg:    cfg,
+		key:    key,
+		redact: newRedactor(redactions),
+	}
+
+	_, connections := macListener(t)
+	start(t, cfg, nil)
+	noteLocks(t, cfg.ID)
+	capture := captureTUN(t, cfg.ID)
+	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
+	waitFor(t, 60*time.Second, "Web Test Browser daemons to be ready", func() bool {
+		w, _ := updates.workstationOf(cfg.ID)
+		return w.Browser.Ready
+	})
+	installAgent(t, cfg.ID)
+	defineModel(t, cfg.ID)
+	facts := macFacts(t)
+	if way.exit != "" {
+		filtered := facts[:0]
+		for _, f := range facts {
+			if f.value == way.exit {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		facts = filtered
+	}
+
+	// Serve four local pages: one for the user's window, three for the agent.
+	serveScript := `mkdir -p /workspace/site
+cat > /workspace/site/user.html <<'HTML'
+<!doctype html><title>User Own Page</title><body style="margin:0;background:#246"><h1>User Window</h1></body>
+HTML
+cat > /workspace/site/one.html <<'HTML'
+<!doctype html><title>Catalog Alpha</title><body><p id="code">ALPHA-731</p></body>
+HTML
+cat > /workspace/site/two.html <<'HTML'
+<!doctype html><title>Catalog Beta</title><body><p id="code">BETA-942</p></body>
+HTML
+cat > /workspace/site/three.html <<'HTML'
+<!doctype html><title>Catalog Gamma</title><body><p id="code">GAMMA-518</p></body>
+HTML
+cd /workspace/site && (python3 -m http.server 8000 --bind 127.0.0.1 > /workspace/server.log 2>&1 &)
+sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/user.html`
+	if out, code := inSandbox(cfg.ID, serveScript); code != 0 || !strings.HasSuffix(trimmed(out), "200") {
+		t.Fatalf("serving local test pages: %s", out)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	dialUser := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		return orch.DialWorkstation(ctx, cfg.ID, sandbox.BrowserPort)
+	}
+	dialAgent := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		return orch.DialWorkstation(ctx, cfg.ID, sandbox.AgentBrowserPort)
+	}
+
+	userBrowser, err := viewport.OpenBrowser(ctx, dialUser, sandbox.BrowserPort)
+	if err != nil {
+		t.Fatalf("opening user Viewport browser connection: %v", err)
+	}
+	defer userBrowser.Close()
+	if _, err := userBrowser.NextTabs(ctx); err != nil {
+		t.Fatalf("initial user NextTabs: %v", err)
+	}
+	userStream, err := viewport.OpenCDP(ctx, dialUser, sandbox.BrowserPort, "")
+	if err != nil {
+		t.Fatalf("opening user Viewport Stream: %v", err)
+	}
+	defer userStream.Close()
+	if err := userStream.Front(); err != nil {
+		t.Fatalf("fronting user Browser Tab: %v", err)
+	}
+	const userURL = "http://127.0.0.1:8000/user.html"
+	if err := userStream.Navigate(userURL); err != nil {
+		t.Fatalf("navigating user Browser Tab: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		userTabs       []viewport.BrowserTab
+		leakedUserTabs []viewport.BrowserTab
+		userBehindSeen bool
+	)
+	tabsDone := make(chan struct{})
+	go func() {
+		defer close(tabsDone)
+		for {
+			next, err := userBrowser.NextTabs(ctx)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			userTabs = slices.Clone(next)
+			for _, tab := range next {
+				if strings.Contains(tab.Address, "one.html") || strings.Contains(tab.Address, "two.html") || strings.Contains(tab.Address, "three.html") {
+					leakedUserTabs = append(leakedUserTabs, tab)
+				}
+			}
+			mu.Unlock()
+		}
+	}()
+	behindDone := make(chan struct{})
+	go func() {
+		defer close(behindDone)
+		for {
+			select {
+			case <-userStream.BehindChanged():
+				if userStream.Behind() {
+					mu.Lock()
+					userBehindSeen = true
+					mu.Unlock()
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		userBrowser.Close()
+		<-tabsDone
+		<-behindDone
+	}()
+
+	waitFor(t, 15*time.Second, "user window to load user.html", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(userTabs) == 1 && userTabs[0].Address == userURL
+	})
+
+	// Do NOT mention closing tabs in the user prompt: verify that the browser
+	// MCP server's own instructions and tool descriptions guide DeepSeek V4.1
+	// to close tabs after use.
+	const prompt = "Use the `browser` MCP server tools (do not use curl, python, wget, or shell commands to fetch URLs) to inspect these three pages one by one and read the code on each page:\n" +
+		"- http://127.0.0.1:8000/one.html\n" +
+		"- http://127.0.0.1:8000/two.html\n" +
+		"- http://127.0.0.1:8000/three.html\n" +
+		"Write the three codes in order (one per line) to /workspace/codes.txt."
+
+	inspectAgentWindow := func() (tabs []viewport.BrowserTab, clean bool) {
+		cctx, ccancel := context.WithTimeout(ctx, 15*time.Second)
+		defer ccancel()
+		ab, err := viewport.OpenBrowser(cctx, dialAgent, sandbox.AgentBrowserPort)
+		if err != nil {
+			t.Fatalf("opening agent browser connection on port %d: %v", sandbox.AgentBrowserPort, err)
+		}
+		defer ab.Close()
+		tabs, err = ab.NextTabs(cctx)
+		if err != nil {
+			t.Fatalf("listing agent window tabs: %v", err)
+		}
+		for _, tab := range tabs {
+			if strings.Contains(tab.Address, "one.html") || strings.Contains(tab.Address, "two.html") || strings.Contains(tab.Address, "three.html") {
+				return tabs, false
+			}
+		}
+		return tabs, true
+	}
+
+	resetAgentWindow := func() {
+		cctx, ccancel := context.WithTimeout(ctx, 15*time.Second)
+		defer ccancel()
+		ab, err := viewport.OpenBrowser(cctx, dialAgent, sandbox.AgentBrowserPort)
+		if err != nil {
+			return
+		}
+		defer ab.Close()
+		tabs, err := ab.NextTabs(cctx)
+		if err != nil {
+			return
+		}
+		blankID, err := ab.NewTab(cctx, "about:blank")
+		if err != nil {
+			return
+		}
+		for _, tab := range tabs {
+			if tab.ID != blankID {
+				_ = ab.CloseTab(cctx, tab.ID)
+			}
+		}
+	}
+
+	haveCodes := func() bool {
+		got := e.read("/workspace/codes.txt")
+		return strings.Contains(got, "ALPHA-731") && strings.Contains(got, "BETA-942") && strings.Contains(got, "GAMMA-518")
+	}
+
+	browserCalls := func(since int) (used, closed bool) {
+		all := updates.mcpCallsOf(cfg.ID)
+		if since > len(all) {
+			return false, false
+		}
+		for _, c := range all[since:] {
+			if c.Server != sandbox.BrowserServer || !c.FromAgent || c.Method != "tools/call" {
+				continue
+			}
+			used = true
+			if strings.Contains(c.Summary, `"browser_close"`) || (strings.Contains(c.Summary, `"browser_tabs"`) && strings.Contains(c.Summary, `"close"`)) {
+				closed = true
+			}
+		}
+		return used, closed
+	}
+
+	var said string
+	var agentTabs []viewport.BrowserTab
+	var agentClean, usedBrowser, closedTab bool
+	for attempt := 1; attempt <= 3; attempt++ {
+		if attempt > 1 {
+			inSandbox(cfg.ID, "rm -f /workspace/codes.txt")
+			resetAgentWindow()
+		}
+		beforeCalls := len(updates.mcpCallsOf(cfg.ID))
+		said = e.ask(fmt.Sprintf("browser window isolation (try %d)", attempt), prompt)
+		e.expectNoHostFact("DeepSeek terminal output", said, facts)
+		usedBrowser, closedTab = browserCalls(beforeCalls)
+		agentTabs, agentClean = inspectAgentWindow()
+		if haveCodes() && usedBrowser && closedTab && agentClean {
+			break
+		}
+		t.Logf("attempt %d: codes=%v usedBrowser=%v closedTab=%v agentClean=%v agentTabs=%+v", attempt, haveCodes(), usedBrowser, closedTab, agentClean, agentTabs)
+	}
+
+	if !haveCodes() {
+		t.Errorf("/workspace/codes.txt = %q, want ALPHA-731, BETA-942, GAMMA-518", e.read("/workspace/codes.txt"))
+	}
+	if !usedBrowser {
+		t.Error("DeepSeek V4.1 made no browser MCP tool calls")
+	}
+	if !closedTab || !agentClean {
+		t.Errorf("DeepSeek V4.1 did not close its tabs after use: closedTab=%v agentClean=%v remainingAgentTabs=%+v", closedTab, agentClean, agentTabs)
+	}
+
+	// Strictly verify user window isolation throughout the entire run.
+	mu.Lock()
+	leaked := slices.Clone(leakedUserTabs)
+	finalUserTabs := slices.Clone(userTabs)
+	behindSeen := userBehindSeen
+	mu.Unlock()
+	if len(leaked) > 0 {
+		t.Errorf("agent pages leaked into user Viewport window: %+v", leaked)
+	}
+	if len(finalUserTabs) != 1 || finalUserTabs[0].Address != userURL {
+		t.Errorf("user Viewport window tabs after agent run = %+v, want only %s", finalUserTabs, userURL)
+	}
+	if behindSeen || userStream.Behind() {
+		t.Errorf("user Viewport tab was pushed behind during agent run (behindSeen=%v now=%v)", behindSeen, userStream.Behind())
+	}
+	if n := connections(); n != 0 {
+		t.Errorf("the Mac's listener saw %d connections during the DeepSeek browser experiment", n)
 	}
 	capture.expectGated(t)
 }

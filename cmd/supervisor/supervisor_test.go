@@ -2,12 +2,17 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"zeolite/internal/sandbox"
@@ -48,7 +53,10 @@ func TestCopyLinesPassesEverythingThrough(t *testing.T) {
 	in := "{\"id\":1}\n{\"id\":2}\nno newline at the end"
 	var out bytes.Buffer
 	var seen []string
-	copyLines(&out, strings.NewReader(in), func(line []byte) { seen = append(seen, string(line)) })
+	copyLines(&out, strings.NewReader(in), func(line []byte) []byte {
+		seen = append(seen, string(line))
+		return line
+	})
 	if out.String() != in {
 		t.Errorf("copied %q", out.String())
 	}
@@ -699,48 +707,16 @@ func TestRunDoesNotTrapSIGTERMAndUsesCanonicalDaemonErrors(t *testing.T) {
 	}
 }
 
-// The Web Test Browser daemon runs with its home, temp, XDG, and profile
-// directories inside SupervisorDir so neither /workspace nor top-level /tmp
-// is written to by Chromium.
+// Both Web Test Browser daemons (the user's on 9222 and the agent's on
+// 9223) run with separate home, temp, XDG, and profile directories under
+// SupervisorDir so neither /workspace nor top-level /tmp is written to
+// by Chromium and their windows stay isolated.
 func TestBrowserDaemonIsolatesFilesUnderSupervisorDir(t *testing.T) {
 	t.Setenv("HOME", sandbox.HomePath)
 	t.Setenv("TMPDIR", sandbox.TmpPath)
 	t.Setenv("XDG_CONFIG_HOME", "/workspace/.config")
 	t.Setenv("XDG_CACHE_HOME", "/workspace/.cache")
 
-	d := newBrowserDaemon()
-	if !strings.HasPrefix(d.dir, browserDir+"/") {
-		t.Errorf("browser working directory = %q, want under %q", d.dir, browserDir)
-	}
-	if d.readinessPort != sandbox.BrowserPort {
-		t.Errorf("browser readinessPort = %d, want %d", d.readinessPort, sandbox.BrowserPort)
-	}
-	gotEnv := map[string]string{}
-	for _, entry := range d.env {
-		k, v, ok := strings.Cut(entry, "=")
-		if ok {
-			gotEnv[k] = v
-		}
-	}
-	for _, key := range []string{"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"} {
-		if !strings.HasPrefix(gotEnv[key], browserDir+"/") {
-			t.Errorf("browser env %s = %q, want under %q", key, gotEnv[key], browserDir)
-		}
-	}
-	joined := strings.Join(d.command, " ")
-	if len(d.command) == 0 || d.command[0] != "chromium" {
-		t.Errorf("browser command starts with %q, want chromium directly", d.command)
-	}
-	for _, want := range []string{
-		"--user-data-dir=" + browserProfileDir,
-		"--disable-background-networking",
-		"--disable-breakpad",
-		"--remote-debugging-port=9222",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("browser command lacks %q: %s", want, joined)
-		}
-	}
 	uaAMD64 := browserUserAgent("156.0.7103.59\n", "amd64")
 	if !strings.Contains(uaAMD64, "(X11; Linux x86_64)") || !strings.Contains(uaAMD64, "(KHTML, like Gecko) Chrome/156.0.0.0") || strings.Contains(uaAMD64, "Headless") {
 		t.Errorf("browserUserAgent(amd64) = %q", uaAMD64)
@@ -749,8 +725,231 @@ func TestBrowserDaemonIsolatesFilesUnderSupervisorDir(t *testing.T) {
 	if !strings.Contains(uaARM64, "(X11; Linux aarch64)") || !strings.Contains(uaARM64, "(KHTML, like Gecko) Chrome/156.0.0.0") || strings.Contains(uaARM64, "Headless") {
 		t.Errorf("browserUserAgent(arm64) = %q", uaARM64)
 	}
-	withUA := strings.Join(browserCommand(uaARM64), " ")
-	if !strings.Contains(withUA, "--user-agent="+uaARM64) {
-		t.Errorf("browserCommand with UA lacks flag: %s", withUA)
+
+	user := newBrowserDaemon(userBrowserDir, sandbox.BrowserPort, uaARM64)
+	agent := newBrowserDaemon(agentBrowserDir, sandbox.AgentBrowserPort, uaARM64)
+	if user.dir == agent.dir {
+		t.Fatalf("user and agent browser daemons share working dir %q", user.dir)
+	}
+	for _, tc := range []struct {
+		label string
+		d     *daemon
+		root  string
+		port  int
+	}{
+		{"user", user, userBrowserDir, sandbox.BrowserPort},
+		{"agent", agent, agentBrowserDir, sandbox.AgentBrowserPort},
+	} {
+		if !strings.HasPrefix(tc.d.dir, tc.root+"/") || !strings.HasPrefix(tc.d.dir, browserDir+"/") {
+			t.Errorf("%s browser working directory = %q, want under %q", tc.label, tc.d.dir, tc.root)
+		}
+		if tc.d.readinessPort != tc.port {
+			t.Errorf("%s browser readinessPort = %d, want %d", tc.label, tc.d.readinessPort, tc.port)
+		}
+		gotEnv := map[string]string{}
+		for _, entry := range tc.d.env {
+			k, v, ok := strings.Cut(entry, "=")
+			if ok {
+				gotEnv[k] = v
+			}
+		}
+		for _, key := range []string{"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"} {
+			if !strings.HasPrefix(gotEnv[key], tc.root+"/") {
+				t.Errorf("%s browser env %s = %q, want under %q", tc.label, key, gotEnv[key], tc.root)
+			}
+		}
+		joined := strings.Join(tc.d.command, " ")
+		if len(tc.d.command) == 0 || tc.d.command[0] != "chromium" {
+			t.Errorf("%s browser command starts with %q, want chromium directly", tc.label, tc.d.command)
+		}
+		_, _, profileDir := browserDirs(tc.root)
+		portText := strconv.Itoa(tc.port)
+		for _, want := range []string{
+			"--user-data-dir=" + profileDir,
+			"--disable-background-networking",
+			"--disable-breakpad",
+			"--remote-debugging-port=" + portText,
+			"--remote-allow-origins=http://127.0.0.1:" + portText,
+			"--user-agent=" + uaARM64,
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("%s browser command lacks %q: %s", tc.label, want, joined)
+			}
+		}
+	}
+
+	// browserState reports ready only when every daemon accepts connections.
+	ln1, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln1.Close()
+	ln2, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+	d1 := &daemon{name: sandbox.BrowserTitle, readinessPort: ln1.Addr().(*net.TCPAddr).Port}
+	d2 := &daemon{name: sandbox.BrowserTitle, readinessPort: ln2.Addr().(*net.TCPAddr).Port}
+	d1.set(&os.Process{}, "")
+	d2.set(nil, "it did not start")
+	if got := browserState(d1, d2); got.Ready || got.Error != "it did not start" {
+		t.Errorf("browserState with second daemon down = %+v, want not ready", got)
+	}
+	d2.set(&os.Process{}, "")
+	if got := browserState(d1, d2); !got.Ready || got.Error != "" {
+		t.Errorf("browserState with both daemons listening = %+v, want ready", got)
+	}
+}
+
+// The browser MCP bridge enriches initialize instructions and tab-related
+// tool descriptions with guidance to close tabs after use to release
+// memory, leaves unrelated tools, error responses, and tool calls alone,
+// and uses no app or host words.
+func TestBrowserBridgeSuggestsClosingTabsAfterUse(t *testing.T) {
+	for _, re := range []*struct {
+		name string
+		hit  []string
+	}{
+		{"describesWhereAnAgentWorks", describesWhereAnAgentWorks.FindAllString(browserTabWords, -1)},
+		{"notAnAgentsWords", notAnAgentsWords.FindAllString(browserTabWords, -1)},
+		{"howAHandIsShown", howAHandIsShown.FindAllString(browserTabWords, -1)},
+	} {
+		if len(re.hit) != 0 {
+			t.Errorf("browserTabWords matched %s: %q in %q", re.name, re.hit, browserTabWords)
+		}
+	}
+
+	var (
+		closeMu    sync.Mutex
+		closedIDs  []string
+	)
+	cdpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/json/list":
+			json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "PAGE1", "type": "page"},
+				{"id": "UI1", "type": "browser_ui"},
+				{"id": "../evil", "type": "page"},
+				{"id": "PAGE2", "type": "page"},
+			})
+		case strings.HasPrefix(r.URL.Path, "/json/close/"):
+			closeMu.Lock()
+			closedIDs = append(closedIDs, strings.TrimPrefix(r.URL.Path, "/json/close/"))
+			closeMu.Unlock()
+			w.Write([]byte("Target is closing"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdpSrv.Close()
+	cdpPort := cdpSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	b := newBrowserBridge(func() { closeBrowserPages(cdpPort) })
+
+	// 1. initialize without existing instructions.
+	b.noteRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\": 1 ,\"method\":\"initialize\",\"params\":{}}\n"))
+	initReply := b.rewriteResponse([]byte("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"Playwright\"}}}\n"))
+	var initMsg struct {
+		Result struct {
+			Instructions string `json:"instructions"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(initReply, &initMsg); err != nil {
+		t.Fatalf("unmarshaling rewritten initialize reply: %v (%s)", err, initReply)
+	}
+	if initMsg.Result.Instructions != browserTabWords {
+		t.Errorf("initialize instructions = %q, want %q", initMsg.Result.Instructions, browserTabWords)
+	}
+	if !bytes.HasSuffix(initReply, []byte("\n")) {
+		t.Errorf("rewritten initialize reply lost trailing newline: %q", initReply)
+	}
+
+	// 2. initialize with pre-populated instructions appends cleanly.
+	b.noteRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\":\"init-2\",\"method\":\"initialize\",\"params\":{}}\n"))
+	initReply2 := b.rewriteResponse([]byte("{\"jsonrpc\":\"2.0\",\"id\":\"init-2\",\"result\":{\"instructions\":\"Existing note.\"}}\n"))
+	initMsg.Result.Instructions = ""
+	if err := json.Unmarshal(initReply2, &initMsg); err != nil {
+		t.Fatalf("unmarshaling second initialize reply: %v", err)
+	}
+	if want := "Existing note.\n\n" + browserTabWords; initMsg.Result.Instructions != want {
+		t.Errorf("appended initialize instructions = %q, want %q", initMsg.Result.Instructions, want)
+	}
+
+	// 3. tools/list enriches browser_navigate, browser_tabs, and browser_close,
+	//    leaves other tools untouched, and does not HTML-escape text.
+	b.noteRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"))
+	listLine := []byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[` +
+		`{"name":"browser_navigate","description":"Navigate to a URL"},` +
+		`{"name":"browser_tabs","description":"List, create, close, or select a browser tab."},` +
+		`{"name":"browser_close","description":"Close the page"},` +
+		`{"name":"browser_click","description":"Perform click on a web page <btn>"}` +
+		`]}}` + "\n")
+	listReply := b.rewriteResponse(listLine)
+	if bytes.Contains(listReply, []byte(`\u003c`)) {
+		t.Errorf("rewritten tools/list HTML-escaped output: %s", listReply)
+	}
+	var listMsg struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(listReply, &listMsg); err != nil {
+		t.Fatalf("unmarshaling rewritten tools/list: %v (%s)", err, listReply)
+	}
+	descs := map[string]string{}
+	for _, tool := range listMsg.Result.Tools {
+		descs[tool.Name] = tool.Description
+	}
+	for name, wantPrefix := range map[string]string{
+		"browser_navigate": "Navigate to a URL. " + browserTabWords,
+		"browser_tabs":     "List, create, close, or select a browser tab. " + browserTabWords,
+		"browser_close":    "Close the page. " + browserTabWords,
+	} {
+		if descs[name] != wantPrefix {
+			t.Errorf("%s description = %q, want %q", name, descs[name], wantPrefix)
+		}
+	}
+	if descs["browser_click"] != "Perform click on a web page <btn>" {
+		t.Errorf("browser_click description changed to %q", descs["browser_click"])
+	}
+
+	// 4. Error responses and non-browser_close tools/call responses pass through untouched.
+	b.noteRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n"))
+	errLine := []byte("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"boom\"}}\n")
+	if got := b.rewriteResponse(errLine); !bytes.Equal(got, errLine) {
+		t.Errorf("error reply was modified: %s", got)
+	}
+	b.noteRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_navigate\"}}\n"))
+	callLine := []byte("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n")
+	if got := b.rewriteResponse(callLine); !bytes.Equal(got, callLine) {
+		t.Errorf("tools/call reply was modified: %s", got)
+	}
+
+	// 5. browser_close triggers closeBrowserPages only on non-error replies,
+	//    closing only valid page targets and leaving the reply text untouched.
+	b.noteRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_close\",\"arguments\":{}}}\n"))
+	b.rewriteResponse([]byte("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"err\"}],\"isError\":true}}\n"))
+	b.noteRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_close\",\"arguments\":{}}}\n"))
+	b.rewriteResponse([]byte("{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"fail\"}}\n"))
+	closeMu.Lock()
+	if len(closedIDs) != 0 {
+		t.Errorf("failed browser_close closed targets %q", closedIDs)
+	}
+	closeMu.Unlock()
+
+	b.noteRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_close\",\"arguments\":{}}}\n"))
+	okClose := []byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No open tabs.\"}]}}\n")
+	if got := b.rewriteResponse(okClose); !bytes.Equal(got, okClose) {
+		t.Errorf("browser_close reply was modified: %s", got)
+	}
+	closeMu.Lock()
+	gotClosed := append([]string(nil), closedIDs...)
+	closeMu.Unlock()
+	if want := []string{"PAGE1", "PAGE2"}; !reflect.DeepEqual(gotClosed, want) {
+		t.Errorf("browser_close closed targets %q, want %q", gotClosed, want)
 	}
 }

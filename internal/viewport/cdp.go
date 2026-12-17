@@ -218,11 +218,17 @@ func (s *Stream) Behind() bool { return s.behind.Load() }
 func (s *Stream) BehindChanged() <-chan struct{} { return s.behindChanged }
 
 // Resize sets the Browser Tab's layout viewport and screencast bounds to
-// width by height DIPs, clamped to MinFrame..MaxFrame. Closing the stream
-// clears Chromium's per-session device metrics override automatically.
+// width by height DIPs, clamped to MinFrame..MaxFrame. Stopping the
+// screencast first clears any in-flight frame budget in Chromium so the
+// restarted screencast immediately emits a resized frame even on a static
+// page. Closing the stream clears Chromium's per-session device metrics
+// override automatically.
 func (s *Stream) Resize(width, height int) error {
 	w := max(MinFrameWidth, min(MaxFrameWidth, width))
 	h := max(MinFrameHeight, min(MaxFrameHeight, height))
+	if err := s.send("Page.stopScreencast", map[string]any{}); err != nil {
+		return err
+	}
 	if err := s.send("Emulation.setDeviceMetricsOverride", map[string]any{
 		"width":             w,
 		"height":            h,

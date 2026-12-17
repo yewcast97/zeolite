@@ -30,14 +30,28 @@ const (
 	restartDelay = 2 * time.Second
 )
 
-// browserDir keeps all files written by the Web Test Browser inside
+// browserDir keeps all files written by the Web Test Browser's two
+// Chromium daemons (the user's window and the agent's window) inside
 // SupervisorDir so neither /workspace nor top-level /tmp is polluted.
 var (
-	browserDir        = filepath.Join(sandbox.SupervisorDir, "browser")
-	browserHomeDir    = filepath.Join(browserDir, "home")
-	browserTmpDir     = filepath.Join(browserDir, "tmp")
-	browserProfileDir = filepath.Join(browserDir, "profile")
+	browserDir      = filepath.Join(sandbox.SupervisorDir, "browser")
+	userBrowserDir  = filepath.Join(browserDir, "user")
+	agentBrowserDir = filepath.Join(browserDir, "agent")
 )
+
+func browserDirs(root string) (homeDir, tmpDir, profileDir string) {
+	return filepath.Join(root, "home"), filepath.Join(root, "tmp"), filepath.Join(root, "profile")
+}
+
+func browserEnv(base []string, homeDir, tmpDir string) []string {
+	env := withoutEnv(base, "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+	return append(env,
+		"HOME="+homeDir,
+		"TMPDIR="+tmpDir,
+		"XDG_CONFIG_HOME="+filepath.Join(homeDir, ".config"),
+		"XDG_CACHE_HOME="+filepath.Join(homeDir, ".cache"),
+	)
+}
 
 // linuxUserAgentArch maps runtime.GOARCH to the Linux CPU token Chromium
 // reports in its desktop User-Agent and navigator.platform so the UA
@@ -76,10 +90,12 @@ func chromiumUserAgent(dir string, env []string) string {
 	return browserUserAgent(string(out), runtime.GOARCH)
 }
 
-// browserCommand starts headless Chromium directly on the workstation's
-// loopback CDP port. Background-networking, WebRTC, and DoH lockdown
-// flags keep idle headless Chromium from sending unsolicited traffic.
-func browserCommand(userAgent string) []string {
+// browserCommand starts headless Chromium directly on a workstation
+// loopback CDP port with its own profile directory. Background-networking,
+// WebRTC, and DoH lockdown flags keep idle headless Chromium from sending
+// unsolicited traffic.
+func browserCommand(port int, profileDir, userAgent string) []string {
+	portText := strconv.Itoa(port)
 	cmd := []string{
 		"chromium",
 		"--headless=new",
@@ -101,9 +117,9 @@ func browserCommand(userAgent string) []string {
 		"--use-angle=swiftshader",
 		"--enable-unsafe-swiftshader",
 		"--remote-debugging-address=127.0.0.1",
-		"--remote-debugging-port=" + strconv.Itoa(sandbox.BrowserPort),
-		"--remote-allow-origins=http://127.0.0.1:" + strconv.Itoa(sandbox.BrowserPort),
-		"--user-data-dir=" + browserProfileDir,
+		"--remote-debugging-port=" + portText,
+		"--remote-allow-origins=http://127.0.0.1:" + portText,
+		"--user-data-dir=" + profileDir,
 		"--window-size=1280,720",
 	}
 	if userAgent != "" {
@@ -125,24 +141,30 @@ type daemon struct {
 	lastErr string
 }
 
-// newBrowserDaemon builds the daemon specification for the workstation's
-// native Web Test Browser, isolating its home, temp, XDG, and profile
-// paths under browserDir.
-func newBrowserDaemon() *daemon {
-	env := withoutEnv(os.Environ(), "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
-	env = append(env,
-		"HOME="+browserHomeDir,
-		"TMPDIR="+browserTmpDir,
-		"XDG_CONFIG_HOME="+filepath.Join(browserHomeDir, ".config"),
-		"XDG_CACHE_HOME="+filepath.Join(browserHomeDir, ".cache"),
-	)
+// newBrowserDaemon builds a daemon specification for one window of the
+// workstation's native Web Test Browser, isolating its home, temp, XDG,
+// and profile paths under root.
+func newBrowserDaemon(root string, port int, userAgent string) *daemon {
+	homeDir, tmpDir, profileDir := browserDirs(root)
+	env := browserEnv(os.Environ(), homeDir, tmpDir)
 	return &daemon{
 		name:          sandbox.BrowserTitle,
-		command:       browserCommand(chromiumUserAgent(browserHomeDir, env)),
-		dir:           browserHomeDir,
+		command:       browserCommand(port, profileDir, userAgent),
+		dir:           homeDir,
 		env:           env,
-		readinessPort: sandbox.BrowserPort,
+		readinessPort: port,
 	}
+}
+
+// browserState reports ready only once every browser daemon accepts
+// connections on its loopback port, or returns the first non-ready state.
+func browserState(daemons ...*daemon) sandbox.BrowserState {
+	for _, d := range daemons {
+		if s := d.state(); !s.Ready {
+			return s
+		}
+	}
+	return sandbox.BrowserState{Ready: true}
 }
 
 func run() error {
@@ -155,7 +177,9 @@ func run() error {
 			return fmt.Errorf("%s is not JSON: %w", sandbox.SupervisorConfigEnv, err)
 		}
 	}
-	for _, dir := range []string{sessionDir, browserHomeDir, browserTmpDir, browserProfileDir} {
+	userHome, userTmp, userProfile := browserDirs(userBrowserDir)
+	agentHome, agentTmp, agentProfile := browserDirs(agentBrowserDir)
+	for _, dir := range []string{sessionDir, userHome, userTmp, userProfile, agentHome, agentTmp, agentProfile} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
@@ -206,18 +230,21 @@ func run() error {
 		}
 	}()
 
-	// Probe Chromium's version before starting PID 1's catch-all reaper,
-	// otherwise exits.reap's Wait4(-1) can steal the child's exit status
-	// from exec.Cmd.Output inside newBrowserDaemon.
-	browser := newBrowserDaemon()
+	// Probe Chromium's version once before starting PID 1's catch-all
+	// reaper, otherwise exits.reap's Wait4(-1) can steal the child's exit
+	// status from exec.Cmd.Output inside chromiumUserAgent.
+	ua := chromiumUserAgent(userHome, browserEnv(os.Environ(), userHome, userTmp))
+	userBrowser := newBrowserDaemon(userBrowserDir, sandbox.BrowserPort, ua)
+	agentBrowser := newBrowserDaemon(agentBrowserDir, sandbox.AgentBrowserPort, ua)
 
 	// As PID 1 the supervisor inherits every orphan in the workstation,
-	// so one loop reaps all children and tells the browser daemon's
+	// so one loop reaps all children and tells each browser daemon's
 	// goroutine about its own.
 	exits := newExitTable()
 	go exits.reap()
 
-	go browser.keepRunning(exits)
+	go userBrowser.keepRunning(exits)
+	go agentBrowser.keepRunning(exits)
 
 	ticker := time.NewTicker(reportInterval)
 	defer ticker.Stop()
@@ -225,7 +252,7 @@ func run() error {
 	for {
 		status := sandbox.WorkstationStatus{
 			Clock:   time.Now().Format(time.RFC3339),
-			Browser: browser.state(),
+			Browser: browserState(userBrowser, agentBrowser),
 		}
 		if sessions, err := sessionStates(); err == nil {
 			lastSessions = sessions

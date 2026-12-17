@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"runtime"
 	"slices"
@@ -364,11 +365,12 @@ setInterval(() => { n++; document.body.style.background = n % 2 ? "#c22" : "#2a4
 document.getElementById("i").addEventListener("input", e => fetch("/typed/" + location.search.slice(1) + "/" + encodeURIComponent(e.target.value)));
 </script>`
 
-// The app opens every Browser Tab in Chromium's single window so non-front
-// tabs are natively hidden and throttled to ~0% CPU instead of rendering in
-// parallel windows. Only the front tab draws; every background tab reports
-// Behind() == true and emits no frames (including when playwright-mcp opens a
-// new tab) until Front() brings it forward.
+// The user's window (BrowserPort) keeps every Browser Tab in a single
+// Chromium window so non-front tabs are natively hidden and throttled to
+// ~0% CPU instead of rendering in parallel windows. Meanwhile, the agent's
+// browser MCP bridge drives an independent Chromium window (AgentBrowserPort)
+// and instructs agents to close tabs after use to release memory, so agent
+// tabs never appear in or push behind the user's window.
 func TestBackgroundTabsStandBehindAndDrawNothingUntilFronted(t *testing.T) {
 	cfg := lockedConfig("tabs", "Tabs")
 	start(t, cfg, nil)
@@ -396,6 +398,34 @@ sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/`
 		t.Fatalf("opening persistent Browser connection: %v", err)
 	}
 	defer bconn.Close()
+	initTabs, err := bconn.NextTabs(ctx)
+	if err != nil {
+		t.Fatalf("initial NextTabs: %v", err)
+	}
+	var (
+		userTabsMu   sync.Mutex
+		userTabs     = slices.Clone(initTabs)
+		userTabsSeen []viewport.BrowserTab
+	)
+	userTabsDone := make(chan struct{})
+	go func() {
+		defer close(userTabsDone)
+		for {
+			next, err := bconn.NextTabs(ctx)
+			if err != nil {
+				return
+			}
+			userTabsMu.Lock()
+			userTabs = next
+			userTabsSeen = append(userTabsSeen, next...)
+			userTabsMu.Unlock()
+		}
+	}()
+	defer func() {
+		bconn.Close()
+		<-userTabsDone
+	}()
+
 	const page = "http://127.0.0.1:8000/?"
 	open := func(name string) *viewport.Stream {
 		t.Helper()
@@ -442,15 +472,15 @@ sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/`
 		t.Fatalf("opening the browser's first Browser Tab: %v", err)
 	}
 	defer first.Close()
-	if err := first.Navigate(page + "first"); err != nil {
+	if err := first.Navigate(page + "user_first"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Opening a and then b in the single Chromium window leaves first and a
-	// behind while only b draws.
-	a := open("a")
+	// Opening user_a and then user_b in the user's single Chromium window
+	// leaves first and a behind while only b draws.
+	a := open("user_a")
 	behind("first behind after opening a", first, true)
-	b := open("b")
+	b := open("user_b")
 	behind("a behind after opening b", a, true)
 	behind("b in front", b, false)
 
@@ -462,22 +492,6 @@ sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/`
 		t.Errorf("expected only front tab b to draw (first=%d a=%d b=%d)", counts[0], counts[1], counts[2])
 	}
 
-	// Opening a tab via playwright-mcp puts b behind too until Front() is called.
-	calls := `'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_tabs","arguments":{"action":"new"}}}'`
-	agent := make(chan string, 1)
-	go func() {
-		out, _ := inSandbox(cfg.ID, `(printf '%s\n' `+calls+`; sleep 6) | timeout 30 playwright-mcp --cdp-endpoint http://127.0.0.1:9222 2>&1 | tail -c 600`)
-		agent <- out
-	}()
-	behind("b behind after playwright-mcp opens a tab", b, true)
-	_ = frames(300*time.Millisecond, b)
-	if c := frames(2*time.Second, first, a, b); c[0] != 0 || c[1] != 0 || c[2] != 0 {
-		t.Errorf("background tabs drew while playwright-mcp tab was in front: %v", c)
-	}
-	if said := <-agent; !strings.Contains(said, "(current)") {
-		t.Errorf("playwright-mcp did not open a Browser Tab: %s", said)
-	}
-
 	// Bringing a forward restores its frames while keeping b and first behind.
 	if err := a.Front(); err != nil {
 		t.Fatal(err)
@@ -485,5 +499,150 @@ sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/`
 	behind("a in front after Front()", a, false)
 	if c := frames(2*time.Second, first, a, b); c[0] != 0 || c[1] < 7 || c[2] != 0 {
 		t.Errorf("after Front() on a, frames in 2s = %v (want only a >= 7)", c)
+	}
+
+	// Opening and closing tabs through `supervisor mcp-bridge browser` runs
+	// in the agent's independent window (AgentBrowserPort): it advertises
+	// tab-closing guidance in initialize and tools/list, never shows up in
+	// the user's window (BrowserPort), never pushes a behind, and never
+	// closes the user's tabs. Send each JSON-RPC request sequentially after
+	// reading the prior reply so browser_close does not race browser_tabs.
+	mcpScript := `python3 - <<'PY'
+import json, subprocess
+
+p = subprocess.Popen(["/usr/local/bin/supervisor", "mcp-bridge", "browser"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def send(msg):
+    p.stdin.write(json.dumps(msg) + "\n")
+    p.stdin.flush()
+def recv_id(want):
+    while True:
+        line = p.stdout.readline()
+        if not line:
+            raise RuntimeError("EOF waiting for id " + str(want))
+        msg = json.loads(line)
+        if msg.get("id") == want:
+            print(line, end="", flush=True)
+            return msg
+
+send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})
+recv_id(1)
+send({"jsonrpc":"2.0","method":"notifications/initialized"})
+send({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+recv_id(2)
+send({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser_tabs","arguments":{"action":"new","url":"http://127.0.0.1:8000/?agent1"}}})
+recv_id(3)
+send({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"browser_tabs","arguments":{"action":"new","url":"http://127.0.0.1:8000/?agent2"}}})
+recv_id(4)
+send({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"browser_close","arguments":{}}})
+recv_id(5)
+p.stdin.close()
+p.wait(timeout=10)
+PY`
+	agentOutCh := make(chan string, 1)
+	go func() {
+		out, _ := inSandbox(cfg.ID, mcpScript)
+		agentOutCh <- out
+	}()
+
+	// While the agent opens and closes tabs in its window, user's front tab a
+	// keeps drawing without being pushed behind.
+	if c := frames(3*time.Second, first, a, b); c[0] != 0 || c[1] < 10 || c[2] != 0 {
+		t.Errorf("user window frames disturbed during agent MCP calls: %v", c)
+	}
+	if a.Behind() {
+		t.Errorf("user front tab a became Behind during agent MCP calls")
+	}
+
+	agentOut := <-agentOutCh
+	replies := map[int]json.RawMessage{}
+	for _, line := range strings.Split(agentOut, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var env struct {
+			ID     int             `json:"id"`
+			Result json.RawMessage `json:"result"`
+		}
+		if json.Unmarshal([]byte(line), &env) == nil && env.ID > 0 {
+			replies[env.ID] = env.Result
+		}
+	}
+	if len(replies) < 5 {
+		t.Fatalf("expected 5 JSON-RPC replies from mcp-bridge browser, got %d:\n%s", len(replies), agentOut)
+	}
+
+	var initRes struct {
+		Instructions string `json:"instructions"`
+	}
+	if err := json.Unmarshal(replies[1], &initRes); err != nil || !strings.Contains(initRes.Instructions, "release memory") || !strings.Contains(initRes.Instructions, "browser_close") {
+		t.Errorf("initialize instructions = %q (%v), want tab-closing guidance", initRes.Instructions, err)
+	}
+
+	var listRes struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(replies[2], &listRes); err != nil {
+		t.Fatalf("parsing tools/list reply: %v", err)
+	}
+	toolDescs := map[string]string{}
+	for _, tool := range listRes.Tools {
+		toolDescs[tool.Name] = tool.Description
+	}
+	for _, name := range []string{"browser_navigate", "browser_tabs", "browser_close"} {
+		if !strings.Contains(toolDescs[name], "release memory") {
+			t.Errorf("tool %s description = %q, want tab-closing guidance", name, toolDescs[name])
+		}
+	}
+
+	// The agent's tab list contains agent1 and agent2, and none of the user's tabs.
+	tabListText := string(replies[4])
+	if !strings.Contains(tabListText, "agent1") || !strings.Contains(tabListText, "agent2") {
+		t.Errorf("agent browser_tabs reply missing agent tabs: %s", tabListText)
+	}
+	for _, userOnly := range []string{"?user_first", "?user_a", "?user_b"} {
+		if strings.Contains(tabListText, userOnly) {
+			t.Errorf("agent browser_tabs reply leaked user tab %q: %s", userOnly, tabListText)
+		}
+	}
+	if strings.Contains(string(replies[5]), `"isError":true`) {
+		t.Errorf("agent browser_close returned error: %s", replies[5])
+	}
+
+	// browser_close actually closes the agent's open pages on AgentBrowserPort.
+	dialAgent := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		return orch.DialWorkstation(ctx, cfg.ID, sandbox.AgentBrowserPort)
+	}
+	ab, err := viewport.OpenBrowser(ctx, dialAgent, sandbox.AgentBrowserPort)
+	if err != nil {
+		t.Fatalf("opening agent Browser connection: %v", err)
+	}
+	agentTabs, err := ab.NextTabs(ctx)
+	ab.Close()
+	if err != nil {
+		t.Fatalf("listing agent window tabs after browser_close: %v", err)
+	}
+	for _, tab := range agentTabs {
+		if strings.Contains(tab.Address, "agent1") || strings.Contains(tab.Address, "agent2") {
+			t.Errorf("agent tab remained open on port %d after browser_close: %+v", sandbox.AgentBrowserPort, tab)
+		}
+	}
+
+	// None of the agent's tabs ever appeared in the user's window, and all
+	// three user tabs remain open after the agent called browser_close.
+	userTabsMu.Lock()
+	seen := slices.Clone(userTabsSeen)
+	nowTabs := slices.Clone(userTabs)
+	userTabsMu.Unlock()
+	for _, tab := range seen {
+		if strings.Contains(tab.Address, "agent1") || strings.Contains(tab.Address, "agent2") {
+			t.Errorf("agent tab leaked into user window: %+v", tab)
+		}
+	}
+	if len(nowTabs) != 3 {
+		t.Errorf("user window tab count after agent close = %d (%+v), want 3", len(nowTabs), nowTabs)
 	}
 }
