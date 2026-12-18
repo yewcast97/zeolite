@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/plugins/terminal"
+	"github.com/egoist/mygo/transfer"
+	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/sandbox"
 )
@@ -108,9 +110,160 @@ func TestTerminalProgramsHaveBoundedImagesAndAllowClipboardWrites(t *testing.T) 
 		if opts.ImageLimit <= 0 || opts.ImageLimit > 32<<20 {
 			t.Errorf("terminal policy allows excessive image storage: ImageLimit=%d", opts.ImageLimit)
 		}
+		if opts.OnPaste == nil {
+			t.Error("terminal policy does not wire OnPaste for image staging")
+		}
+		if opts.OnDrop == nil {
+			t.Error("terminal policy does not wire OnDrop to stage images and block host path leaks")
+		}
 		return terminal.New(opts)
 	}
 	h.runs("s1")
+}
+
+func TestTerminalImagePasteAndDrop(t *testing.T) {
+	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
+	h.runs("s1")
+	conn := h.connOf("s1", 0)
+	screen := h.d.view("s1").panes[0].session.term
+	// Enable bracketed paste (mode 2004), as Claude Code, Codex, and OpenCode do.
+	conn.shell.Write([]byte("\x1b[?2004hready$ "))
+	h.settle("the prompt to be printed", func() bool { return strings.Contains(screen.Text(), "ready$") })
+
+	validPNG := []byte("\x89PNG\r\n\x1a\nclipboard-image")
+
+	// 1. Cmd+V with raw clipboard PNG stages off the UI thread and sends bracketed paste.
+	before, _ := conn.state()
+	h.tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, validPNG))))
+	h.tt.Key(ui.Super, ui.KeyV)
+	want1 := "\x1b[200~" + sandbox.PasteDir + "/image-1.png\x1b[201~"
+	h.settle("pasted PNG workstation path", func() bool {
+		now, _ := conn.state()
+		return strings.Contains(strings.TrimPrefix(now, before), want1)
+	})
+
+	// 2. Edit menu Paste ("paste" command) also stages clipboard PNG.
+	before, _ = conn.state()
+	h.tt.Command("paste")
+	want2 := "\x1b[200~" + sandbox.PasteDir + "/image-2.png\x1b[201~"
+	h.settle("menu-pasted PNG workstation path", func() bool {
+		now, _ := conn.state()
+		return strings.Contains(strings.TrimPrefix(now, before), want2)
+	})
+
+	// 3. Finder-style clipboard (FileList + filename Text + decoy Finder icon PNG)
+	//    stages the real image file rather than pasting the bare filename or decoy icon.
+	shotPath := "/Users/alice/Desktop/Screenshot 2026-12-18 at 11.46.13\u202fAM.png"
+	files, err := transfer.FileData(shotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileURI, _ := files.Items()[0].Read(transfer.FileList)
+	decoyIcon := []byte("\x89PNG\r\n\x1a\nfinder-icon")
+	finderData := transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.FileList, fileURI),
+		transfer.Bytes(transfer.URIList, fileURI),
+		transfer.Bytes(transfer.Text, []byte("Screenshot 2026-12-18 at 11.46.13\u202fAM.png")),
+		transfer.Bytes(transfer.PNG, decoyIcon),
+	))
+	before, _ = conn.state()
+	h.tt.SetClipboardData(finderData)
+	h.tt.Key(ui.Super, ui.KeyV)
+	want3 := "\x1b[200~" + sandbox.PasteDir + "/image-3.png\x1b[201~"
+	h.settle("Finder-copied image workstation path", func() bool {
+		now, _ := conn.state()
+		return strings.Contains(strings.TrimPrefix(now, before), want3)
+	})
+	h.backend.mu.Lock()
+	gotFiles := append([]fakePastedFile(nil), h.backend.pastedFiles...)
+	gotImages := len(h.backend.pastedImages)
+	h.backend.mu.Unlock()
+	if len(gotFiles) != 1 || gotFiles[0].hostPath != shotPath {
+		t.Fatalf("Finder copy PasteImageFile calls = %+v, want %q", gotFiles, shotPath)
+	}
+	if gotImages != 2 {
+		t.Fatalf("Finder copy triggered PasteImage on decoy icon (got %d calls, want 2)", gotImages)
+	}
+
+	// 4. Plain text (even with preview PNG as spreadsheets put, or a host path
+	//    written via OSC 52, or URIList without FileList) never calls PasteImage/PasteImageFile.
+	before, _ = conn.state()
+	h.tt.SetClipboardData(transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.Text, []byte("/Users/alice/Desktop/secret.png")),
+		transfer.Bytes(transfer.PNG, validPNG),
+		transfer.Bytes(transfer.URIList, fileURI),
+	)))
+	h.tt.Key(ui.Super, ui.KeyV)
+	h.settle("plain text paste untouched", func() bool {
+		now, _ := conn.state()
+		return strings.Contains(strings.TrimPrefix(now, before), "\x1b[200~/Users/alice/Desktop/secret.png\x1b[201~")
+	})
+	h.backend.mu.Lock()
+	if len(h.backend.pastedImages) != 2 || len(h.backend.pastedFiles) != 1 {
+		t.Errorf("text paste unexpectedly staged image: images=%d files=%d", len(h.backend.pastedImages), len(h.backend.pastedFiles))
+	}
+	h.backend.mu.Unlock()
+
+	// 5. Drag-and-drop image file stages it and never leaks the host Mac path;
+	//    dropping a non-image host file pastes nothing at all.
+	box := h.d.view("s1").panes[0].focus.Bounds()
+	dropAt := ui.Point{X: box.X + box.W/2, Y: box.Y + box.H/2}
+	before, _ = conn.state()
+	h.tt.DropFiles(dropAt, shotPath)
+	want4 := "\x1b[200~" + sandbox.PasteDir + "/image-4.png\x1b[201~"
+	h.settle("dropped image workstation path", func() bool {
+		now, _ := conn.state()
+		return strings.Contains(strings.TrimPrefix(now, before), want4)
+	})
+	now, _ := conn.state()
+	if strings.Contains(strings.TrimPrefix(now, before), "/Users/alice") {
+		t.Errorf("dropped image leaked host path: %q", strings.TrimPrefix(now, before))
+	}
+	before, _ = conn.state()
+	h.tt.DropFiles(dropAt, "/Users/alice/Desktop/notes.txt")
+	h.tt.Frame()
+	h.tt.Frame()
+	if sent, _ := conn.state(); strings.TrimPrefix(sent, before) != "" {
+		t.Errorf("dropping non-image host file pasted %q, want nothing", strings.TrimPrefix(sent, before))
+	}
+
+	// 6. Mode 5522 (Kitty clipboard protocol) offers image/png, text/uri-list,
+	//    and text/plain all pointing to workstation paths/bytes and answers reads.
+	conn.shell.Write([]byte("\x1b[?5522hmode5522$ "))
+	h.settle("mode 5522 prompt", func() bool { return strings.Contains(screen.Text(), "mode5522$") })
+	before, _ = conn.state()
+	h.tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, validPNG))))
+	h.tt.Key(ui.Super, ui.KeyV)
+	var event string
+	h.settle("mode 5522 paste offer", func() bool {
+		now, _ := conn.state()
+		event = strings.TrimPrefix(now, before)
+		return strings.Contains(event, ":pw=") && strings.Contains(event, "status=DONE")
+	})
+	_, afterPW, ok := strings.Cut(event, ":pw=")
+	if !ok {
+		t.Fatalf("missing paste event password in %q", event)
+	}
+	pw, _, _ := strings.Cut(afterPW, "\x1b")
+	start := strings.Index(event, "Lg==:pw="+pw+";") + len("Lg==:pw="+pw+";")
+	end := strings.Index(event[start:], "\x1b") + start
+	listing, _ := base64.StdEncoding.DecodeString(event[start:end])
+	if !strings.Contains(string(listing), "image/png") || !strings.Contains(string(listing), "text/uri-list") || !strings.Contains(string(listing), "text/plain") {
+		t.Errorf("mode 5522 offered %q, want image/png, text/uri-list, and text/plain", string(listing))
+	}
+	b64 := base64.StdEncoding.EncodeToString
+	before, _ = conn.state()
+	conn.shell.Write([]byte("\x1b]5522;type=read:pw=" + pw + ":name=" + b64([]byte("Paste event")) + ";" + b64([]byte("image/png text/uri-list text/plain")) + "\x1b\\read5522$ "))
+	h.settle("mode 5522 read prompt", func() bool { return strings.Contains(screen.Text(), "read5522$") })
+	var reply string
+	h.settle("mode 5522 reply with PNG bytes and workstation path", func() bool {
+		now, _ := conn.state()
+		reply = strings.TrimPrefix(now, before)
+		return strings.Contains(reply, b64(validPNG)) && strings.Contains(reply, b64([]byte(sandbox.PasteDir+"/image-5.png")))
+	})
+	if strings.Contains(reply, b64([]byte("/Users/"))) {
+		t.Errorf("mode 5522 reply leaked host path: %q", reply)
+	}
 }
 
 func TestTerminalAttentionRequestsShareAPendingUpdate(t *testing.T) {

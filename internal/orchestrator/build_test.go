@@ -35,10 +35,12 @@ type fakeDocker struct {
 	// were asked to be run in one, in order; and execExit what the last
 	// of them exited with, once its input ended.
 	containers map[string]string
-	execs      []execAsked
-	execByID   map[string]execAsked
-	execEnded  map[string]bool
-	execExit   int
+	execs       []execAsked
+	execByID    map[string]execAsked
+	execEnded   map[string]bool
+	execExit    int
+	execExitMap map[string]int
+	execHook    func(asked execAsked, stdin []byte) (stdout string, exitCode int)
 }
 
 // framedOutput writes what a command printed as Docker frames it where
@@ -70,8 +72,9 @@ func newFakeDocker(t *testing.T) (*fakeDocker, *Orchestrator) {
 	f := &fakeDocker{
 		built:      map[string]string{},
 		containers: map[string]string{},
-		execByID:   map[string]execAsked{},
-		execEnded:  map[string]bool{},
+		execByID:    map[string]execAsked{},
+		execEnded:   map[string]bool{},
+		execExitMap: map[string]int{},
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Api-Version", "1.52")
@@ -128,6 +131,7 @@ func newFakeDocker(t *testing.T) (*fakeDocker, *Orchestrator) {
 			io.Copy(io.Discard, r.Body)
 			f.mu.Lock()
 			asked := f.execByID[id]
+			hook := f.execHook
 			f.mu.Unlock()
 			conn, rw, err := w.(http.Hijacker).Hijack()
 			if err != nil {
@@ -140,7 +144,19 @@ func newFakeDocker(t *testing.T) (*fakeDocker, *Orchestrator) {
 				io.Copy(conn, rw)
 			} else {
 				io.WriteString(conn, "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
-				if asked.AttachStdin {
+				if hook != nil {
+					var stdin []byte
+					if asked.AttachStdin {
+						stdin, _ = io.ReadAll(rw)
+					}
+					out, code := hook(asked, stdin)
+					if out != "" {
+						_, _ = io.WriteString(framedOutput{conn}, out)
+					}
+					f.mu.Lock()
+					f.execExitMap[id] = code
+					f.mu.Unlock()
+				} else if asked.AttachStdin {
 					io.Copy(framedOutput{conn}, rw)
 				}
 			}
@@ -153,7 +169,10 @@ func newFakeDocker(t *testing.T) (*fakeDocker, *Orchestrator) {
 			id := strings.TrimSuffix(strings.TrimPrefix(path, "/exec/"), "/json")
 			f.mu.Lock()
 			ended := f.execEnded[id]
-			exitCode := f.execExit
+			exitCode, ok := f.execExitMap[id]
+			if !ok {
+				exitCode = f.execExit
+			}
 			f.mu.Unlock()
 			json.NewEncoder(w).Encode(map[string]any{"ID": id, "Running": !ended, "ExitCode": exitCode})
 		default:

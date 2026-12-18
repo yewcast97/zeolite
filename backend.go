@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -39,9 +42,11 @@ type vmOrchestrator interface {
 	Stop(ctx context.Context, sandboxID string) error
 	HasSession(sandboxID, sessionID string) bool
 	SharedFolderMounted(path string) bool
+	SharedFolderOf(sandboxID string) string
 	RemoveHome(ctx context.Context, sandboxID string) error
 	Close(ctx context.Context)
 	OpenTerminalSession(ctx context.Context, sandboxID, fromSessionID string) (*orchestrator.TerminalSession, error)
+	PasteImage(ctx context.Context, sandboxID, ext string, data []byte) (string, error)
 	DialWorkstation(ctx context.Context, sandboxID string, port int) (io.ReadWriteCloser, error)
 }
 
@@ -786,6 +791,116 @@ func (b *backend) OpenTerminalSession(sandboxID, fromSessionID string) (dashboar
 		return nil, err
 	}
 	return &backendTerminalConn{TerminalSession: sess}, nil
+}
+
+// PasteImage writes validated clipboard image bytes into a running
+// sandbox's workstation under /tmp/zeolite/paste.
+func (b *backend) PasteImage(sandboxID string, data []byte) (dashboard.PastedImage, error) {
+	mime, ext, ok := sandbox.DetectPasteImage(data)
+	if !ok {
+		return dashboard.PastedImage{}, errors.New("clipboard data is not a supported image")
+	}
+	orch, err := b.orchestrator()
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p, err := orch.PasteImage(ctx, sandboxID, ext, data)
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	return dashboard.PastedImage{Path: p, MIME: mime, Data: bytes.Clone(data)}, nil
+}
+
+func withinHostDir(p, dir string) (string, bool) {
+	if dir == "" || dir == "." || dir == string(filepath.Separator) {
+		return "", false
+	}
+	if p == dir {
+		return "", true
+	}
+	return strings.CutPrefix(p, dir+string(filepath.Separator))
+}
+
+func mapSharedFolderImage(p, mounted string) (dashboard.PastedImage, bool) {
+	if mounted == "" {
+		return dashboard.PastedImage{}, false
+	}
+	cleanMounted := filepath.Clean(mounted)
+	if rel, ok := withinHostDir(p, cleanMounted); ok && rel != "" {
+		return dashboard.PastedImage{Path: sandbox.SharedFolderPath + "/" + filepath.ToSlash(rel)}, true
+	}
+	if realMounted, err := filepath.EvalSymlinks(cleanMounted); err == nil {
+		if rel, ok := withinHostDir(p, realMounted); ok && rel != "" {
+			return dashboard.PastedImage{Path: sandbox.SharedFolderPath + "/" + filepath.ToSlash(rel)}, true
+		}
+	}
+	return dashboard.PastedImage{}, false
+}
+
+// PasteImageFile makes an explicitly pasted or dropped image file of
+// this Mac available in a running sandbox's workstation. Files inside
+// the Shared Folders' root are never read by the app: paths inside the
+// sandbox's own mounted Shared Folder are mapped by text alone, and any
+// other Shared Folder path (or symlink resolving into one) is refused.
+func (b *backend) PasteImageFile(sandboxID, hostPath string) (dashboard.PastedImage, error) {
+	if !filepath.IsAbs(hostPath) || strings.ContainsRune(hostPath, 0) || !sandbox.IsPasteImagePath(hostPath) {
+		return dashboard.PastedImage{}, errors.New("not a supported image file path")
+	}
+	orch, err := b.orchestrator()
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	cleanPath := filepath.Clean(hostPath)
+	sharedRoot := filepath.Clean(b.folders.Root())
+	mounted := orch.SharedFolderOf(sandboxID)
+	if _, inRoot := withinHostDir(cleanPath, sharedRoot); inRoot {
+		if mapped, ok := mapSharedFolderImage(cleanPath, mounted); ok {
+			return mapped, nil
+		}
+		return dashboard.PastedImage{}, errors.New("the image is in a Shared Folder this sandbox does not mount")
+	}
+	resolved, err := filepath.EvalSymlinks(cleanPath)
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	inSharedRoot := false
+	if _, ok := withinHostDir(resolved, sharedRoot); ok {
+		inSharedRoot = true
+	} else if realRoot, err := filepath.EvalSymlinks(sharedRoot); err == nil {
+		_, inSharedRoot = withinHostDir(resolved, realRoot)
+	}
+	if inSharedRoot {
+		if mapped, ok := mapSharedFolderImage(resolved, mounted); ok {
+			return mapped, nil
+		}
+		return dashboard.PastedImage{}, errors.New("the image is in a Shared Folder this sandbox does not mount")
+	}
+	fd, err := syscall.Open(resolved, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	f := os.NewFile(uintptr(fd), resolved)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return dashboard.PastedImage{}, errors.New("not a regular image file")
+	}
+	if info.Size() <= 0 || info.Size() > sandbox.MaxPasteImageBytes {
+		return dashboard.PastedImage{}, errors.New("image file size is out of range")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, sandbox.MaxPasteImageBytes+1))
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	if len(data) == 0 || len(data) > sandbox.MaxPasteImageBytes {
+		return dashboard.PastedImage{}, errors.New("image file size is out of range")
+	}
+	return b.PasteImage(sandboxID, data)
 }
 
 func (b *backend) browserDial(sandboxID string) (viewport.Dial, error) {

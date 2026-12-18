@@ -54,6 +54,17 @@ type Backend interface {
 	// in it from there, its user types: the app installs no agent, and
 	// starts none in a session.
 	OpenTerminalSession(sandboxID, fromSessionID string) (TerminalConn, error)
+	// PasteImage writes an image from this Mac's clipboard into a running
+	// sandbox's workstation under /tmp/zeolite/paste and returns its
+	// workstation path and validated image format.
+	PasteImage(sandboxID string, data []byte) (PastedImage, error)
+	// PasteImageFile makes an image file of this Mac available in a running
+	// sandbox's workstation for an explicit paste or drop: a file in the
+	// sandbox's own mounted Shared Folder is mapped to /workspace/shared by
+	// its path alone without reading it; a file in any other Shared Folder
+	// is refused without reading it; and an image file elsewhere on this
+	// Mac is read and written into /tmp/zeolite/paste.
+	PasteImageFile(sandboxID, hostPath string) (PastedImage, error)
 	// OpenBrowser opens a persistent connection to a sandbox's Web Test
 	// Browser, delivering Browser Tab updates via CDP target discovery
 	// and opening or closing Browser Tabs on that same connection.
@@ -90,6 +101,16 @@ type Runtime struct {
 	// SharedFolderRoot is the folder of this Mac that holds the Shared
 	// Folders, each in a folder of its name.
 	SharedFolderRoot string
+}
+
+// PastedImage is an image placed in a sandbox's workstation for a
+// Terminal Session's paste or drop: its path in the workstation, and,
+// where the app read its bytes, its MIME type and bytes for programs
+// that read clipboard offers directly.
+type PastedImage struct {
+	Path string
+	MIME string
+	Data []byte
 }
 
 // TerminalConn is the connection of a Terminal Session in a workstation:

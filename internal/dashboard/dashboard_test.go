@@ -60,9 +60,14 @@ type fakeBackend struct {
 	runtime Runtime
 	// conns are the Terminal Sessions that were opened, in order, and
 	// openErr what opening one answers.
-	conns   []*fakeConn
-	openErr error
-	streams []*fakeStream
+	conns          []*fakeConn
+	openErr        error
+	pastedImages   []fakePastedImage
+	pastedFiles    []fakePastedFile
+	pasteImageFn   func(sandboxID string, data []byte) (PastedImage, error)
+	pasteFileFn    func(sandboxID, hostPath string) (PastedImage, error)
+	pasteSeq       int
+	streams        []*fakeStream
 	// browserTabs are the default Browser Tabs when sandboxTabs has no entry
 	// for a sandbox; browsers are the persistent BrowserConn instances opened;
 	// links are "sandboxID address" for each NewTab call; closedTabs are tab
@@ -249,6 +254,58 @@ func (b *fakeBackend) OpenTerminalSession(sandboxID, fromSessionID string) (Term
 	c.sandbox, c.from, c.id = sandboxID, fromSessionID, "session-"+strconv.Itoa(len(b.conns)+1)
 	b.conns = append(b.conns, c)
 	return c, nil
+}
+
+type fakePastedImage struct {
+	sandboxID string
+	data      []byte
+}
+
+type fakePastedFile struct {
+	sandboxID string
+	hostPath  string
+}
+
+func (b *fakeBackend) PasteImage(sandboxID string, data []byte) (PastedImage, error) {
+	b.mu.Lock()
+	fn := b.pasteImageFn
+	b.pastedImages = append(b.pastedImages, fakePastedImage{sandboxID: sandboxID, data: bytes.Clone(data)})
+	b.pasteSeq++
+	seq := b.pasteSeq
+	b.mu.Unlock()
+	if fn != nil {
+		return fn(sandboxID, data)
+	}
+	mime, ext, ok := sandbox.DetectPasteImage(data)
+	if !ok {
+		return PastedImage{}, errors.New("not an image")
+	}
+	return PastedImage{
+		Path: sandbox.PasteDir + "/image-" + strconv.Itoa(seq) + ext,
+		MIME: mime,
+		Data: bytes.Clone(data),
+	}, nil
+}
+
+func (b *fakeBackend) PasteImageFile(sandboxID, hostPath string) (PastedImage, error) {
+	b.mu.Lock()
+	fn := b.pasteFileFn
+	b.pastedFiles = append(b.pastedFiles, fakePastedFile{sandboxID: sandboxID, hostPath: hostPath})
+	b.pasteSeq++
+	seq := b.pasteSeq
+	b.mu.Unlock()
+	if fn != nil {
+		return fn(sandboxID, hostPath)
+	}
+	ext := strings.ToLower(filepath.Ext(hostPath))
+	if ext == ".jpeg" {
+		ext = ".jpg"
+	}
+	return PastedImage{
+		Path: sandbox.PasteDir + "/image-" + strconv.Itoa(seq) + ext,
+		MIME: "image/png",
+		Data: []byte("\x89PNG\r\n\x1a\nfrom-file"),
+	}, nil
 }
 
 // opened are the Terminal Sessions that were opened so far, in order.
@@ -4359,7 +4416,7 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 		"Text": true, "Snapshot": true, "History": true, "Title": true, "Dir": true,
 		"NewMirror": true, "SearchStatus": true, "HoveredLink": true,
 	}
-	forbidden := map[string]bool{"ClipboardRead": true, "OnClipboardRequest": true, "OnCopy": true, "OnSearch": true, "OnHoverLink": true}
+	forbidden := map[string]bool{"ClipboardRead": true, "OnClipboardRequest": true, "OnCopy": true, "OnSearch": true, "OnHoverLink": true, "OnShellStatus": true, "OnProgramStatus": true}
 	isClipboardText := func(sel *ast.SelectorExpr, args []ast.Expr) bool {
 		if sel.Sel.Name != "Text" || len(args) != 0 {
 			return false
@@ -4376,7 +4433,7 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	fset := token.NewFileSet()
-	files, shows, notified, links, termOptions := 0, 0, 0, 0, 0
+	files, shows, notified, links, pastes, drops, termOptions := 0, 0, 0, 0, 0, 0, 0
 	for _, name := range names {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
@@ -4425,6 +4482,16 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 						if fn, ok := n.Rhs[i].(*ast.SelectorExpr); !ok || fn.Sel.Name != "openLink" {
 							t.Errorf("%s: a link that was clicked is taken by something other than openLink", name)
 						}
+					case "OnPaste":
+						pastes++
+						if fn, ok := n.Rhs[i].(*ast.SelectorExpr); !ok || fn.Sel.Name != "onPaste" {
+							t.Errorf("%s: terminal OnPaste is handled by something other than onPaste", name)
+						}
+					case "OnDrop":
+						drops++
+						if fn, ok := n.Rhs[i].(*ast.SelectorExpr); !ok || fn.Sel.Name != "onDrop" {
+							t.Errorf("%s: terminal OnDrop is handled by something other than onDrop", name)
+						}
 					case "OnNotify":
 						notified++
 						fn, ok := n.Rhs[i].(*ast.FuncLit)
@@ -4446,15 +4513,15 @@ func TestTheDashboardReadsNoTerminal(t *testing.T) {
 				if !ok {
 					return true
 				}
-				if forbidden[key.Name] || key.Name == "OnTitle" || key.Name == "OnNotify" || key.Name == "OpenLink" {
+				if forbidden[key.Name] || key.Name == "OnTitle" || key.Name == "OnNotify" || key.Name == "OpenLink" || key.Name == "OnPaste" || key.Name == "OnDrop" {
 					t.Errorf("%s sets %s where the test does not look at it", name, key.Name)
 				}
 			}
 			return true
 		})
 	}
-	if files < 10 || shows != 1 || notified != 1 || links != 1 || termOptions < 1 {
-		t.Errorf("read %d files, with %d views of a terminal, %d takers of a notification, %d of a link and %d terminal.Options: the test is not holding the dashboard's terminal policy", files, shows, notified, links, termOptions)
+	if files < 10 || shows != 1 || notified != 1 || links != 1 || pastes != 1 || drops != 1 || termOptions < 1 {
+		t.Errorf("read %d files, with %d views of a terminal, %d takers of a notification, %d of a link, %d of OnPaste, %d of OnDrop and %d terminal.Options: the test is not holding the dashboard's terminal policy", files, shows, notified, links, pastes, drops, termOptions)
 	}
 }
 

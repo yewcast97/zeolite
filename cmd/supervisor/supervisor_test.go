@@ -953,3 +953,60 @@ func TestBrowserBridgeSuggestsClosingTabsAfterUse(t *testing.T) {
 		t.Errorf("browser_close closed targets %q, want %q", gotClosed, want)
 	}
 }
+
+func TestPasteImage(t *testing.T) {
+	orig := pasteDir
+	pasteDir = filepath.Join(t.TempDir(), "paste")
+	t.Cleanup(func() { pasteDir = orig })
+
+	png := []byte("\x89PNG\r\n\x1a\npayload")
+	var out1, out2 bytes.Buffer
+	if err := pasteImage(".png", bytes.NewReader(png), &out1); err != nil {
+		t.Fatalf("first pasteImage: %v", err)
+	}
+	if err := pasteImage(".png", bytes.NewReader(png), &out2); err != nil {
+		t.Fatalf("second pasteImage: %v", err)
+	}
+	p1, p2 := strings.TrimSpace(out1.String()), strings.TrimSpace(out2.String())
+	if p1 == "" || p2 == "" || p1 == p2 {
+		t.Fatalf("pasteImage paths = %q, %q; want two distinct paths", p1, p2)
+	}
+	for _, p := range []string{p1, p2} {
+		if filepath.Dir(p) != pasteDir {
+			t.Errorf("path %q is outside %q", p, pasteDir)
+		}
+		base := filepath.Base(p)
+		if !strings.HasPrefix(base, "image-") || !strings.HasSuffix(base, ".png") || sandbox.ShellWord(p) != p {
+			t.Errorf("unexpected pasted filename %q", p)
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %q: %v", p, err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Errorf("mode of %q = %o, want 0600", p, mode)
+		}
+		got, err := os.ReadFile(p)
+		if err != nil || !bytes.Equal(got, png) {
+			t.Errorf("contents of %q = %q (%v), want %q", p, got, err, png)
+		}
+	}
+
+	// Reject invalid extensions, empty input, and oversized input without leaving files behind.
+	pasteDir = filepath.Join(t.TempDir(), "rejected")
+	for _, badExt := range []string{"", ".txt", ".PNG", "../.png", ".png/../../x"} {
+		if err := pasteImage(badExt, bytes.NewReader(png), &bytes.Buffer{}); err == nil {
+			t.Errorf("pasteImage(%q) succeeded, want error", badExt)
+		}
+	}
+	if err := pasteImage(".png", bytes.NewReader(nil), &bytes.Buffer{}); err == nil {
+		t.Error("pasteImage accepted empty input")
+	}
+	oversized := make([]byte, sandbox.MaxPasteImageBytes+1)
+	if err := pasteImage(".png", bytes.NewReader(oversized), &bytes.Buffer{}); err == nil {
+		t.Error("pasteImage accepted oversized input")
+	}
+	if entries, err := os.ReadDir(pasteDir); err == nil && len(entries) != 0 {
+		t.Errorf("rejected pasteImage left files behind: %v", entries)
+	}
+}

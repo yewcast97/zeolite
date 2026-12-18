@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/moby/moby/client"
 
@@ -106,6 +108,74 @@ func (o *Orchestrator) HasSession(sandboxID, sessionID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.sessions[sessionID]
+}
+
+// SharedFolderOf returns the Mac path of the Shared Folder mounted by a
+// running sandbox, or empty if the sandbox is not running or has none.
+func (o *Orchestrator) SharedFolderOf(sandboxID string) string {
+	o.mu.Lock()
+	p := o.running[sandboxID]
+	o.mu.Unlock()
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopping {
+		return ""
+	}
+	return p.sharedFolder
+}
+
+// PasteImage writes an image into a running sandbox's workstation under
+// sandbox.PasteDir by invoking supervisor paste and returns its
+// workstation path.
+func (o *Orchestrator) PasteImage(ctx context.Context, sandboxID, ext string, data []byte) (string, error) {
+	if !sandbox.ValidPasteImageExt(ext) {
+		return "", fmt.Errorf("unsupported image extension %q", ext)
+	}
+	if len(data) == 0 || len(data) > sandbox.MaxPasteImageBytes {
+		return "", fmt.Errorf("image size %d is out of range", len(data))
+	}
+	o.mu.Lock()
+	p := o.running[sandboxID]
+	o.mu.Unlock()
+	if p == nil {
+		return "", fmt.Errorf("the sandbox is not running")
+	}
+	p.mu.Lock()
+	ws := p.workstation
+	ready := p.workstationReady
+	stopping := p.stopping
+	p.mu.Unlock()
+	if !ready || stopping || ws == "" {
+		return "", fmt.Errorf("the sandbox is not running")
+	}
+	out, code, err := o.exec(ctx, ws, sandboximage.WorkstationUser, data, sandboximage.SupervisorPath, "paste", ext)
+	if err != nil {
+		return "", fmt.Errorf("storing pasted image: %w", err)
+	}
+	if code != 0 {
+		return "", fmt.Errorf("storing pasted image: exit %d: %s", code, strings.TrimSpace(out))
+	}
+	got := strings.TrimSpace(out)
+	if !validPasteWorkstationPath(got, ext) {
+		return "", fmt.Errorf("unexpected pasted image path %q", got)
+	}
+	return got, nil
+}
+
+func validPasteWorkstationPath(p, ext string) bool {
+	if p == "" || path.Clean(p) != p || !strings.HasPrefix(p, sandbox.PasteDir+"/") {
+		return false
+	}
+	base := strings.TrimPrefix(p, sandbox.PasteDir+"/")
+	if strings.Contains(base, "/") || !strings.HasPrefix(base, "image-") || !strings.HasSuffix(base, ext) {
+		return false
+	}
+	return !strings.ContainsFunc(base, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r)
+	})
 }
 
 // ID is the session's ID in its workstation: the name under which the

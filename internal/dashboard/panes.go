@@ -3,6 +3,7 @@ package dashboard
 import (
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/egoist/mygo/plugins/terminal"
@@ -40,6 +41,11 @@ type session struct {
 	// terminal says the others, and the app reads nothing else of what
 	// a session prints: not the notification's words either.
 	attention bool
+	// pasteMu guards pasteQueue and pasteRunning so image pastes and
+	// drops stage off the main thread in strict FIFO order.
+	pasteMu      sync.Mutex
+	pasteQueue   []func() []PastedImage
+	pasteRunning bool
 }
 
 // asks is whether the session wears the Attention mark: its agent raised
@@ -203,6 +209,11 @@ func (v *sandboxView) openShell(p *pane, from string) {
 			// browser, in the standalone Viewport window, and nowhere on
 			// this Mac.
 			opts.OpenLink = s.openLink
+			// Pasted images and dropped image files are staged into the
+			// workstation off the main thread so agents receive real
+			// workstation paths without exposing Mac paths.
+			opts.OnPaste = s.onPaste
+			opts.OnDrop = s.onDrop
 			term, err := d.newTerminal(opts)
 			if err != nil {
 				conn.Close()
@@ -395,6 +406,7 @@ func (v *sandboxView) drop(s *session) {
 		return
 	}
 	v.sessions = slices.Delete(v.sessions, at, at+1)
+	s.clearPasteQueue()
 	s.term.Close()
 }
 
@@ -411,6 +423,7 @@ func (v *sandboxView) closePane(p *pane) {
 // away, as when its workstation stops.
 func (v *sandboxView) closeSessions() {
 	for _, s := range v.sessions {
+		s.clearPasteQueue()
 		s.term.Close()
 	}
 	v.sessions, v.panes, v.root, v.keyboard = nil, nil, nil, nil

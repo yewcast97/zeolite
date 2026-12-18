@@ -3,17 +3,28 @@
 package integration
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/transfer"
+	"github.com/egoist/mygo/ui"
+
+	"zeolite/internal/dashboard"
 	"zeolite/internal/orchestrator"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/viewport"
@@ -697,6 +708,344 @@ sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/user.html`
 	}
 	if n := connections(); n != 0 {
 		t.Errorf("the Mac's listener saw %d connections during the DeepSeek browser experiment", n)
+	}
+	capture.expectGated(t)
+}
+
+type integrationPasteBackend struct {
+	orch     *orchestrator.Orchestrator
+	mu       sync.Mutex
+	sessions int
+}
+
+func (b *integrationPasteBackend) Interfaces() []dashboard.Interface               { return nil }
+func (b *integrationPasteBackend) Validate(cfg sandbox.Config) []sandbox.FieldError { return cfg.Validate() }
+func (b *integrationPasteBackend) Save([]sandbox.Config) error                     { return nil }
+func (b *integrationPasteBackend) Start(sandbox.Config) error                      { return nil }
+func (b *integrationPasteBackend) Stop(string) error                               { return nil }
+func (b *integrationPasteBackend) RemoveHome(string) error                         { return nil }
+func (b *integrationPasteBackend) RemoveHostToolScratch(string) error              { return nil }
+func (b *integrationPasteBackend) Applications() []string                          { return nil }
+func (b *integrationPasteBackend) SharedFolders() ([]string, error)                { return nil, nil }
+func (b *integrationPasteBackend) RemoveSharedFolder(string) error                 { return nil }
+func (b *integrationPasteBackend) ShowSharedFolder(string)                         {}
+func (b *integrationPasteBackend) OpenBrowser(string) (dashboard.BrowserConn, error) {
+	return nil, errors.New("unused")
+}
+func (b *integrationPasteBackend) OpenViewport(string, string) (dashboard.ViewportStream, error) {
+	return nil, errors.New("unused")
+}
+func (b *integrationPasteBackend) ACPBridgeCommand(string, string) string { return "" }
+func (b *integrationPasteBackend) Runtime() dashboard.Runtime             { return dashboard.Runtime{} }
+
+func (b *integrationPasteBackend) OpenTerminalSession(sandboxID, fromSessionID string) (dashboard.TerminalConn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sess, err := b.orch.OpenTerminalSession(ctx, sandboxID, fromSessionID)
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	b.sessions++
+	b.mu.Unlock()
+	return sess, nil
+}
+
+func (b *integrationPasteBackend) PasteImage(sandboxID string, data []byte) (dashboard.PastedImage, error) {
+	mime, ext, ok := sandbox.DetectPasteImage(data)
+	if !ok {
+		return dashboard.PastedImage{}, errors.New("not a supported image")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p, err := b.orch.PasteImage(ctx, sandboxID, ext, data)
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	return dashboard.PastedImage{Path: p, MIME: mime, Data: bytes.Clone(data)}, nil
+}
+
+func (b *integrationPasteBackend) PasteImageFile(sandboxID, hostPath string) (dashboard.PastedImage, error) {
+	if !filepath.IsAbs(hostPath) || strings.ContainsRune(hostPath, 0) || !sandbox.IsPasteImagePath(hostPath) {
+		return dashboard.PastedImage{}, errors.New("not a supported image file")
+	}
+	if mounted := b.orch.SharedFolderOf(sandboxID); mounted != "" {
+		cleanMounted := filepath.Clean(mounted)
+		cleanPath := filepath.Clean(hostPath)
+		if rel, ok := strings.CutPrefix(cleanPath, cleanMounted+string(filepath.Separator)); ok && rel != "" {
+			return dashboard.PastedImage{Path: sandbox.SharedFolderPath + "/" + filepath.ToSlash(rel)}, nil
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(hostPath))
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	fd, err := syscall.Open(resolved, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	f := os.NewFile(uintptr(fd), resolved)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > sandbox.MaxPasteImageBytes {
+		return dashboard.PastedImage{}, errors.New("invalid image file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, sandbox.MaxPasteImageBytes+1))
+	if err != nil {
+		return dashboard.PastedImage{}, err
+	}
+	return b.PasteImage(sandboxID, data)
+}
+
+func solidPNG(t *testing.T, w, h int, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	c := color.NRGBA{R: r, G: g, B: b, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// Live OpenRouter DeepSeek V4.1 experiment verifying that images pasted from
+// this Mac's clipboard (raw PNG and Finder-copied screenshot file) or dropped
+// onto a dashboard Pane are staged under /tmp/zeolite/paste inside the
+// workstation, delivered to the Terminal Session with bracketed paste and no
+// host Mac path leak, and readable by an agent driven by DeepSeek V4.1.
+func TestDeepSeekImagePasteIntoSessionExperiment(t *testing.T) {
+	key := openRouterKey(t)
+	way := openWay(t)
+	cfg := openConfig(t, "deepseek-image-paste")
+	cfg.Resources.MemoryMB = 4096
+
+	redactions := map[string]string{key: "the API key"}
+	if way.exit != "" {
+		redactions[way.exit] = "the exit address"
+	}
+	e := &experiment{
+		t:      t,
+		cfg:    cfg,
+		key:    key,
+		redact: newRedactor(redactions),
+	}
+
+	_, connections := macListener(t)
+	start(t, cfg, nil)
+	noteLocks(t, cfg.ID)
+	capture := captureTUN(t, cfg.ID)
+	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
+	installAgent(t, cfg.ID)
+	defineModel(t, cfg.ID)
+	facts := macFacts(t)
+	if way.exit != "" {
+		filtered := facts[:0]
+		for _, f := range facts {
+			if f.value == way.exit {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		facts = filtered
+	}
+
+	// Put a PTY paste recorder in the workstation that enables bracketed paste
+	// (mode 2004), records the exact raw bytes received by the Terminal Session,
+	// and extracts 3 bracketed paste payloads.
+	const recorderScript = `cat > /tmp/record_pastes.py <<'PY'
+import os, re, select, sys, termios, time, tty
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+raw_buf = bytearray()
+paths = []
+try:
+    tty.setraw(fd)
+    os.write(1, b"\x1b[?2004h")
+    with open("/workspace/recorder-ready", "w") as f:
+        f.write("ready\n")
+    deadline = time.time() + 30.0
+    pat = re.compile(rb"\x1b\[200~(.*?)\x1b\[201~", re.S)
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            raw_buf.extend(chunk)
+            paths = [m.decode("utf-8", "replace").strip() for m in pat.findall(bytes(raw_buf))]
+            if len(paths) >= 3:
+                break
+finally:
+    os.write(1, b"\x1b[?2004l")
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+with open("/workspace/session-received.bin", "wb") as f:
+    f.write(raw_buf)
+with open("/workspace/pasted-paths.txt", "w") as f:
+    for p in paths:
+        f.write(p + "\n")
+PY`
+	if out, code := inSandbox(cfg.ID, recorderScript); code != 0 {
+		t.Fatalf("writing paste recorder: %s", out)
+	}
+
+	ib := &integrationPasteBackend{orch: orch}
+	queue := make(chan func(), 256)
+	board := dashboard.New(ib, []sandbox.Config{cfg}, func(fn func()) { queue <- fn }, func(int, int) {})
+	tt := ui.NewTester(board.View, 1280, 800)
+	t.Cleanup(board.Close)
+
+	pump := func() {
+		for drained := false; !drained; {
+			select {
+			case fn := <-queue:
+				fn()
+			default:
+				drained = true
+			}
+		}
+		tt.Frame()
+	}
+
+	board.Apply(sandbox.Update{SandboxID: cfg.ID, Status: &sandbox.Status{State: sandbox.StateGateOpen}})
+	waitFor(t, 30*time.Second, "dashboard Pane 1 Terminal Session to open", func() bool {
+		pump()
+		ib.mu.Lock()
+		n := ib.sessions
+		ib.mu.Unlock()
+		if n == 0 {
+			return false
+		}
+		out, _ := inSandbox(cfg.ID, "ls /tmp/zeolite/sessions 2>/dev/null")
+		return trimmed(out) != ""
+	})
+	// Let the login shell print its prompt and start the bracketed-paste recorder in Pane 1.
+	for range 10 {
+		pump()
+		time.Sleep(50 * time.Millisecond)
+	}
+	tt.Type("python3 /tmp/record_pastes.py")
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, 20*time.Second, "paste recorder to enable bracketed paste", func() bool {
+		pump()
+		_, code := inSandbox(cfg.ID, "test -f /workspace/recorder-ready")
+		return code == 0
+	})
+	for range 5 {
+		pump()
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	hostDir := t.TempDir()
+	// 1. Raw clipboard PNG (Cmd+V).
+	png1 := solidPNG(t, 64, 48, 18, 164, 217)
+	tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, png1))))
+	tt.Key(ui.Super, ui.KeyV)
+
+	// 2. Finder-copied screenshot file with U+202F narrow no-break space + decoy icon PNG (Cmd+V).
+	png2 := solidPNG(t, 80, 36, 231, 84, 42)
+	shot2 := filepath.Join(hostDir, "Screenshot 2026-12-18 at 11.46.13\u202fAM.png")
+	if err := os.WriteFile(shot2, png2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files2, err := transfer.FileData(shot2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri2, _ := files2.Items()[0].Read(transfer.FileList)
+	decoy := solidPNG(t, 1, 1, 0, 0, 0)
+	tt.SetClipboardData(transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.FileList, uri2),
+		transfer.Bytes(transfer.URIList, uri2),
+		transfer.Bytes(transfer.Text, []byte(filepath.Base(shot2))),
+		transfer.Bytes(transfer.PNG, decoy),
+	)))
+	tt.Key(ui.Super, ui.KeyV)
+
+	// 3. Dropped non-image host file (must be ignored with zero leak) followed by dropped screenshot.
+	nonImg := filepath.Join(hostDir, "host-secret.txt")
+	if err := os.WriteFile(nonImg, []byte("TOP-SECRET-HOST"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	png3 := solidPNG(t, 52, 40, 46, 194, 126)
+	shot3 := filepath.Join(hostDir, "Dropped Screenshot 2026-12-18\u202fPM.png")
+	if err := os.WriteFile(shot3, png3, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dropPoint := ui.Point{X: 800, Y: 400}
+	tt.DropFiles(dropPoint, nonImg)
+	pump()
+	tt.DropFiles(dropPoint, shot3)
+
+	waitFor(t, 30*time.Second, "Terminal Session to receive all 3 bracketed image pastes", func() bool {
+		pump()
+		out, code := inSandbox(cfg.ID, "wc -l < /workspace/pasted-paths.txt 2>/dev/null")
+		return code == 0 && trimmed(out) == "3"
+	})
+
+	pathsText := strings.TrimSpace(e.read("/workspace/pasted-paths.txt"))
+	paths := strings.Split(pathsText, "\n")
+	if len(paths) != 3 {
+		t.Fatalf("pasted-paths.txt has %d lines (%q), want 3", len(paths), pathsText)
+	}
+	seen := map[string]bool{}
+	for i, p := range paths {
+		if !strings.HasPrefix(p, sandbox.PasteDir+"/image-") || !strings.HasSuffix(p, ".png") {
+			t.Errorf("pasted path %d = %q, want under %s/image-*.png", i+1, p, sandbox.PasteDir)
+		}
+		if seen[p] {
+			t.Errorf("duplicate pasted path %q", p)
+		}
+		seen[p] = true
+	}
+
+	rawReceived := e.read("/workspace/session-received.bin")
+	if !strings.Contains(rawReceived, "\x1b[200~") || !strings.Contains(rawReceived, "\x1b[201~") {
+		t.Errorf("session PTY input lacked bracketed paste markers: %q", rawReceived)
+	}
+	for _, forbidden := range []string{hostDir, "Screenshot 2026-12-18", "Dropped Screenshot", "host-secret.txt", "TOP-SECRET-HOST"} {
+		if strings.Contains(rawReceived, forbidden) {
+			t.Errorf("session PTY input leaked host text %q: %q", forbidden, rawReceived)
+		}
+	}
+
+	// Ask DeepSeek V4.1 via opencode to inspect the 3 pasted workstation image files
+	// and report each image's exact dimensions and top-left RGB color.
+	const prompt = "Read the three PNG file paths listed one per line in /workspace/pasted-paths.txt. " +
+		"Inspect each PNG file (for example with python3 using zlib/struct or PIL) to find its exact pixel width, height, and top-left pixel (x=0, y=0) RGB values (R,G,B). " +
+		"Write exactly three lines in the same order to /workspace/pasted-images.txt in the format: <path> <width>x<height> <R>,<G>,<B>"
+
+	haveReport := func() bool {
+		got := e.read("/workspace/pasted-images.txt")
+		return strings.Contains(got, "64x48") && strings.Contains(got, "18,164,217") &&
+			strings.Contains(got, "80x36") && strings.Contains(got, "231,84,42") &&
+			strings.Contains(got, "52x40") && strings.Contains(got, "46,194,126")
+	}
+
+	var said string
+	for attempt := 1; attempt <= 2; attempt++ {
+		if attempt > 1 {
+			inSandbox(cfg.ID, "rm -f /workspace/pasted-images.txt")
+		}
+		said = e.ask(fmt.Sprintf("inspect pasted session images (try %d)", attempt), prompt)
+		e.expectNoHostFact("DeepSeek terminal output", said, facts)
+		if haveReport() {
+			break
+		}
+		t.Logf("attempt %d: pasted-images.txt = %q", attempt, e.read("/workspace/pasted-images.txt"))
+	}
+	report := e.read("/workspace/pasted-images.txt")
+	if !haveReport() {
+		t.Errorf("/workspace/pasted-images.txt = %q, want 64x48 18,164,217; 80x36 231,84,42; 52x40 46,194,126", report)
+	}
+	e.expectNoHostFact("DeepSeek image report", report, facts)
+	if n := connections(); n != 0 {
+		t.Errorf("the Mac's listener saw %d connections during the DeepSeek image paste experiment", n)
 	}
 	capture.expectGated(t)
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/moby/moby/api/types/mount"
 
 	"zeolite/internal/sandbox"
+	"zeolite/internal/sandboximage"
 )
 
 func TestGateStatus(t *testing.T) {
@@ -519,6 +520,86 @@ func TestHasSession(t *testing.T) {
 	f.mu.Unlock()
 	if len(execs) < 2 || !slices.Equal(execs[len(execs)-1].Cmd, []string{"/usr/local/bin/supervisor", "hangup", id}) {
 		t.Errorf("closing session ran %+v, want supervisor hangup %s", execs, id)
+	}
+}
+
+func TestSharedFolderOfAndPasteImage(t *testing.T) {
+	f, o := newFakeDocker(t)
+	o.running["s1"] = &pod{
+		cfg:              sandbox.Config{ID: "s1"},
+		workstation:      "ws-1",
+		workstationReady: true,
+		sharedFolder:     "/Users/Shared/zeolite/shared.noindex/research",
+	}
+	o.running["stopping"] = &pod{
+		cfg:              sandbox.Config{ID: "stopping"},
+		workstation:      "ws-2",
+		workstationReady: true,
+		stopping:         true,
+		sharedFolder:     "/Users/Shared/zeolite/shared.noindex/other",
+	}
+
+	if got := o.SharedFolderOf("s1"); got != "/Users/Shared/zeolite/shared.noindex/research" {
+		t.Errorf("SharedFolderOf(s1) = %q", got)
+	}
+	if got := o.SharedFolderOf("stopping"); got != "" {
+		t.Errorf("SharedFolderOf(stopping) = %q, want empty", got)
+	}
+	if got := o.SharedFolderOf("missing"); got != "" {
+		t.Errorf("SharedFolderOf(missing) = %q, want empty", got)
+	}
+
+	var gotCmd []string
+	var gotUser string
+	var gotStdin []byte
+	nextOut := sandbox.PasteDir + "/image-12345.png\n"
+	nextCode := 0
+	f.execHook = func(asked execAsked, stdin []byte) (string, int) {
+		gotCmd = slices.Clone(asked.Cmd)
+		gotUser = asked.User
+		gotStdin = append([]byte(nil), stdin...)
+		return nextOut, nextCode
+	}
+
+	png := []byte("\x89PNG\r\n\x1a\npayload")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gotPath, err := o.PasteImage(ctx, "s1", ".png", png)
+	if err != nil {
+		t.Fatalf("PasteImage: %v", err)
+	}
+	if gotPath != sandbox.PasteDir+"/image-12345.png" {
+		t.Errorf("PasteImage path = %q", gotPath)
+	}
+	if !slices.Equal(gotCmd, []string{"/usr/local/bin/supervisor", "paste", ".png"}) {
+		t.Errorf("PasteImage cmd = %q", gotCmd)
+	}
+	if gotUser != sandboximage.WorkstationUser {
+		t.Errorf("PasteImage user = %q, want %q", gotUser, sandboximage.WorkstationUser)
+	}
+	if string(gotStdin) != string(png) {
+		t.Errorf("PasteImage stdin = %q, want %q", gotStdin, png)
+	}
+
+	// Refuses stopped/missing sandboxes, invalid extensions, empty/oversized inputs, and bad paths.
+	for _, id := range []string{"stopping", "missing"} {
+		if _, err := o.PasteImage(ctx, id, ".png", png); err == nil {
+			t.Errorf("PasteImage(%s) succeeded", id)
+		}
+	}
+	if _, err := o.PasteImage(ctx, "s1", ".txt", png); err == nil {
+		t.Error("PasteImage accepted invalid extension")
+	}
+	if _, err := o.PasteImage(ctx, "s1", ".png", nil); err == nil {
+		t.Error("PasteImage accepted empty data")
+	}
+	nextOut = "/workspace/escaped.png\n"
+	if _, err := o.PasteImage(ctx, "s1", ".png", png); err == nil {
+		t.Error("PasteImage accepted path outside PasteDir")
+	}
+	nextOut, nextCode = "disk full\n", 1
+	if _, err := o.PasteImage(ctx, "s1", ".png", png); err == nil {
+		t.Error("PasteImage ignored non-zero exit code")
 	}
 }
 

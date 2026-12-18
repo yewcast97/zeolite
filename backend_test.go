@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,6 +34,10 @@ type fakeOrchestrator struct {
 	dialErr         error
 	sessions        map[string]map[string]bool
 	mountedFolders  map[string]bool
+	sharedOf        map[string]string
+	pasted          []pastedCall
+	pastePath       string
+	pasteErr        error
 	suspendedCalls  []bool
 	onSuspend       func(bool)
 	orphanCalls     int
@@ -106,10 +112,35 @@ func (f *fakeOrchestrator) HasSession(sandboxID, sessionID string) bool {
 	return f.sessions[sandboxID][sessionID]
 }
 
+type pastedCall struct {
+	sandboxID string
+	ext       string
+	data      []byte
+}
+
 func (f *fakeOrchestrator) SharedFolderMounted(path string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.mountedFolders[path]
+}
+
+func (f *fakeOrchestrator) SharedFolderOf(sandboxID string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sharedOf[sandboxID]
+}
+
+func (f *fakeOrchestrator) PasteImage(_ context.Context, sandboxID, ext string, data []byte) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pasteErr != nil {
+		return "", f.pasteErr
+	}
+	f.pasted = append(f.pasted, pastedCall{sandboxID: sandboxID, ext: ext, data: bytes.Clone(data)})
+	if f.pastePath != "" {
+		return f.pastePath, nil
+	}
+	return sandbox.PasteDir + "/image-1" + ext, nil
 }
 
 func (f *fakeOrchestrator) RemoveHome(_ context.Context, sandboxID string) error {
@@ -640,5 +671,133 @@ func TestRemoveSharedFolderWaitsForConnectAndOrphanCleanup(t *testing.T) {
 	names, err = b.SharedFolders()
 	if err != nil || len(names) != 0 {
 		t.Fatalf("SharedFolders after recovered delete = %v (%v), want empty", names, err)
+	}
+}
+
+func TestBackendPasteImageAndFile(t *testing.T) {
+	b := newTestBackend(t, func(sandbox.Update) {})
+	png := []byte("\x89PNG\r\n\x1a\nimage-bytes")
+
+	// Without VM connected, PasteImage fails.
+	if _, err := b.PasteImage("s1", png); err == nil {
+		t.Fatal("PasteImage succeeded with no VM connected")
+	}
+
+	if _, err := b.folders.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"research", "other"} {
+		if err := b.folders.Create(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake := &fakeOrchestrator{
+		sharedOf: map[string]string{
+			"s1": b.folders.Path("research"),
+		},
+	}
+	b.orch = fake
+
+	// Valid raw PNG pastes into /tmp/zeolite/paste.
+	got, err := b.PasteImage("s1", png)
+	if err != nil {
+		t.Fatalf("PasteImage: %v", err)
+	}
+	if got.Path != sandbox.PasteDir+"/image-1.png" || got.MIME != "image/png" || !bytes.Equal(got.Data, png) {
+		t.Fatalf("PasteImage = %+v", got)
+	}
+
+	// Non-image bytes and empty bytes are rejected.
+	if _, err := b.PasteImage("s1", []byte("not an image")); err == nil {
+		t.Error("PasteImage accepted non-image bytes")
+	}
+	if _, err := b.PasteImage("s1", nil); err == nil {
+		t.Error("PasteImage accepted empty bytes")
+	}
+
+	// Regular host image file with macOS Screenshot narrow no-break space stages cleanly.
+	hostDir := t.TempDir()
+	shot := filepath.Join(hostDir, "Screenshot 2026-12-18 at 11.46.13\u202fAM.png")
+	if err := os.WriteFile(shot, png, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = b.PasteImageFile("s1", shot)
+	if err != nil {
+		t.Fatalf("PasteImageFile(screenshot): %v", err)
+	}
+	if got.Path != sandbox.PasteDir+"/image-1.png" || got.MIME != "image/png" || !bytes.Equal(got.Data, png) {
+		t.Fatalf("PasteImageFile(screenshot) = %+v", got)
+	}
+
+	// Disguised non-image file with .png extension is rejected.
+	fakePNG := filepath.Join(hostDir, "key.png")
+	if err := os.WriteFile(fakePNG, []byte("-----BEGIN OPENSSH PRIVATE KEY-----\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	callsBefore := len(fake.pasted)
+	if _, err := b.PasteImageFile("s1", fakePNG); err == nil {
+		t.Error("PasteImageFile accepted non-image bytes disguised as .png")
+	}
+	if len(fake.pasted) != callsBefore {
+		t.Error("disguised non-image reached orchestrator.PasteImage")
+	}
+
+	// FIFO named pipe.png does not block and is rejected.
+	fifo := filepath.Join(hostDir, "pipe.png")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.PasteImageFile("s1", fifo); err == nil {
+		t.Error("PasteImageFile accepted FIFO")
+	}
+
+	// File inside the sandbox's own mounted Shared Folder maps by text without reading disk.
+	inMounted := filepath.Join(b.folders.Path("research"), "sub", "never-read.png")
+	got, err = b.PasteImageFile("s1", inMounted)
+	if err != nil {
+		t.Fatalf("PasteImageFile(own Shared Folder): %v", err)
+	}
+	if got.Path != sandbox.SharedFolderPath+"/sub/never-read.png" || got.MIME != "" || len(got.Data) != 0 {
+		t.Fatalf("mapped Shared Folder image = %+v", got)
+	}
+	if len(fake.pasted) != callsBefore {
+		t.Error("own Shared Folder file was unnecessarily staged via PasteImage")
+	}
+
+	// File inside another Shared Folder is refused without reading disk.
+	inOther := filepath.Join(b.folders.Path("other"), "secret.png")
+	if err := os.WriteFile(inOther, png, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(inOther, 0o600) })
+	if _, err := b.PasteImageFile("s1", inOther); err == nil {
+		t.Error("PasteImageFile accepted file in another Shared Folder")
+	}
+
+	// Symlink outside Shared Folders' root pointing into another Shared Folder is refused without reading.
+	linkToOther := filepath.Join(hostDir, "sneaky.png")
+	if err := os.Symlink(inOther, linkToOther); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.PasteImageFile("s1", linkToOther); err == nil {
+		t.Error("PasteImageFile followed symlink into another Shared Folder")
+	}
+
+	// Symlink outside Shared Folders' root pointing into own mounted Shared Folder maps without reading.
+	inMountedReal := filepath.Join(b.folders.Path("research"), "unreadable.png")
+	if err := os.WriteFile(inMountedReal, png, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(inMountedReal, 0o600) })
+	linkToOwn := filepath.Join(hostDir, "alias.png")
+	if err := os.Symlink(inMountedReal, linkToOwn); err != nil {
+		t.Fatal(err)
+	}
+	got, err = b.PasteImageFile("s1", linkToOwn)
+	if err != nil {
+		t.Fatalf("PasteImageFile(symlink to own Shared Folder): %v", err)
+	}
+	if got.Path != sandbox.SharedFolderPath+"/unreadable.png" || len(got.Data) != 0 {
+		t.Fatalf("symlink to own Shared Folder = %+v", got)
 	}
 }
