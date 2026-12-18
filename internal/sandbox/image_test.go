@@ -1,6 +1,14 @@
 package sandbox
 
-import "testing"
+import (
+	"bytes"
+	"encoding/binary"
+	"hash/crc32"
+	"image"
+	"image/color"
+	"image/png"
+	"testing"
+)
 
 func TestDetectPasteImage(t *testing.T) {
 	valid := []struct {
@@ -106,5 +114,139 @@ func TestPasteImageExtAndPath(t *testing.T) {
 		if IsPasteImagePath(bad) {
 			t.Errorf("IsPasteImagePath(%q) = true", bad)
 		}
+	}
+}
+
+func makePNGChunk(typ string, payload []byte) []byte {
+	var out bytes.Buffer
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(payload)))
+	out.Write(lenBuf[:])
+	out.WriteString(typ)
+	out.Write(payload)
+	crc := crc32.NewIEEE()
+	crc.Write([]byte(typ))
+	crc.Write(payload)
+	binary.BigEndian.PutUint32(lenBuf[:], crc.Sum32())
+	out.Write(lenBuf[:])
+	return out.Bytes()
+}
+
+func TestStripPasteImageMetadata(t *testing.T) {
+	// 1. Complete PNG with eXIf, tEXt, iTXt, zTXt, tIME, and iCCP chunks:
+	//    all metadata chunks are stripped while decoded pixels stay exact.
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 12, G: 34, B: 56, A: 255})
+	var basePNG bytes.Buffer
+	if err := png.Encode(&basePNG, img); err != nil {
+		t.Fatal(err)
+	}
+	rawPNG := basePNG.Bytes()
+	// Insert metadata chunks right before the final 12-byte IEND chunk.
+	iendOff := len(rawPNG) - 12
+	var withMeta bytes.Buffer
+	withMeta.Write(rawPNG[:iendOff])
+	withMeta.Write(makePNGChunk("eXIf", []byte("GPS:37.7749,-122.4194")))
+	withMeta.Write(makePNGChunk("tEXt", []byte("Author\x00alice")))
+	withMeta.Write(makePNGChunk("iTXt", []byte("XML:com.adobe.xmp\x00\x00\x00\x00\x00+11:00")))
+	withMeta.Write(makePNGChunk("zTXt", []byte("Software\x00\x00compressed")))
+	withMeta.Write(makePNGChunk("tIME", []byte{0x07, 0xea, 12, 18, 17, 0, 0}))
+	withMeta.Write(makePNGChunk("iCCP", []byte("Studio Display\x00\x00profile")))
+	withMeta.Write(rawPNG[iendOff:])
+
+	strippedPNG := StripPasteImageMetadata(withMeta.Bytes())
+	for _, secret := range []string{"GPS:37.7749", "alice", "+11:00", "Studio Display", "eXIf", "tEXt", "iTXt", "zTXt", "tIME", "iCCP"} {
+		if bytes.Contains(strippedPNG, []byte(secret)) {
+			t.Errorf("stripped PNG still contains %q", secret)
+		}
+	}
+	decoded, err := png.Decode(bytes.NewReader(strippedPNG))
+	if err != nil {
+		t.Fatalf("decoding stripped PNG: %v", err)
+	}
+	if got := color.NRGBAModel.Convert(decoded.At(0, 0)).(color.NRGBA); got != (color.NRGBA{R: 12, G: 34, B: 56, A: 255}) {
+		t.Errorf("stripped PNG pixel (0,0) = %+v, want {12 34 56 255}", got)
+	}
+
+	// 2. Complete JPEG with APP0 (kept) + APP1 EXIF/XMP + APP2 ICC + APP13 IPTC + COM (stripped) + SOS scan.
+	seg := func(marker byte, body []byte) []byte {
+		var b bytes.Buffer
+		b.Write([]byte{0xff, marker})
+		var l [2]byte
+		binary.BigEndian.PutUint16(l[:], uint16(len(body)+2))
+		b.Write(l[:])
+		b.Write(body)
+		return b.Bytes()
+	}
+	var jpegBuf bytes.Buffer
+	jpegBuf.Write([]byte{0xff, 0xd8})
+	jpegBuf.Write(seg(0xe0, []byte("JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")))
+	jpegBuf.Write(seg(0xe1, []byte("Exif\x00\x00GPS:37.7749 OffsetTime:+11:00")))
+	jpegBuf.Write(seg(0xe2, []byte("ICC_PROFILE\x00Built-in Retina Display")))
+	jpegBuf.Write(seg(0xed, []byte("Photoshop 3.0\x00alice")))
+	jpegBuf.Write(seg(0xfe, []byte("secret comment")))
+	jpegBuf.Write(seg(0xda, []byte{0x01, 0x01, 0x00, 0x00, 0x3f, 0x00}))
+	jpegBuf.Write([]byte{0x11, 0x22, 0x33, 0xff, 0xd9})
+
+	strippedJPEG := StripPasteImageMetadata(jpegBuf.Bytes())
+	for _, secret := range []string{"GPS:37.7749", "OffsetTime", "Retina Display", "Photoshop", "secret comment"} {
+		if bytes.Contains(strippedJPEG, []byte(secret)) {
+			t.Errorf("stripped JPEG still contains %q", secret)
+		}
+	}
+	if !bytes.Contains(strippedJPEG, []byte("JFIF")) || !bytes.HasSuffix(strippedJPEG, []byte{0x11, 0x22, 0x33, 0xff, 0xd9}) {
+		t.Errorf("stripped JPEG damaged APP0 or scan payload")
+	}
+
+	// 3. Complete WebP with VP8X + VP8 + EXIF + XMP + ICCP.
+	riffChunk := func(fourCC string, payload []byte) []byte {
+		var b bytes.Buffer
+		b.WriteString(fourCC)
+		var l [4]byte
+		binary.LittleEndian.PutUint32(l[:], uint32(len(payload)))
+		b.Write(l[:])
+		b.Write(payload)
+		if len(payload)%2 == 1 {
+			b.WriteByte(0)
+		}
+		return b.Bytes()
+	}
+	vp8xPayload := []byte{0x20 | 0x08 | 0x04 | 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0} // ICCP+EXIF+XMP+Alpha
+	var webpBody bytes.Buffer
+	webpBody.WriteString("WEBP")
+	webpBody.Write(riffChunk("VP8X", vp8xPayload))
+	webpBody.Write(riffChunk("VP8 ", []byte{1, 2, 3, 4}))
+	webpBody.Write(riffChunk("EXIF", []byte("GPS:37.7749")))
+	webpBody.Write(riffChunk("XMP ", []byte("Author:alice")))
+	webpBody.Write(riffChunk("ICCP", []byte("DisplayP3")))
+	var webpBuf bytes.Buffer
+	webpBuf.WriteString("RIFF")
+	var riffLen [4]byte
+	binary.LittleEndian.PutUint32(riffLen[:], uint32(webpBody.Len()))
+	webpBuf.Write(riffLen[:])
+	webpBuf.Write(webpBody.Bytes())
+
+	strippedWebP := StripPasteImageMetadata(webpBuf.Bytes())
+	for _, secret := range []string{"GPS:37.7749", "Author:alice", "DisplayP3", "EXIF", "XMP ", "ICCP"} {
+		if bytes.Contains(strippedWebP, []byte(secret)) {
+			t.Errorf("stripped WebP still contains %q", secret)
+		}
+	}
+	if int(binary.LittleEndian.Uint32(strippedWebP[4:8]))+8 != len(strippedWebP) {
+		t.Errorf("stripped WebP RIFF length mismatch: header=%d total=%d", binary.LittleEndian.Uint32(strippedWebP[4:8]), len(strippedWebP))
+	}
+	// VP8X flags should retain Alpha (0x10) and clear ICCP|EXIF|XMP (0x2c).
+	if got := strippedWebP[20]; got != 0x10 {
+		t.Errorf("stripped WebP VP8X flags = %#x, want 0x10", got)
+	}
+
+	// 4. Synthetic short test stubs are returned unchanged.
+	stubPNG := []byte("\x89PNG\r\n\x1a\nimage-bytes")
+	if !bytes.Equal(StripPasteImageMetadata(stubPNG), stubPNG) {
+		t.Errorf("synthetic PNG stub was altered")
+	}
+	stubJPEG := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
+	if !bytes.Equal(StripPasteImageMetadata(stubJPEG), stubJPEG) {
+		t.Errorf("synthetic JPEG stub was altered")
 	}
 }

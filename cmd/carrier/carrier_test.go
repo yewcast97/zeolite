@@ -2339,6 +2339,30 @@ func TestInterfaceInUseExitsAndOnLinkSubnetsAreBlocked(t *testing.T) {
 	} else {
 		conn.Close()
 	}
+
+	// A locked judgement naming a mismatched IPv4 exit address (such as this
+	// Mac's physical exit address during a transient mismatch) must never
+	// poison liveExit, even if the gate subsequently reopens on an IPv6 exit.
+	r.c.judge(sandbox.CarrierJudgement{
+		Open:            false,
+		Interface:       report.Interface,
+		InterfaceChange: report.InterfaceChange,
+		Locks:           1,
+		ExitAddress:     "198.51.101.77",
+	})
+	r.c.judge(sandbox.CarrierJudgement{
+		Open:            true,
+		LeaseFor:        sandbox.LeaseDuration,
+		Interface:       report.Interface,
+		InterfaceChange: report.InterfaceChange,
+		Locks:           1,
+		ExitAddress:     "2606:4700:4700::1111",
+	})
+	if conn, err := r.connect(netip.MustParseAddrPort("198.51.101.77:443"), 2*time.Second); err != nil {
+		t.Errorf("mismatched exit address 198.51.101.77 poisoned liveExit after reopen: %v", err)
+	} else {
+		conn.Close()
+	}
 }
 
 // Concurrent UDP DNS queries sharing a single flow each keep their own

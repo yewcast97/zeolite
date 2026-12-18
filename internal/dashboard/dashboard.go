@@ -741,36 +741,7 @@ func (d *Dashboard) View() {
 		d.listSharedFolders()
 	}
 
-	ui.Watch(func() struct {
-		opening bool
-		sel     string
-		side    float32
-		size    ui.Size
-		rev     uint64
-	} {
-		return struct {
-			opening bool
-			sel     string
-			side    float32
-			size    ui.Size
-			rev     uint64
-		}{
-			opening: d.opening.Get() != nil,
-			sel:     d.selected.Get(),
-			side:    d.sidebarWidth.Get(),
-			size:    c.Size().Get(),
-			rev:     d.rev.Get(),
-		}
-	}, func(_, _ struct {
-		opening bool
-		sel     string
-		side    float32
-		size    ui.Size
-		rev     uint64
-	}) {
-		d.fitWindow()
-		c.Post(d.fitWindow)
-	})
+	ui.AfterFrame(d.fitWindow)
 
 	ui.Show(func() bool { return d.opening.Get() != nil },
 		func() { d.openingView() },

@@ -106,10 +106,10 @@ type gate struct {
 	// since it started, so a coalesced lock-and-reopen still cuts flows
 	// at the Carrier.
 	locks uint64
-	// vouched records, per probe URL, the latest probe start time that
-	// answered with an expected exit address on the current change since
-	// the last mismatch or hard lock.
-	vouched map[string]time.Time
+	// vouched records, per probe URL, the latest probe start time and exit
+	// address that answered as expected on the current change since the
+	// last mismatch or hard lock.
+	vouched map[string]vouchedAt
 	// ended is true while the kernel has confirmed the end of the lease
 	// and nothing has renewed it since: there is nothing to end again.
 	ended bool
@@ -156,6 +156,13 @@ type gate struct {
 type answerAt struct {
 	start   time.Time
 	latency time.Duration
+}
+
+// vouchedAt is the latest probe start time and exit address vouched for by
+// one probe URL.
+type vouchedAt struct {
+	start time.Time
+	exit  string
 }
 
 func newGate(l lease, failed func(error)) *gate {
@@ -362,8 +369,20 @@ func (g *gate) physicalLocked(h sandbox.Heartbeat) {
 		}
 		g.physical[a.String()] = true
 	}
+	now := g.now()
+	var contradicted []time.Time
+	for u, v := range g.vouched {
+		if !now.Before(v.start.Add(g.belief())) {
+			delete(g.vouched, u)
+			continue
+		}
+		if g.unexpectedLocked(v.exit) {
+			delete(g.vouched, u)
+			contradicted = append(contradicted, v.start)
+		}
+	}
 	for exit, at := range g.answers {
-		if !g.now().Before(at.start.Add(g.belief())) {
+		if !now.Before(at.start.Add(g.belief())) {
 			delete(g.answers, exit)
 			continue
 		}
@@ -371,30 +390,60 @@ func (g *gate) physicalLocked(h sandbox.Heartbeat) {
 			continue
 		}
 		delete(g.answers, exit)
-		if until := at.start.Add(sandbox.LeaseDuration); g.now().Before(until) && until.After(g.mismatchUntil) {
+		if until := at.start.Add(sandbox.LeaseDuration); now.Before(until) && until.After(g.mismatchUntil) {
 			g.mismatchUntil = until
 			g.exit, g.latency, g.shown = exit, at.latency, at.start
 		}
-		g.contradictLocked(at.start)
+		contradicted = append(contradicted, at.start)
 	}
+	for _, start := range contradicted {
+		g.contradictLocked(start)
+	}
+}
+
+// freshHoldCountLocked returns how many distinct probe URLs still hold a
+// valid, uncontradicted Hold vote at now.
+func (g *gate) freshHoldCountLocked(now time.Time) int {
+	if !g.hold {
+		return 0
+	}
+	fresh := 0
+	for _, v := range g.vouched {
+		if !now.Before(v.start.Add(sandbox.HoldDuration)) {
+			continue
+		}
+		if !g.mismatchAt.IsZero() && !v.start.After(g.mismatchAt) {
+			continue
+		}
+		if g.unexpectedLocked(v.exit) {
+			continue
+		}
+		fresh++
+	}
+	return fresh
 }
 
 // contradictLocked takes note that the exit address was not expected
 // when a probe was sent at start: no answer to a probe sent before then
 // renews the Hold, and a Hold that is counted from a probe sent no later
-// is ended. The lease that was renewed with such a Hold has run out, or
-// is ended by what the caller does next: a Hold is counted from no
-// earlier probe than its lease.
+// — or whose remaining uncontradicted votes drop below quorum — is ended.
+// The lease that was renewed with such a Hold has run out, or is ended by
+// what the caller does next: a Hold is counted from no earlier probe than
+// its lease.
 func (g *gate) contradictLocked(start time.Time) {
 	if start.After(g.mismatchAt) {
 		g.mismatchAt = start
 	}
-	for u, at := range g.vouched {
-		if !at.After(g.mismatchAt) {
+	for u, v := range g.vouched {
+		if !v.start.After(g.mismatchAt) || g.unexpectedLocked(v.exit) {
 			delete(g.vouched, u)
 		}
 	}
-	if !g.now().Before(g.heldUntil) || start.Before(g.heldFrom) {
+	now := g.now()
+	if !now.Before(g.heldUntil) {
+		return
+	}
+	if start.Before(g.heldFrom) && g.freshHoldCountLocked(now) >= max(g.quorum, 1) {
 		return
 	}
 	reason := g.standingLocked()
@@ -478,33 +527,33 @@ func (g *gate) answered(start time.Time, change uint64, a probeAnswer) {
 		return
 	}
 	if g.vouched == nil {
-		g.vouched = map[string]time.Time{}
+		g.vouched = map[string]vouchedAt{}
 	}
-	if prev, ok := g.vouched[a.url]; !ok || start.After(prev) {
-		g.vouched[a.url] = start
+	if prev, ok := g.vouched[a.url]; !ok || start.After(prev.start) {
+		g.vouched[a.url] = vouchedAt{start: start, exit: a.exit}
 	}
 	now := g.now()
 	freshLease, freshHold := 0, 0
 	var latestLease, latestHold time.Time
-	for u, at := range g.vouched {
-		if !now.Before(at.Add(g.belief())) {
+	for u, v := range g.vouched {
+		if !now.Before(v.start.Add(g.belief())) {
 			delete(g.vouched, u)
 			continue
 		}
-		if !g.mismatchAt.IsZero() && !at.After(g.mismatchAt) {
+		if !g.mismatchAt.IsZero() && !v.start.After(g.mismatchAt) {
 			delete(g.vouched, u)
 			continue
 		}
-		if now.Before(at.Add(sandbox.LeaseDuration)) {
+		if now.Before(v.start.Add(sandbox.LeaseDuration)) {
 			freshLease++
-			if at.After(latestLease) {
-				latestLease = at
+			if v.start.After(latestLease) {
+				latestLease = v.start
 			}
 		}
-		if g.hold && now.Before(at.Add(sandbox.HoldDuration)) {
+		if g.hold && now.Before(v.start.Add(sandbox.HoldDuration)) {
 			freshHold++
-			if at.After(latestHold) {
-				latestHold = at
+			if v.start.After(latestHold) {
+				latestHold = v.start
 			}
 		}
 	}
@@ -624,8 +673,8 @@ func (g *gate) lockLocked(reason sandbox.LockReason) {
 		g.vouched = nil
 	} else {
 		now := g.now()
-		for u, at := range g.vouched {
-			if !now.Before(at.Add(g.belief())) || (!g.mismatchAt.IsZero() && !at.After(g.mismatchAt)) {
+		for u, v := range g.vouched {
+			if !now.Before(v.start.Add(g.belief())) || (!g.mismatchAt.IsZero() && !v.start.After(g.mismatchAt)) {
 				delete(g.vouched, u)
 			}
 		}

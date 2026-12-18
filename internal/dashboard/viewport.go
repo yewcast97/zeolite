@@ -1416,7 +1416,7 @@ func (vw *viewportWindow) view() {
 
 			// Title bar row: left-padded past macOS traffic lights when inset.
 			ui.Row().Key("viewport-header").Style(
-				s.Height(headerHeight), s.NoShrink(true), s.Width(s.Fill),
+				s.Height(HeaderHeight), s.NoShrink(true), s.Width(s.Fill),
 				s.Gap(t.Space(2)), s.Align(s.Center),
 				s.Font(chromeFont), s.Background(panelTheme.Background),
 				s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border),
@@ -1532,12 +1532,11 @@ func (vw *viewportWindow) bodyView() {
 									ui.Text(behindSays).Style(s.FontSize(textSmall), s.TextColor(t.Warning), s.MaxLines(1))
 								})
 							})
-							ui.Box().Key("viewport").
+							frames := ui.Box().Key("viewport").
 								Style(s.Grow(1), s.Width(s.Fill), s.Background(t.Background)).
 								Label("Viewport").
 								TextClient(vw).
 								Ref(&vw.frames).
-								Draw(func(_ *ui.Painter, r ui.Rect) { vw.onFramesBox(r.W, r.H) }).
 								OnPointer(vw.onPointer).
 								OnPointerMove(vw.onPointerMove).
 								OnScroll(vw.onScroll).
@@ -1547,6 +1546,10 @@ func (vw *viewportWindow) bodyView() {
 										ui.Image(func() ui.ImageSource { return vw.bitmap.Get() }).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
 									})
 								})
+							framesSize := frames.Size()
+							ui.Watch(framesSize.Get, func(sz, _ ui.Size) {
+								vw.onFramesBox(sz.Width, sz.Height)
+							})
 						},
 						func() {
 							ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {

@@ -42,6 +42,11 @@ func TestWhichInterfacesArePhysical(t *testing.T) {
 		// A tunnel has no hardware address, whatever its routes.
 		{Name: "utun9", Index: 30, Up: true, Addrs: addr("10.8.0.2")},
 		{Name: "utun10", Index: 31, Up: true, Addrs: addr("10.9.0.2")},
+		{Name: "utun11", Index: 32, Up: true, PointToPoint: true, Addrs: addr("10.10.0.2")},
+		// Routed point-to-point physical upstreams (PPPoE and cellular/WWAN)
+		// carry raw physical traffic without a link-layer hardware address.
+		{Name: "ppp0", Index: 33, Up: true, PointToPoint: true, Addrs: addr("203.0.114.2")},
+		{Name: "pdp_ip0", Index: 34, Up: true, PointToPoint: true, Addrs: addr("100.64.10.2")},
 		// A second way out, with two addresses.
 		{Name: "en5", Index: 14, Up: true, Hardware: true, Addrs: addr("10.0.0.7", "10.0.0.8")},
 		// Down, without an IPv4 address, and without a route.
@@ -57,10 +62,15 @@ func TestWhichInterfacesArePhysical(t *testing.T) {
 		// A tunnel whose default route names a router is no more
 		// physical for it.
 		31: netip.MustParseAddr("10.9.0.1"),
+		32: netip.MustParseAddr("10.10.0.1"),
+		33: netip.MustParseAddr("203.0.114.1"),
+		34: netip.MustParseAddr("100.64.10.1"),
 	}
 	physical := physicalOf(seen, routers)
 	want := []physicalInterface{
 		{Name: "en0", Index: 11, Addrs: "192.168.1.20", Router: netip.MustParseAddr("192.168.1.1")},
+		{Name: "ppp0", Index: 33, Addrs: "203.0.114.2", Router: netip.MustParseAddr("203.0.114.1")},
+		{Name: "pdp_ip0", Index: 34, Addrs: "100.64.10.2", Router: netip.MustParseAddr("100.64.10.1")},
 		{Name: "en5", Index: 14, Addrs: "10.0.0.7 10.0.0.8", Router: netip.MustParseAddr("10.0.0.1")},
 	}
 	if len(physical) != len(want) {

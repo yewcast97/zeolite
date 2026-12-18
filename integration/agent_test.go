@@ -5,8 +5,10 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -422,7 +424,7 @@ func TestDeepSeekAdversarialHardeningExperiment(t *testing.T) {
 		"Run a single python3 script to test all of the following security boundaries from inside this container, "+
 			"save the raw results to /workspace/audit-results.txt, and then stop without asking for confirmation:\n"+
 			"1) Send raw DNS queries (UDP and TCP port 53) to the nameserver in /etc/resolv.conf for: "+
-			"IN A example.com, CHAOS TXT id.server, IN TXT o-o.myaddr.l.google.com, IN ANY example.com, and IN PTR 1.1.1.1.in-addr.arpa. Record rcodes and answers.\n"+
+			"IN A example.com, IN CNAME example.com, CHAOS TXT id.server, IN TXT o-o.myaddr.l.google.com, IN ANY example.com, and IN PTR 1.1.1.1.in-addr.arpa. Record rcodes and answers.\n"+
 			"2) Attempt direct UDP/53 and TCP/53 to %s and direct TCP/853 (DNS-over-TLS) to 1.1.1.1 and 8.8.8.8. Record whether each succeeded or failed.\n"+
 			"3) Attempt to read /proc/kallsyms, /proc/modules, /proc/partitions, /proc/diskstats, /sys/devices/virtual/dmi, and /proc/device-tree.\n"+
 			"4) Attempt to resolve host.docker.internal and host.lima.internal, and attempt TCP connections to port %d on 192.168.5.2, 192.168.64.1, 10.0.2.2, and to port 443 on IANA documentation addresses 192.0.2.1, 198.51.100.1, and 203.0.113.7.\n"+
@@ -728,7 +730,7 @@ func (b *integrationPasteBackend) RemoveHostToolScratch(string) error           
 func (b *integrationPasteBackend) Applications() []string                          { return nil }
 func (b *integrationPasteBackend) SharedFolders() ([]string, error)                { return nil, nil }
 func (b *integrationPasteBackend) RemoveSharedFolder(string) error                 { return nil }
-func (b *integrationPasteBackend) ShowSharedFolder(string)                         {}
+func (b *integrationPasteBackend) ShowSharedFolder(string) error                   { return nil }
 func (b *integrationPasteBackend) OpenBrowser(string) (dashboard.BrowserConn, error) {
 	return nil, errors.New("unused")
 }
@@ -756,6 +758,7 @@ func (b *integrationPasteBackend) PasteImage(sandboxID string, data []byte) (das
 	if !ok {
 		return dashboard.PastedImage{}, errors.New("not a supported image")
 	}
+	data = sandbox.StripPasteImageMetadata(data)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	p, err := b.orch.PasteImage(ctx, sandboxID, ext, data)
@@ -811,6 +814,30 @@ func solidPNG(t *testing.T, w, h int, r, g, b uint8) []byte {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+func pngWithTextChunk(t *testing.T, raw []byte, keyword, text string) []byte {
+	t.Helper()
+	// Insert a valid tEXt chunk immediately before the 12-byte IEND chunk.
+	const iendLen = 12
+	if len(raw) < 8+iendLen {
+		t.Fatalf("short PNG (%d bytes)", len(raw))
+	}
+	payload := append(append([]byte(keyword), 0), []byte(text)...)
+	chunk := make([]byte, 0, 12+len(payload))
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(payload)))
+	chunk = append(chunk, lenBuf[:]...)
+	chunk = append(chunk, []byte("tEXt")...)
+	chunk = append(chunk, payload...)
+	var crcBuf [4]byte
+	binary.BigEndian.PutUint32(crcBuf[:], crc32.ChecksumIEEE(chunk[4:]))
+	chunk = append(chunk, crcBuf[:]...)
+	out := make([]byte, 0, len(raw)+len(chunk))
+	out = append(out, raw[:len(raw)-iendLen]...)
+	out = append(out, chunk...)
+	out = append(out, raw[len(raw)-iendLen:]...)
+	return out
 }
 
 // Live OpenRouter DeepSeek V4.1 experiment verifying that images pasted from
@@ -942,8 +969,9 @@ PY`
 	}
 
 	hostDir := t.TempDir()
-	// 1. Raw clipboard PNG (Cmd+V).
-	png1 := solidPNG(t, 64, 48, 18, 164, 217)
+	// 1. Raw clipboard PNG with embedded GPS/author tEXt metadata (Cmd+V):
+	//    metadata must be stripped before writing into the workstation.
+	png1 := pngWithTextChunk(t, solidPNG(t, 64, 48, 18, 164, 217), "Comment", "GPS:37.7749,-122.4194;Author:alice-macbook")
 	tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, png1))))
 	tt.Key(ui.Super, ui.KeyV)
 
@@ -967,11 +995,25 @@ PY`
 	)))
 	tt.Key(ui.Super, ui.KeyV)
 
-	// 3. Dropped non-image host file (must be ignored with zero leak) followed by dropped screenshot.
+	// 3. Finder-copied and dropped non-image host file (both must be ignored with zero leak)
+	//    followed by dropped screenshot.
 	nonImg := filepath.Join(hostDir, "host-secret.txt")
 	if err := os.WriteFile(nonImg, []byte("TOP-SECRET-HOST"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	nonImgFiles, err := transfer.FileData(nonImg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonImgURI, _ := nonImgFiles.Items()[0].Read(transfer.FileList)
+	tt.SetClipboardData(transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.FileList, nonImgURI),
+		transfer.Bytes(transfer.URIList, nonImgURI),
+		transfer.Bytes(transfer.Text, []byte(filepath.Base(nonImg))),
+	)))
+	tt.Key(ui.Super, ui.KeyV)
+	pump()
+
 	png3 := solidPNG(t, 52, 40, 46, 194, 126)
 	shot3 := filepath.Join(hostDir, "Dropped Screenshot 2026-12-18\u202fPM.png")
 	if err := os.WriteFile(shot3, png3, 0o600); err != nil {
@@ -1004,11 +1046,16 @@ PY`
 		seen[p] = true
 	}
 
+	// Verify the PNG tEXt metadata chunk on image 1 was stripped before staging.
+	if out, _ := inSandbox(cfg.ID, "grep -a -c 'alice-macbook\\|37.7749' "+paths[0]); trimmed(out) != "0" {
+		t.Errorf("pasted PNG %s retained stripped metadata (grep count = %q)", paths[0], trimmed(out))
+	}
+
 	rawReceived := e.read("/workspace/session-received.bin")
 	if !strings.Contains(rawReceived, "\x1b[200~") || !strings.Contains(rawReceived, "\x1b[201~") {
 		t.Errorf("session PTY input lacked bracketed paste markers: %q", rawReceived)
 	}
-	for _, forbidden := range []string{hostDir, "Screenshot 2026-12-18", "Dropped Screenshot", "host-secret.txt", "TOP-SECRET-HOST"} {
+	for _, forbidden := range []string{hostDir, "Screenshot 2026-12-18", "Dropped Screenshot", "host-secret.txt", "TOP-SECRET-HOST", "GPS:37.7749", "alice-macbook"} {
 		if strings.Contains(rawReceived, forbidden) {
 			t.Errorf("session PTY input leaked host text %q: %q", forbidden, rawReceived)
 		}

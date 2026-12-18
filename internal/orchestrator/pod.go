@@ -1290,15 +1290,19 @@ func (o *Orchestrator) followGatekeeper(ctx context.Context, p *pod, gatekeeperI
 			p.mu.Unlock()
 			close(said)
 			if carrier != nil {
+				exitAddr := ""
+				if r.Gate.Open {
+					exitAddr = r.Gate.ExitAddress
+				}
 				j := sandbox.CarrierJudgement{
-					Open:                  r.Gate.Open,
-					LeaseFor:              r.Gate.LeaseFor,
-					Held:                  r.Gate.Held,
-					HoldFor:               r.Gate.HoldFor,
-					Interface:             r.Gate.Interface,
-					InterfaceChange:       r.Gate.InterfaceChange,
+					Open:            r.Gate.Open,
+					LeaseFor:        r.Gate.LeaseFor,
+					Held:            r.Gate.Held,
+					HoldFor:         r.Gate.HoldFor,
+					Interface:       r.Gate.Interface,
+					InterfaceChange: r.Gate.InterfaceChange,
 					Locks:           r.Gate.Locks,
-					ExitAddress:     r.Gate.ExitAddress,
+					ExitAddress:     exitAddr,
 				}
 				if o.suspended.Load() {
 					j = sandbox.CarrierJudgement{Open: false, Held: false, Locks: r.Gate.Locks}

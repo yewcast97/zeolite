@@ -68,20 +68,20 @@ const (
 	sidebarSharedFolders = "Shared Folders"
 )
 
-// cardKey identifies a sandbox's sidebar row and remounts it only when
-// its display name changes, keeping pointer hover and keyboard focus
-// intact across telemetry updates.
-type cardKey struct {
-	id, name string
+func (d *Dashboard) cardIDs() []string {
+	cards := d.cards()
+	ids := make([]string, len(cards))
+	for i, one := range cards {
+		ids[i] = one.id
+	}
+	return ids
 }
 
-func (d *Dashboard) cardKeys() []cardKey {
-	cards := d.cards()
-	keys := make([]cardKey, len(cards))
-	for i, one := range cards {
-		keys[i] = cardKey{id: one.id, name: one.name}
+func (d *Dashboard) cardName(id string) string {
+	if cfg := d.config(id); cfg != nil {
+		return cfg.Name
 	}
-	return keys
+	return ""
 }
 
 func (d *Dashboard) cardStatus(id string) sandbox.Status {
@@ -117,15 +117,15 @@ func (d *Dashboard) sidebarView() {
 		t := windowTheme
 		ui.Box().Style(
 			s.Width(s.Fill), s.NoShrink(true),
-			s.Height(func() float32 { return max(bar.Get().Bottom, headerHeight-t.Space(4)) }),
+			s.Height(func() float32 { return max(bar.Get().Bottom, HeaderHeight-t.Space(4)) }),
 		).DragWindow()
 		ui.Sidebar(d.selected, func() {
 			ui.Show(func() bool { d.rev.Get(); return len(d.configs) > 0 }, func() {
 				ui.SidebarSection(sidebarSandboxes, nil, func() {
 					ui.For(
-						func() []cardKey { d.rev.Get(); return d.cardKeys() },
-						func(k cardKey) string { return k.id },
-						func(k cardKey) { d.cardView(k) },
+						func() []string { d.rev.Get(); return d.cardIDs() },
+						func(id string) string { return id },
+						func(id string) { d.cardView(id) },
 					)
 				})
 			})
@@ -157,19 +157,19 @@ func (d *Dashboard) sidebarView() {
 // name, then the Attention mark while it needs its user, and the glyph
 // of its state. The rest it says to whoever rests the pointer on it, in
 // the app's own words.
-func (d *Dashboard) cardView(k cardKey) {
+func (d *Dashboard) cardView(id string) {
 	t := windowTheme
-	item := ui.SidebarItem(k.id, nil, k.name).Key(k.id).
+	item := ui.SidebarItem(id, nil, func() string { d.rev.Get(); return d.cardName(id) }).Key(id).
 		Style(s.Padding(t.Space(1), t.Space(2)), s.MinHeight(cardGlyph+t.Space(2)))
 	item.Children(func() {
-		ui.Show(func() bool { d.rev.Get(); return d.cardNeeds(k.id) }, func() {
+		ui.Show(func() bool { d.rev.Get(); return d.cardNeeds(id) }, func() {
 			attentionMark()
 		})
-		ui.DynamicOn(func() sandbox.Status { d.rev.Get(); return d.cardStatus(k.id) }, func(st sandbox.Status) {
+		ui.DynamicOn(func() sandbox.Status { d.rev.Get(); return d.cardStatus(id) }, func(st sandbox.Status) {
 			stateGlyph(st)
 		})
 	})
-	factsTip(item, func() []fact { d.rev.Get(); return d.cardFacts(k.id) })
+	factsTip(item, func() []fact { d.rev.Get(); return d.cardFacts(id) })
 }
 
 // folderRow is a Shared Folder's row of the sidebar, which leads with

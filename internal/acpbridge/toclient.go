@@ -219,7 +219,7 @@ func (b *bridge) sessionUpdate(p object) (object, bool) {
 	ok := true
 	switch kind {
 	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk":
-		update["content"], ok = contentBlock(in["content"], b.folder.uriToClient)
+		update["content"], ok = contentBlock(in["content"], b.folder.uriToClient, nil)
 		keepText(update, in, "messageId")
 	case "tool_call":
 		ok = b.toolCall(update, in) && needText(update, in, "title")
@@ -333,7 +333,7 @@ func (b *bridge) toolCallContent(v any) (object, bool) {
 	in, _ := v.(object)
 	switch kind, _ := text(in, "type"); kind {
 	case "content":
-		block, ok := contentBlock(in["content"], b.folder.uriToClient)
+		block, ok := contentBlock(in["content"], b.folder.uriToClient, nil)
 		return object{"type": kind, "content": block}, ok
 	case "diff":
 		at, _ := text(in, "path")

@@ -688,10 +688,11 @@ func (b *backend) RemoveSharedFolder(name string) error {
 
 // ShowSharedFolder shows a Shared Folder in the Finder, in the folder
 // that holds it.
-func (b *backend) ShowSharedFolder(name string) {
-	if sandbox.ValidSharedFolderName(name) {
-		mygo.Shell.ShowItemInFolder(b.folders.Path(name))
+func (b *backend) ShowSharedFolder(name string) error {
+	if !sandbox.ValidSharedFolderName(name) {
+		return fmt.Errorf("invalid Shared Folder name %q", name)
 	}
+	return mygo.Shell.RevealItem(b.folders.Path(name))
 }
 
 func (b *backend) Stop(sandboxID string) error {
@@ -800,6 +801,7 @@ func (b *backend) PasteImage(sandboxID string, data []byte) (dashboard.PastedIma
 	if !ok {
 		return dashboard.PastedImage{}, errors.New("clipboard data is not a supported image")
 	}
+	data = sandbox.StripPasteImageMetadata(data)
 	orch, err := b.orchestrator()
 	if err != nil {
 		return dashboard.PastedImage{}, err

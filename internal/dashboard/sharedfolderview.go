@@ -66,7 +66,7 @@ type sharedFolderView struct {
 	// deleted is open, and deleting whether it is being deleted.
 	confirmDelete *ui.Signal[bool]
 	deleting      bool
-	// problem is why the folder was not deleted.
+	// problem is why the folder was not deleted or shown in the Finder.
 	problem string
 }
 
@@ -135,6 +135,22 @@ func (v *sharedFolderView) delete() {
 	}()
 }
 
+// show reveals the Shared Folder in the Finder and reports any failure.
+func (v *sharedFolderView) show() {
+	d := v.d
+	v.problem = ""
+	d.touch()
+	go func() {
+		err := d.backend.ShowSharedFolder(v.name)
+		if err == nil {
+			return
+		}
+		d.update(func() {
+			v.problem = "The Shared Folder could not be shown in Finder: " + err.Error()
+		})
+	}()
+}
+
 func (v *sharedFolderView) view() {
 	c := ui.Current()
 	t := windowTheme
@@ -150,7 +166,7 @@ func (v *sharedFolderView) view() {
 	ui.Column().Key(sharedFolderKey(v.name)).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		// The header is the window's title bar here: it drags the window.
 		ui.Row().Style(
-			s.Height(headerHeight), s.NoShrink(true),
+			s.Height(HeaderHeight), s.NoShrink(true),
 			s.Gap(t.Space(2.5)), s.Padding(0, t.Space(3), 0, t.Space(4)),
 			s.Align(s.Center), s.Font(chromeFont), s.Background(panelTheme.Background),
 		).DragWindow().Children(func() {
@@ -175,7 +191,7 @@ func (v *sharedFolderView) view() {
 				})
 				glyphButton("show-in-finder", glyphReveal, "Show in Finder").
 					Disabled(func() bool { return !onDisk() }).
-					OnClick(func() { go d.backend.ShowSharedFolder(v.name) })
+					OnClick(v.show)
 				info("this Shared Folder", func() string {
 					about := "Each sandbox using this Shared Folder mounts it at " + sandbox.SharedFolderPath + " and reads and writes all of it. Treat files written by agents as downloads."
 					if !onDisk() {

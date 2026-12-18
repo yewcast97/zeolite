@@ -211,7 +211,7 @@ func (v *sandboxView) view() {
 		// what can be done with it, each a glyph: its state is its Card's
 		// to show.
 		ui.Row().Style(
-			s.Height(headerHeight), s.NoShrink(true), s.Gap(t.Space(1)),
+			s.Height(HeaderHeight), s.NoShrink(true), s.Gap(t.Space(1)),
 			s.Padding(0, t.Space(3), 0, t.Space(4)), s.Align(s.Center),
 			s.Font(chromeFont), s.Background(panelTheme.Background),
 		).DragWindow().Children(func() {
@@ -318,6 +318,7 @@ func dimmableToggle(key string, g glyph, label string, tip, why func() string, o
 	active := false
 	attrs := []s.Attr{
 		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
+		s.HitSlop(t.Space(0.5)),
 		s.Radius(t.Radius),
 		s.Hover(s.Background(s.Palette.SurfaceHover)),
 		s.Pressed(s.Background(s.Palette.SurfacePressed)),

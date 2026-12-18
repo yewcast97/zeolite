@@ -179,6 +179,7 @@ func windowOptions(content mygo.Content) mygo.WindowOptions {
 		MinHeight:       dashboard.MinWindowHeight,
 		StateKey:        "dashboard",
 		TitleBarStyle:   mygo.TitleBarHiddenInset,
+		TitleBarHeight:  dashboard.HeaderHeight,
 		BackgroundColor: palette.Background,
 		Content:         content,
 	}
@@ -196,6 +197,7 @@ func viewportWindowOptions(title string, content mygo.Content) mygo.WindowOption
 		MinHeight:       dashboard.MinViewportHeight,
 		StateKey:        "browser",
 		TitleBarStyle:   mygo.TitleBarHiddenInset,
+		TitleBarHeight:  dashboard.HeaderHeight,
 		BackgroundColor: palette.Background,
 		Content:         content,
 	}
@@ -212,46 +214,17 @@ func menu() []*mygo.MenuItem {
 	}
 }
 
-// windowCloser answers a close of the app's one window. The sandboxes run
+// closeWindow answers a close of the app's one window. The sandboxes run
 // through the app's process: their heartbeats, their Packets, their
 // Carriers and their Links. So a close that is not a quit's hides the
 // window and keeps the app, whose Dock icon brings the window back; a
 // quit closes it, and stops every sandbox.
-type windowCloser struct {
-	// quitting is whether a quit is under way: it closes every window,
-	// and asks each as a click on its close button does.
-	quitting bool
-	// hide puts the window out of sight.
-	hide func()
-}
-
-// closing is asked when the window is about to close: it refuses, and
-// hides the window, unless the app is quitting.
-func (k *windowCloser) closing(e *mygo.CloseEvent) {
-	if k.quitting {
+func closeWindow(e *mygo.CloseEvent, hide func()) {
+	if e.Quitting {
 		return
 	}
 	e.PreventDefault()
-	k.hide()
-}
-
-// minimumSizer makes a window no smaller than a size: the least it may be
-// from then on, and its size now where that is less. The system keeps a
-// window from being made smaller than its least, and leaves one that is
-// smaller already as it is.
-type minimumSizer interface {
-	SetMinimumSize(width, height int)
-	Size() (width, height int)
-	SetSize(width, height int)
-}
-
-// keepNoSmaller makes a window no smaller than a width and a height,
-// which the dashboard says its page needs.
-func keepNoSmaller(win minimumSizer, width, height int) {
-	win.SetMinimumSize(width, height)
-	if w, h := win.Size(); w < width || h < height {
-		win.SetSize(max(w, width), max(h, height))
-	}
+	hide()
 }
 
 func main() {
@@ -311,7 +284,7 @@ func main() {
 	}
 	board = dashboard.New(b, configs, onMain, func(width, height int) {
 		if w := win.Load(); w != nil {
-			keepNoSmaller(w, width, height)
+			w.SetMinimumSize(width, height)
 		}
 	})
 	board.ShowOpening()
@@ -326,10 +299,7 @@ func main() {
 		win.Store(w)
 		// Closing the window hides it, and the sandboxes run on: only a
 		// quit closes it. The Dock icon shows it again.
-		closer := &windowCloser{hide: w.Hide}
-		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { closer.quitting = true })
-		mygo.App.OnQuitCanceled(func() { closer.quitting = false })
-		w.OnClose(closer.closing)
+		w.OnClose(func(e *mygo.CloseEvent) { closeWindow(e, w.Hide) })
 		board.SetViewportOpener(func(title string, view func(), onClosed func()) dashboard.ViewportWindow {
 			vw := mygo.NewWindow(viewportWindowOptions(title, ui.View(view)))
 			vw.OnClosed(onClosed)

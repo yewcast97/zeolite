@@ -31,9 +31,9 @@ const chromeFont = "monospace"
 
 // The measures of the window's frame.
 const (
-	// headerHeight is the height of the Header, the bar at the top of a
+	// HeaderHeight is the height of the Header, the bar at the top of a
 	// page, under which the window's own title bar hides.
-	headerHeight = 48
+	HeaderHeight = 48
 	// sidebarWidth is how wide the sidebar is until its user drags its
 	// edge, where the window is wide enough for that, and sidebarShare the
 	// largest part of the window's width it takes: a fifth.
@@ -179,6 +179,9 @@ var panelTheme = func() *ui.Theme {
 	t.AccentPressed = s.Hex(palette.RaisedPressed)
 	t.AccentText = s.Hex(palette.Text)
 	t.InactiveAccent = s.Hex(palette.Raised)
+	// Every row in the sidebar waits the full tooltip delay before showing
+	// its facts, so moving across Cards does not flash tooltips instantly.
+	t.TooltipWarm = -1
 	return &t
 }()
 

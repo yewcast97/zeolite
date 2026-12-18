@@ -1,5 +1,9 @@
 package acpbridge
 
+import (
+	"zeolite/internal/sandbox"
+)
+
 // What either side sends the other in the same shape.
 
 // implementation rebuilds what either side says it is: its name and its
@@ -15,8 +19,10 @@ func implementation(o object, name string) (object, bool) {
 // the other: text, a picture, sound, the name of a resource, or a
 // resource itself. uri says how a URI in it crosses, and whether it
 // does: a block that is nothing without its URI does not cross without
-// it, and a picture crosses without.
-func contentBlock(v any, uri func(string) (string, bool)) (object, bool) {
+// it, and a picture crosses without. label, when non-nil (client to
+// agent), also sanitizes path-shaped name/title fields on resource_link
+// and strips embedded image metadata from complete PNG/JPEG/WebP blocks.
+func contentBlock(v any, uri func(string) (string, bool), label func(string) string) (object, bool) {
 	in, _ := v.(object)
 	kind, _ := text(in, "type")
 	out := object{"type": kind}
@@ -49,7 +55,15 @@ func contentBlock(v any, uri func(string) (string, bool)) (object, bool) {
 		if mapped, ok := crossed(in); ok {
 			out["uri"] = mapped
 		}
-		return out, needText(out, in, "data", "mimeType")
+		if !needText(out, in, "data", "mimeType") {
+			return out, false
+		}
+		if label != nil {
+			if dataStr, ok := out["data"].(string); ok {
+				out["data"] = sandbox.StripBase64PasteImageMetadata(dataStr)
+			}
+		}
+		return out, true
 	case "audio":
 		return out, needText(out, in, "data", "mimeType")
 	case "resource_link":
@@ -57,7 +71,18 @@ func contentBlock(v any, uri func(string) (string, bool)) (object, bool) {
 		out["uri"] = mapped
 		keepText(out, in, "title", "description", "mimeType")
 		keepWhole(out, in, "size")
-		return out, ok && needText(out, in, "name")
+		if !ok || !needText(out, in, "name") {
+			return out, false
+		}
+		if label != nil {
+			if name, ok := out["name"].(string); ok {
+				out["name"] = label(name)
+			}
+			if title, ok := out["title"].(string); ok {
+				out["title"] = label(title)
+			}
+		}
+		return out, true
 	case "resource":
 		resource, _ := member(in, "resource")
 		rebuilt := object{}

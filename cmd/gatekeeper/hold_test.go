@@ -520,3 +520,50 @@ func TestGateTelemetryReportsHoldFor(t *testing.T) {
 		t.Fatalf("after HostCondition lock: %+v", tel)
 	}
 }
+
+// When two staggered probe URLs form a Hold quorum and the earlier URL's
+// answer later turns out to be this Mac's physical exit address, revoking
+// that vote drops the remaining uncontradicted votes below quorum and ends
+// the Hold immediately even though start < heldFrom.
+func TestHoldEndsWhenEarlierStaggeredQuorumVoteTurnsOutPhysical(t *testing.T) {
+	kernel := &fakeLease{}
+	now := time.Unix(1000, 0)
+	g := newGate(kernel, func(error) {})
+	g.now = func() time.Time { return now }
+	g.hold, g.answerDue, g.quorum = true, 666*time.Millisecond, 2
+	g.butPhysical = map[string]bool{"utun9": true}
+	hb := func(physical ...string) sandbox.Heartbeat {
+		return sandbox.Heartbeat{
+			HostConditionsMet:     true,
+			Interface:             "utun9",
+			InterfaceChange:       1,
+			PhysicalExitAddresses: physical,
+			PhysicalExitKnown:     true,
+		}
+	}
+	g.heartbeat(hb())
+
+	t0 := now
+	g.answered(t0, 1, probeAnswer{url: "https://one.example.com/ip", exit: "198.51.101.9", matches: true})
+	now = t0.Add(700 * time.Millisecond)
+	g.answered(now, 1, probeAnswer{url: "https://two.example.com/ip", exit: "192.0.3.44", matches: true})
+	if tel := g.telemetry(); !tel.Open || !kernel.holding {
+		t.Fatalf("after staggered quorum: telemetry %+v, holding %v", tel, kernel.holding)
+	}
+
+	// Lease lapses into Hold at t = 6s.
+	now = t0.Add(6 * time.Second)
+	g.heartbeat(hb())
+	g.lapse()
+	beforeLocks := g.telemetry().Locks
+	if tel := g.telemetry(); tel.Open || !tel.Held || !kernel.holding {
+		t.Fatalf("expected Hold before physical update: telemetry %+v, holding %v", tel, kernel.holding)
+	}
+
+	// Host Watchdog reports that url1's exit address is this Mac's physical exit address.
+	g.heartbeat(hb("198.51.101.9"))
+	tel := g.telemetry()
+	if tel.Open || tel.Held || kernel.holding || tel.Locks != beforeLocks+1 {
+		t.Fatalf("after earlier staggered quorum vote turned out physical: telemetry %+v, holding %v, beforeLocks=%d", tel, kernel.holding, beforeLocks)
+	}
+}

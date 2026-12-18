@@ -264,6 +264,84 @@ func TestTerminalImagePasteAndDrop(t *testing.T) {
 	if strings.Contains(reply, b64([]byte("/Users/"))) {
 		t.Errorf("mode 5522 reply leaked host path: %q", reply)
 	}
+
+	// 7. In mode 5522, pasting a non-image Finder file sends nothing to the PTY
+	//    (never leaking file:///Users/... via text/uri-list).
+	nonImgFiles, err := transfer.FileData("/Users/alice/Desktop/secret.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonImgURI, _ := nonImgFiles.Items()[0].Read(transfer.FileList)
+	before, _ = conn.state()
+	h.tt.SetClipboardData(transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.FileList, nonImgURI),
+		transfer.Bytes(transfer.URIList, nonImgURI),
+		transfer.Bytes(transfer.Text, []byte("secret.pdf")),
+	)))
+	h.tt.Key(ui.Super, ui.KeyV)
+	h.tt.Frame()
+	h.tt.Frame()
+	if sent, _ := conn.state(); strings.TrimPrefix(sent, before) != "" {
+		t.Errorf("mode 5522 non-image Finder paste sent %q, want nothing", strings.TrimPrefix(sent, before))
+	}
+
+	// 8. In mode 5522, pasting a mixed Finder file list (image + non-image)
+	//    stages only the image file and leaks zero host paths.
+	mixedFiles, err := transfer.FileData(shotPath, "/Users/alice/Desktop/secret.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ = conn.state()
+	h.tt.SetClipboardData(mixedFiles)
+	h.tt.Key(ui.Super, ui.KeyV)
+	h.settle("mode 5522 mixed Finder paste offer", func() bool {
+		now, _ := conn.state()
+		event = strings.TrimPrefix(now, before)
+		return strings.Contains(event, ":pw=") && strings.Contains(event, "status=DONE")
+	})
+	_, afterPW, ok = strings.Cut(event, ":pw=")
+	if !ok {
+		t.Fatalf("missing paste event password for mixed Finder paste in %q", event)
+	}
+	pw, _, _ = strings.Cut(afterPW, "\x1b")
+	before, _ = conn.state()
+	conn.shell.Write([]byte("\x1b]5522;type=read:pw=" + pw + ":name=" + b64([]byte("Paste event")) + ";" + b64([]byte("text/uri-list text/plain")) + "\x1b\\mixed5522$ "))
+	h.settle("mode 5522 mixed read prompt", func() bool { return strings.Contains(screen.Text(), "mixed5522$") })
+	h.settle("mode 5522 mixed reply with workstation path", func() bool {
+		now, _ := conn.state()
+		reply = strings.TrimPrefix(now, before)
+		return strings.Contains(reply, b64([]byte(sandbox.PasteDir+"/image-6.png")))
+	})
+	if strings.Contains(reply, b64([]byte("/Users/"))) || strings.Contains(reply, b64([]byte("secret.pdf"))) {
+		t.Errorf("mode 5522 mixed paste leaked host path or non-image file: %q", reply)
+	}
+
+	// 9. In mode 5522, pasting plain text alongside text/html, text/uri-list,
+	//    and preview PNG offers ONLY text/plain, stripping every sidecar flavor.
+	before, _ = conn.state()
+	h.tt.SetClipboardData(transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.Text, []byte("hello world")),
+		transfer.Bytes(transfer.Format("text/html"), []byte(`<a href="file:///Users/alice/secret.html">hello</a>`)),
+		transfer.Bytes(transfer.URIList, nonImgURI),
+		transfer.Bytes(transfer.PNG, validPNG),
+	)))
+	h.tt.Key(ui.Super, ui.KeyV)
+	h.settle("mode 5522 rich-text paste offer", func() bool {
+		now, _ := conn.state()
+		event = strings.TrimPrefix(now, before)
+		return strings.Contains(event, ":pw=") && strings.Contains(event, "status=DONE")
+	})
+	_, afterPW, ok = strings.Cut(event, ":pw=")
+	if !ok {
+		t.Fatalf("missing paste event password for rich text in %q", event)
+	}
+	pw, _, _ = strings.Cut(afterPW, "\x1b")
+	start = strings.Index(event, "Lg==:pw="+pw+";") + len("Lg==:pw="+pw+";")
+	end = strings.Index(event[start:], "\x1b") + start
+	listing, _ = base64.StdEncoding.DecodeString(event[start:end])
+	if got := strings.TrimSpace(string(listing)); got != "text/plain" {
+		t.Errorf("mode 5522 rich-text paste offered %q, want only %q", got, "text/plain")
+	}
 }
 
 func TestTerminalAttentionRequestsShareAPendingUpdate(t *testing.T) {

@@ -76,6 +76,7 @@ func glyphButtonIn[L, T ui.StringValue](key string, g glyph, label L, tip T, col
 	t := windowTheme
 	return ui.ButtonBase().Key(key).Style(
 		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
+		s.HitSlop(t.Space(0.5)),
 		s.Radius(t.Radius),
 		s.Hover(s.Background(s.Palette.SurfaceHover)),
 		s.Pressed(s.Background(s.Palette.SurfacePressed)),
@@ -96,9 +97,26 @@ func dimmable[L ui.StringValue](key string, g glyph, label L, tip, why func() st
 // info is the glyph that holds what would crowd the page: it shows the
 // explanation to whoever rests the pointer on it, or comes to it with
 // the keyboard.
-func info[T ui.StringValue](about string, explanation T) ui.Element {
+func info[A, T ui.StringValue](about A, explanation T) ui.Element {
 	t := windowTheme
-	return ui.Box().Style(s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true)).
-		Focusable().Label("About " + about).Tooltip(explanation).
+	el := ui.Box().Style(
+		s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true),
+		s.HitSlop(t.Space(0.5)),
+	).Focusable().Tooltip(explanation).
 		Draw(glyphInfo.paint(t.TextMuted, glyphCell))
+	switch a := any(about).(type) {
+	case string:
+		el.Label("About " + a)
+	case func() string:
+		el.Label(func() string { return "About " + a() })
+	case *ui.Signal[string]:
+		el.Label(func() string { return "About " + a.Get() })
+	case *ui.Memo[string]:
+		el.Label(func() string { return "About " + a.Get() })
+	case *ui.Async[string]:
+		el.Label(func() string { return "About " + a.Get() })
+	default:
+		el.Label(about)
+	}
+	return el
 }

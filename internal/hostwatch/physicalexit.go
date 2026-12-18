@@ -38,9 +38,10 @@ const (
 )
 
 // physicalInterface is one of this Mac's physical Interfaces as it was
-// when looked at: up, with an IPv4 address, a hardware address and a
-// default route through a router. What it answered belongs to it as it
-// was: when anything here changes, it is another.
+// when looked at: up, with an IPv4 address, a hardware address (or a
+// routed point-to-point physical upstream such as PPPoE ppp* or cellular
+// pdp_ip*) and a default route through a router. What it answered belongs
+// to it as it was: when anything here changes, it is another.
 type physicalInterface struct {
 	Name  string
 	Index int
@@ -62,16 +63,43 @@ type seenInterface struct {
 	Addrs []netip.Addr
 }
 
+// isPointToPointPhysical reports whether name is a macOS point-to-point
+// physical upstream interface without a link-layer hardware address:
+// native PPPoE (ppp<digits>) or cellular/WWAN (pdp_ip<digits>). Virtual
+// tunnels (utun*, ipsec*, gif*, stf*) return false.
+func isPointToPointPhysical(name string) bool {
+	var rest string
+	switch {
+	case strings.HasPrefix(name, "ppp"):
+		rest = strings.TrimPrefix(name, "ppp")
+	case strings.HasPrefix(name, "pdp_ip"):
+		rest = strings.TrimPrefix(name, "pdp_ip")
+	default:
+		return false
+	}
+	if rest == "" {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // physicalOf picks this Mac's physical Interfaces: those that are up with
-// an IPv4 address, have a hardware address, and have a default route
+// an IPv4 address, have a hardware address (or are routed point-to-point
+// physical upstreams such as ppp* or pdp_ip*), and have a default route
 // through a router, by the routers of the routing table. A tunnel has no
-// hardware address; loopback has neither; a host-only bridge has no
-// router. An interface with no such route has no exit of its own to read.
+// hardware address and is not one of those; loopback has neither; a
+// host-only bridge has no router. An interface with no such route has no
+// exit of its own to read.
 func physicalOf(seen []seenInterface, routers map[int]netip.Addr) []physicalInterface {
 	var physical []physicalInterface
 	for _, s := range seen {
 		router, routed := routers[s.Index]
-		if !s.Up || !s.Hardware || len(s.Addrs) == 0 || !routed {
+		if !s.Up || !(s.Hardware || s.PointToPoint && isPointToPointPhysical(s.Name)) || len(s.Addrs) == 0 || !routed {
 			continue
 		}
 		addrs := make([]string, len(s.Addrs))
@@ -216,7 +244,7 @@ func (o *physicalExits) addresses(beside string, gate sandbox.GateConfig) (addrs
 	case err != nil:
 		unreadable = "this Mac's physical Interfaces could not be read: " + err.Error()
 	case len(physical) == 0:
-		unreadable = "this Mac has no physical Interface: none that is up with an IPv4 address, a hardware address and a default route through a router"
+		unreadable = "this Mac has no physical Interface: none that is up with an IPv4 address, a hardware address (or ppp*/pdp_ip* upstream) and a default route through a router"
 	case beside != "" && slices.ContainsFunc(physical, func(ifc physicalInterface) bool { return ifc.Name == beside }):
 		unreadable = beside + " is one of this Mac's physical Interfaces: any exit address but a physical one requires a Virtual Interface"
 	}

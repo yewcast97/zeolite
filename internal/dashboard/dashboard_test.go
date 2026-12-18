@@ -41,6 +41,7 @@ type fakeBackend struct {
 	removed      []string
 	shown        []string
 	removeErr    error
+	showErr      error
 	saveErr      error
 	foldersErr   error
 	// did is what was asked of the backend that changes something, in
@@ -214,10 +215,11 @@ func (b *fakeBackend) RemoveSharedFolder(name string) error {
 	return nil
 }
 
-func (b *fakeBackend) ShowSharedFolder(name string) {
+func (b *fakeBackend) ShowSharedFolder(name string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.shown = append(b.shown, name)
+	return b.showErr
 }
 
 // wasShown and wasRemoved are the Shared Folders shown in the Finder
@@ -1906,7 +1908,7 @@ func TestMCPCallsAreListed(t *testing.T) {
 	// The control comes with the first call, in the Header, and what is
 	// shown stays: the Pane, until the control is clicked.
 	at, ok := h.tt.Find(mcpCallsLabel)
-	if !ok || at.Y+at.H > headerHeight || !h.tt.HasText("Terminal") || h.tt.HasText(`tools/call {"name":"navigate"}`) {
+	if !ok || at.Y+at.H > HeaderHeight || !h.tt.HasText("Terminal") || h.tt.HasText(`tools/call {"name":"navigate"}`) {
 		t.Fatalf("after the first MCP call the control is at %+v and the window shows %q", at, h.tt.Texts())
 	}
 	h.click(mcpCallsLabel)
@@ -2012,17 +2014,17 @@ func TestARunningSandboxShowsItsTerminal(t *testing.T) {
 		if !ok {
 			t.Fatalf("a running sandbox shows %q", h.tt.Texts())
 		}
-		if strip.Y < headerHeight || strip.Y > headerHeight+40 {
-			t.Errorf("Pane 1 of %s starts at %v, not right under a Header of %v", name, strip.Y, float32(headerHeight))
+		if strip.Y < HeaderHeight || strip.Y > HeaderHeight+40 {
+			t.Errorf("Pane 1 of %s starts at %v, not right under a Header of %v", name, strip.Y, float32(HeaderHeight))
 		}
 		cards, ok1 := h.tt.Find(sidebarSandboxes)
 		pane, ok2 := h.tt.Find("Pane 1 of " + name)
-		if !ok1 || !ok2 || cards.X >= pane.X || pane.X > h.d.sidebarWidth.Peek()+8 || pane.X+pane.W < 1279 || pane.Y > headerHeight+2 || pane.Y+pane.H < 899 {
+		if !ok1 || !ok2 || cards.X >= pane.X || pane.X > h.d.sidebarWidth.Peek()+8 || pane.X+pane.W < 1279 || pane.Y > HeaderHeight+2 || pane.Y+pane.H < 899 {
 			t.Errorf("the sidebar is at %+v and Pane 1 of %s at %+v: %q", cards, name, pane, h.tt.Texts())
 		}
 		show, ok := h.tt.Find(showBrowserLabel)
 		stop, ok2 := h.tt.Find("Stop")
-		if !ok || !ok2 || show.Y+show.H > headerHeight+1 || show.X >= stop.X {
+		if !ok || !ok2 || show.Y+show.H > HeaderHeight+1 || show.X >= stop.X {
 			t.Fatalf("the Header browser control for %s is at %+v (Stop at %+v), want inside Header before Stop: %q", name, show, stop, h.tt.Texts())
 		}
 		if _, inPane := h.tt.Find("Show Web Test Browser in Pane 1"); inPane {
@@ -2055,12 +2057,12 @@ func TestHeaderMakesRoomForTheWindowsControls(t *testing.T) {
 	// The Header is at the top, as high as it says, and the page starts
 	// under it.
 	for _, control := range []string{"Stop", "Setup", "Clone", "Destroy"} {
-		if at, ok := h.tt.Find(control); !ok || at.Y < 0 || at.Y+at.H > headerHeight {
-			t.Errorf("%s is at %+v, not in a Header of %v", control, at, float32(headerHeight))
+		if at, ok := h.tt.Find(control); !ok || at.Y < 0 || at.Y+at.H > HeaderHeight {
+			t.Errorf("%s is at %+v, not in a Header of %v", control, at, float32(HeaderHeight))
 		}
 	}
-	if pane, ok := h.tt.Find("Pane 1 of Research"); !ok || pane.Y < headerHeight {
-		t.Errorf("the Sandbox Terminal is at %+v, over a Header of %v", pane, float32(headerHeight))
+	if pane, ok := h.tt.Find("Pane 1 of Research"); !ok || pane.Y < HeaderHeight {
+		t.Errorf("the Sandbox Terminal is at %+v, over a Header of %v", pane, float32(HeaderHeight))
 	}
 }
 
@@ -3556,7 +3558,7 @@ func TestPanes(t *testing.T) {
 	typed(0, "one")
 	// The Header has no control that adds a Pane: each Pane's strip has.
 	for _, label := range []string{beside(0), below(0)} {
-		if at, ok := h.tt.Find(label); !ok || at.Y < headerHeight || at.Y+at.H > headerHeight+stripHeight+2 {
+		if at, ok := h.tt.Find(label); !ok || at.Y < HeaderHeight || at.Y+at.H > HeaderHeight+stripHeight+2 {
 			t.Fatalf("%s is at %+v, not in the strip of Pane 1: %q", label, at, h.tt.Texts())
 		}
 	}
@@ -3842,7 +3844,7 @@ func TestAgentSessionsHaveGlyphsInTheHeader(t *testing.T) {
 	glyph := func(label string) ui.Rect {
 		t.Helper()
 		at, ok := h.tt.Find(label)
-		if !ok || at.Y < 0 || at.Y+at.H > headerHeight {
+		if !ok || at.Y < 0 || at.Y+at.H > HeaderHeight {
 			t.Fatalf("the glyph %q is at %+v, not in the Header: %q", label, at, h.tt.Texts())
 		}
 		return at
@@ -6081,5 +6083,90 @@ func TestConfigProblemAndSaveFailurePreventStrandedStart(t *testing.T) {
 	h.backend.mu.Unlock()
 	if starts != 0 {
 		t.Fatalf("Backend.Start ran %d times despite Save failing, want 0", starts)
+	}
+}
+
+// ShowSharedFolder failure surfaces in the Shared Folder page's error banner.
+func TestShowSharedFolderErrorShowsBanner(t *testing.T) {
+	cfg := gated("s1", "Research")
+	cfg.SharedFolder = "work"
+	h := newHarness(t, []sandbox.Config{cfg})
+	h.backend.mu.Lock()
+	h.backend.folders = []string{"work"}
+	h.backend.showErr = errors.New("Finder unavailable")
+	h.backend.mu.Unlock()
+	h.d.listSharedFolders()
+	h.settle("shared folder listed", func() bool { return slices.Contains(h.d.folders, "work") })
+
+	h.click("work")
+	h.click("Show in Finder")
+	h.settle("reveal error banner shown", func() bool {
+		return h.tt.HasText("The Shared Folder could not be shown in Finder: Finder unavailable")
+	})
+}
+
+// Right-clicking a Pane's terminal offers the same Pane management actions as
+// its strip, without inspecting terminal output.
+func TestTerminalContextMenuPaneActions(t *testing.T) {
+	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
+	h.runs("s1")
+	v := h.d.view("s1")
+
+	termBox, ok := h.tt.Find("Terminal")
+	if !ok {
+		t.Fatal("no Terminal box found")
+	}
+	center := ui.Point{X: termBox.X + termBox.W/2, Y: termBox.Y + termBox.H/2}
+
+	// Single Pane with no Agent Session: Add Pane Beside/Below enabled, no Hide,
+	// Close Pane disabled.
+	h.tt.RightClickAt(center)
+	items := h.tt.Menu()
+	if !slices.Contains(items, addPaneBesideLabel) || !slices.Contains(items, addPaneBelowLabel) || !slices.Contains(items, closePaneLabel) {
+		t.Fatalf("terminal context menu missing pane items: %v", items)
+	}
+	if slices.Contains(items, hideLabel) {
+		t.Fatalf("terminal context menu unexpectedly offered Hide for a plain shell: %v", items)
+	}
+	if err := h.tt.ChooseMenuItem(closePaneLabel); err == nil {
+		t.Fatal("Close Pane succeeded when only one Pane was open, want disabled")
+	}
+
+	// Add Pane Beside via context menu opens a second Pane.
+	if err := h.tt.ChooseMenuItem(addPaneBesideLabel); err != nil {
+		t.Fatalf("ChooseMenuItem(%q): %v", addPaneBesideLabel, err)
+	}
+	h.settle("second pane opened", func() bool { return len(v.panes) == 2 && v.panes[1].session != nil })
+
+	// Once an Agent Session runs in Pane 1, Hide appears and hides it.
+	firstID := v.panes[0].session.id
+	h.d.Apply(sandbox.Update{SandboxID: "s1", Workstation: &sandbox.WorkstationStatus{Sessions: []sandbox.SessionState{
+		{ID: firstID, Agent: "claude"},
+		{ID: v.panes[1].session.id},
+	}}})
+	h.tt.Frame()
+	p0Box := v.panes[0].box.Bounds()
+	h.tt.RightClickAt(ui.Point{X: p0Box.X + p0Box.W/2, Y: p0Box.Y + p0Box.H/2})
+	items = h.tt.Menu()
+	if !slices.Contains(items, hideLabel) {
+		t.Fatalf("terminal context menu missing Hide for a live Agent Session: %v", items)
+	}
+	if err := h.tt.ChooseMenuItem(hideLabel); err != nil {
+		t.Fatalf("ChooseMenuItem(%q): %v", hideLabel, err)
+	}
+	h.tt.Frame()
+	if v.paneOf(v.sessions[0]) != nil {
+		t.Fatal("Agent Session was not hidden by terminal context menu Hide")
+	}
+
+	// Close Pane from Pane 2's context menu closes it, leaving 1 Pane.
+	p1Box := v.panes[1].box.Bounds()
+	h.tt.RightClickAt(ui.Point{X: p1Box.X + p1Box.W/2, Y: p1Box.Y + p1Box.H/2})
+	if err := h.tt.ChooseMenuItem(closePaneLabel); err != nil {
+		t.Fatalf("ChooseMenuItem(%q): %v", closePaneLabel, err)
+	}
+	h.tt.Frame()
+	if len(v.panes) != 1 {
+		t.Fatalf("len(v.panes) = %d after context menu Close Pane, want 1", len(v.panes))
 	}
 }

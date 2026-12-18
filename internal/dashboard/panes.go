@@ -214,6 +214,26 @@ func (v *sandboxView) openShell(p *pane, from string) {
 			// workstation paths without exposing Mac paths.
 			opts.OnPaste = s.onPaste
 			opts.OnDrop = s.onDrop
+			opts.ContextMenu = func(m *ui.Menu) {
+				pane := v.paneOf(s)
+				if pane == nil {
+					return
+				}
+				m.Separator()
+				m.Item(addPaneBesideLabel).
+					Disabled(v.cannotDivide(pane, false) != "").
+					OnClick(func() { v.addPane(pane, false) })
+				m.Item(addPaneBelowLabel).
+					Disabled(v.cannotDivide(pane, true) != "").
+					OnClick(func() { v.addPane(pane, true) })
+				if s.agent != "" && !s.over {
+					m.Item(hideLabel).
+						OnClick(func() { v.hide(pane) })
+				}
+				m.Item(closePaneLabel).
+					Disabled(len(v.panes) <= 1).
+					OnClick(func() { v.closePane(pane) })
+			}
 			term, err := d.newTerminal(opts)
 			if err != nil {
 				conn.Close()

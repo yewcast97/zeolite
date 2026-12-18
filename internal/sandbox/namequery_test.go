@@ -16,7 +16,7 @@ func packQuery(t *testing.T, msg dnsmessage.Message) []byte {
 }
 
 func TestPrepareNameQueryAllowsCleanStandardQueriesAndStripsExtraSections(t *testing.T) {
-	for _, qtype := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA, dnsmessage.TypeCNAME} {
+	for _, qtype := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
 		raw := packQuery(t, dnsmessage.Message{
 			Header: dnsmessage.Header{ID: 0x1234, RecursionDesired: true},
 			Questions: []dnsmessage.Question{{
@@ -75,6 +75,14 @@ func TestPrepareNameQueryRefusesDisallowedQueriesAndDropsMalformed(t *testing.T)
 			Questions: []dnsmessage.Question{{
 				Name:  dnsmessage.MustNewName("o-o.myaddr.l.google.com."),
 				Type:  dnsmessage.TypeTXT,
+				Class: dnsmessage.ClassINET,
+			}},
+		},
+		"IN CNAME": {
+			Header: dnsmessage.Header{ID: 0x3334, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{
+				Name:  dnsmessage.MustNewName("example.com."),
+				Type:  dnsmessage.TypeCNAME,
 				Class: dnsmessage.ClassINET,
 			}},
 		},
@@ -399,7 +407,33 @@ func TestRebuildNameReplyFiltersPrivateAAAACNAMEAndSOA(t *testing.T) {
 			parsedPrivate.RCode, len(parsedPrivate.Answers), len(parsedPrivate.Authorities))
 	}
 
-	// 3. Genuine negative reply (NXDOMAIN or NODATA with no addresses) keeps IN SOA.
+	// 2b. AAAA NODATA carrying only an internal CNAME chain (no AAAA records)
+	// and an internal SOA authority strips both CNAME and SOA.
+	rawNodataCNAME := packQuery(t, dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: metaAAAA.UpstreamID(), Response: true, RecursionDesired: true, RecursionAvailable: true},
+		Questions: []dnsmessage.Question{qAAAA},
+		Answers: []dnsmessage.Resource{
+			{
+				Header: dnsmessage.ResourceHeader{Name: qAAAA.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName("db-01.corp.internal.")},
+			},
+		},
+		Authorities: []dnsmessage.Resource{soa},
+	})
+	rebuiltNodataCNAME, ok := RebuildNameReply(metaAAAA, rawNodataCNAME, false, 512)
+	if !ok {
+		t.Fatal("RebuildNameReply AAAA NODATA CNAME failed")
+	}
+	var parsedNodataCNAME dnsmessage.Message
+	if err := parsedNodataCNAME.Unpack(rebuiltNodataCNAME); err != nil {
+		t.Fatal(err)
+	}
+	if parsedNodataCNAME.RCode != dnsmessage.RCodeSuccess || len(parsedNodataCNAME.Answers) != 0 || len(parsedNodataCNAME.Authorities) != 0 {
+		t.Errorf("AAAA NODATA CNAME reply = RCode:%v answers:%d auth:%d, want NOERROR 0 0",
+			parsedNodataCNAME.RCode, len(parsedNodataCNAME.Answers), len(parsedNodataCNAME.Authorities))
+	}
+
+	// 3. Negative reply (NXDOMAIN) strips internal IN SOA authority records too.
 	rawNeg := packQuery(t, dnsmessage.Message{
 		Header:      dnsmessage.Header{ID: metaA.UpstreamID(), Response: true, RCode: dnsmessage.RCodeNameError, RecursionDesired: true, RecursionAvailable: true},
 		Questions:   []dnsmessage.Question{qA},
@@ -413,8 +447,8 @@ func TestRebuildNameReplyFiltersPrivateAAAACNAMEAndSOA(t *testing.T) {
 	if err := parsedNeg.Unpack(rebuiltNeg); err != nil {
 		t.Fatal(err)
 	}
-	if parsedNeg.RCode != dnsmessage.RCodeNameError || len(parsedNeg.Authorities) != 1 {
-		t.Errorf("negative reply = RCode:%v auth:%d, want NXDOMAIN with 1 SOA", parsedNeg.RCode, len(parsedNeg.Authorities))
+	if parsedNeg.RCode != dnsmessage.RCodeNameError || len(parsedNeg.Authorities) != 0 {
+		t.Errorf("negative reply = RCode:%v auth:%d, want NXDOMAIN with 0 authorities", parsedNeg.RCode, len(parsedNeg.Authorities))
 	}
 
 	// 4. Malformed upstream replies with non-zero OpCode or Truncated=true are rejected.

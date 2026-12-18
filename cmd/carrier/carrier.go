@@ -406,16 +406,20 @@ func (c *carrier) applyJudgeLocked(j sandbox.CarrierJudgement, now time.Time) (e
 	if j.Locks > c.locks {
 		c.locks = j.Locks
 	}
-	if current {
-		if addr, err := sandbox.ParsePublicIPv4(j.ExitAddress); err == nil {
-			c.liveExit = addr
-		} else if j.ExitAddress == "" {
-			c.liveExit = netip.Addr{}
-		}
-	}
 	was := c.open || c.held
 	c.suspended = j.Suspend
 	c.open, c.openUntil, c.openWallUntil = j.Open && current && !c.suspended, time.Time{}, time.Time{}
+	if current {
+		if c.open {
+			if addr, err := sandbox.ParsePublicIPv4(j.ExitAddress); err == nil {
+				c.liveExit = addr
+			} else {
+				c.liveExit = netip.Addr{}
+			}
+		} else {
+			c.liveExit = netip.Addr{}
+		}
+	}
 	if c.open {
 		leaseFor := j.LeaseFor
 		if leaseFor < 0 {
@@ -731,6 +735,9 @@ func (c *carrier) handleTCP(r *tcp.ForwarderRequest) {
 	}
 	defer out.Close()
 	if !c.leaves(f) {
+		if t, ok := out.(*net.TCPConn); ok {
+			t.SetLinger(0)
+		}
 		c.refusedFlows.Add(1)
 		r.Complete(false)
 		return

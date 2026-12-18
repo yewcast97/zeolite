@@ -22,31 +22,35 @@ var preferredPasteImages = []transfer.Format{
 }
 
 // onPaste intercepts clipboard pastes into a Terminal Session on the
-// main thread. Copied image files (transfer.FileList, checked before
-// text or icon thumbnails) and raw clipboard images (when no plain text
-// is present) are staged into the sandbox's workstation off the main
-// thread and pasted as workstation paths and image data. Plain text
-// pastes and non-image copies are left to the terminal.
+// main thread and owns every outbound representation so raw macOS
+// pasteboard flavors (such as host FileList URIs, text/html, text/rtf, or
+// preview images) never leak through Kitty clipboard paste-events mode
+// (mode 5522). Copied image files and raw clipboard images are staged into
+// the sandbox's workstation off the main thread; plain text is pasted as
+// text/plain alone; non-image files and unsupported payloads are consumed
+// without sending host paths to the terminal.
 func (s *session) onPaste(d transfer.Data) bool {
 	if s.over || s.term == nil {
 		return false
 	}
 	formats := d.Formats()
 	if slices.Contains(formats, transfer.FileList) {
-		files, err := d.Files()
-		if err != nil || len(files) == 0 {
-			return false
-		}
-		for _, f := range files {
-			if !sandbox.IsPasteImagePath(f) {
-				return false
+		if files, err := d.Files(); err == nil {
+			var imageFiles []string
+			for _, f := range files {
+				if sandbox.IsPasteImagePath(f) {
+					imageFiles = append(imageFiles, f)
+				}
+			}
+			if len(imageFiles) > 0 {
+				s.stageImageFiles(imageFiles)
 			}
 		}
-		s.stageImageFiles(files)
 		return true
 	}
 	if text, err := d.Read(transfer.Text); err == nil && len(text) > 0 {
-		return false
+		s.term.Paste(string(text))
+		return true
 	}
 	format, ok := d.Preferred(preferredPasteImages...)
 	if !ok {
@@ -58,14 +62,14 @@ func (s *session) onPaste(d transfer.Data) bool {
 		}
 	}
 	if !ok {
-		return false
+		return true
 	}
 	raw, err := d.Read(format)
 	if err != nil || len(raw) == 0 {
-		return false
+		return true
 	}
 	if _, _, ok := sandbox.DetectPasteImage(raw); !ok {
-		return false
+		return true
 	}
 	backend, sandboxID := s.sv.d.backend, s.sv.id
 	s.enqueuePaste(func() []PastedImage {

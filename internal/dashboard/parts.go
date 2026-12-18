@@ -296,7 +296,6 @@ func (v *sandboxView) partView(t *part) {
 		v.paneView(t.pane)
 		return
 	}
-	c := ui.Current()
 	first := func() { v.partView(t.first) }
 	second := func() { v.partView(t.second) }
 	var sp *ui.SplitElement
@@ -306,44 +305,17 @@ func (v *sandboxView) partView(t *part) {
 		sp = ui.SplitPercent(t.share, first, second)
 	}
 	sp.Reset(evenShare).Key(fmt.Sprintf("part-%d", t.key)).Style(s.Width(s.Fill), s.Height(s.Fill)).Ref(&t.box)
-	applyLimits := func() {
+	limits := func(_ float32) ui.SplitLimits {
 		w1, h1 := t.first.needs(nil, false)
 		w2, h2 := t.second.needs(nil, false)
 		if t.stacked {
-			sp.Limits(ui.SplitLimits{FirstMin: h1, SecondMin: h2})
-		} else {
-			sp.Limits(ui.SplitLimits{FirstMin: w1, SecondMin: w2})
+			return ui.SplitLimits{FirstMin: h1, SecondMin: h2}
 		}
-		t.fit()
+		return ui.SplitLimits{FirstMin: w1, SecondMin: w2}
 	}
-	ui.Watch(func() struct {
-		share float32
-		size  ui.Size
-		side  float32
-		rev   uint64
-	} {
-		return struct {
-			share float32
-			size  ui.Size
-			side  float32
-			rev   uint64
-		}{
-			share: t.share.Get(),
-			size:  c.Size().Get(),
-			side:  v.d.sidebarWidth.Get(),
-			rev:   v.d.rev.Get(),
-		}
-	}, func(_, _ struct {
-		share float32
-		size  ui.Size
-		side  float32
-		rev   uint64
-	}) {
-		applyLimits()
-		c.Post(func() {
-			if t.box.Valid() {
-				applyLimits()
-			}
-		})
+	sp.LimitsFunc(limits)
+	ui.Watch(v.d.rev.Get, func(_, _ uint64) {
+		sp.LimitsFunc(limits)
 	})
+	ui.AfterFrame(t.fit)
 }

@@ -23,9 +23,9 @@ func (v *sandboxView) glyphsView() {
 	t := windowTheme
 	ui.ScrollView().Style(
 		s.Overflow(s.ScrollX),
-		s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Height(headerHeight),
+		s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Height(HeaderHeight),
 	).Label("Agent Sessions").Children(func() {
-		ui.Row().Style(s.Height(headerHeight), s.Gap(t.Space(1)), s.Padding(0, t.Space(3)), s.Align(s.Center)).Children(func() {
+		ui.Row().Style(s.Height(HeaderHeight), s.Gap(t.Space(1)), s.Padding(0, t.Space(3)), s.Align(s.Center)).Children(func() {
 			ui.For(
 				func() []*session { v.d.rev.Get(); return v.agentSessions() },
 				func(sess *session) string { return sess.id },

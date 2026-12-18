@@ -26,25 +26,25 @@ const (
 // explain. about and help are each a string or func() string.
 type formRow func(about, help any, align s.Alignment, build func())
 
-// infoGlyph binds about ("string" or "func() string") to "About <about>".
-func infoGlyph(about, help any) ui.Element {
-	t := windowTheme
-	el := ui.Box().Style(s.Width(glyphButtonSize), s.Height(glyphButtonSize), s.NoShrink(true)).
-		Focusable().
-		Draw(glyphInfo.paint(t.TextMuted, glyphCell))
+// rowInfo renders the row's info glyph via the shared info helper.
+func rowInfo(about, help any) ui.Element {
 	switch a := about.(type) {
 	case string:
-		el.Label("About " + a)
+		switch h := help.(type) {
+		case string:
+			return info(a, h)
+		case func() string:
+			return info(a, h)
+		}
 	case func() string:
-		el.Label(func() string { return "About " + a() })
+		switch h := help.(type) {
+		case string:
+			return info(a, h)
+		case func() string:
+			return info(a, h)
+		}
 	}
-	switch h := help.(type) {
-	case string:
-		el.Tooltip(h)
-	case func() string:
-		el.Tooltip(h)
-	}
-	return el
+	return info("", "")
 }
 
 func hasHelp(help any) bool {
@@ -76,7 +76,7 @@ func (v *sandboxView) setupView() {
 			// control that grows ends where the glyphs stand.
 			ui.Row().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Gap(t.Space(1.5)), s.Align(align)).Children(build)
 			if hasHelp(help) {
-				infoGlyph(about, help)
+				rowInfo(about, help)
 			} else {
 				ui.Box().Style(s.Width(glyphButtonSize), s.NoShrink(true))
 			}

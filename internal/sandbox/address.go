@@ -32,17 +32,29 @@ var NonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64
 	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64
 	netip.MustParsePrefix("100::/64"),       // discard-only (RFC 6666)
-	netip.MustParsePrefix("2001::/32"),      // Teredo
-	netip.MustParsePrefix("2001:2::/48"),    // benchmarking (RFC 5180)
-	netip.MustParsePrefix("2001:10::/28"),   // ORCHID (RFC 4843)
-	netip.MustParsePrefix("2001:20::/28"),   // ORCHIDv2 (RFC 7343)
-	netip.MustParsePrefix("2001:db8::/32"),  // documentation (RFC 3849)
-	netip.MustParsePrefix("2002::/16"),      // 6to4
-	netip.MustParsePrefix("3fff::/20"),      // documentation (RFC 9637)
-	netip.MustParsePrefix("fc00::/7"),       // unique local
-	netip.MustParsePrefix("fe80::/10"),      // link-local
-	netip.MustParsePrefix("ff00::/8"),       // multicast
+	netip.MustParsePrefix("2001::/32"),       // Teredo
+	netip.MustParsePrefix("2001:1::1/128"),   // Port Control Protocol anycast (RFC 7723)
+	netip.MustParsePrefix("2001:1::2/128"),   // Traversal Using Relays around NAT anycast (RFC 8155)
+	netip.MustParsePrefix("2001:1::3/128"),   // DNS-SD Service Registration Protocol anycast (RFC 9665)
+	netip.MustParsePrefix("2001:2::/48"),     // benchmarking (RFC 5180)
+	netip.MustParsePrefix("2001:3::/32"),     // AMT (RFC 7450)
+	netip.MustParsePrefix("2001:4:112::/48"), // AS112-v6 (RFC 7535)
+	netip.MustParsePrefix("2001:10::/28"),    // ORCHID (RFC 4843)
+	netip.MustParsePrefix("2001:20::/28"),    // ORCHIDv2 (RFC 7343)
+	netip.MustParsePrefix("2001:30::/28"),    // DRIP DETs (RFC 9374)
+	netip.MustParsePrefix("2001:db8::/32"),   // documentation (RFC 3849)
+	netip.MustParsePrefix("2002::/16"),       // 6to4
+	netip.MustParsePrefix("2620:4f:8000::/48"), // Direct Delegation AS112-v6 (RFC 7534)
+	netip.MustParsePrefix("3fff::/20"),       // documentation (RFC 9637)
+	netip.MustParsePrefix("fc00::/7"),        // unique local
+	netip.MustParsePrefix("fe80::/10"),       // link-local
+	netip.MustParsePrefix("ff00::/8"),        // multicast
 }
+
+// globalUnicastIPv6 is the IANA IPv6 Global Unicast allocation (2000::/3).
+// Non-global IPv6 space (such as deprecated site-local fec0::/10, SRv6
+// 5f00::/16, and unassigned IETF blocks) is never public.
+var globalUnicastIPv6 = netip.MustParsePrefix("2000::/3")
 
 // StandInAddresses is the range of the stand-in addresses. What an
 // Interface leads to may answer a name with one of them in place of the
@@ -65,6 +77,9 @@ func PublicAddress(a netip.Addr) bool {
 		return false
 	}
 	a = a.Unmap().WithZone("")
+	if a.Is6() && !globalUnicastIPv6.Contains(a) {
+		return false
+	}
 	for _, p := range NonPublicPrefixes {
 		if p.Contains(a) {
 			return false

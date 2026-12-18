@@ -126,6 +126,40 @@ func (f folder) uriToAgent(raw string) (string, bool) {
 	return u.Scheme + ":", true
 }
 
+// labelToAgent sanitizes a resource_link label (name or title) crossing
+// from the client to the agent: ordinary labels pass unchanged, while bare
+// absolute paths or file: URIs are mapped into the Shared Folder or
+// reduced to their basename so host paths never leak outside the folder.
+func (f folder) labelToAgent(raw string) string {
+	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
+		if mapped, ok := f.toWorkstation(raw); ok {
+			return mapped
+		}
+		if strings.ContainsRune(raw, 0) {
+			return ""
+		}
+		if named := path.Base(path.Clean(raw)); named != "/" {
+			return named
+		}
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(raw), "file:") {
+		if u, err := url.Parse(raw); err == nil {
+			if p, ok := filePath(u); ok {
+				if mapped, ok := f.toWorkstation(p); ok {
+					return mapped
+				}
+				if named := path.Base(path.Clean(p)); named != "/" {
+					return named
+				}
+				return ""
+			}
+		}
+		return ""
+	}
+	return raw
+}
+
 // uriToClient is a URI of the agent's as the client is given it, or
 // that it is given none: a file in the Shared Folder is named by this
 // Mac's path, a web address with a host stays one, and nothing else

@@ -47,7 +47,7 @@ type Backend interface {
 	// it, and it is no error for there to be none.
 	RemoveSharedFolder(name string) error
 	// ShowSharedFolder shows a Shared Folder in the Finder.
-	ShowSharedFolder(name string)
+	ShowSharedFolder(name string) error
 	// OpenTerminalSession starts a Terminal Session in a sandbox's
 	// workstation: a login shell. When fromSessionID names an open session
 	// of that sandbox, the shell starts in its working directory. What runs

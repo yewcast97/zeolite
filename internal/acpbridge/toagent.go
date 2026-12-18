@@ -146,7 +146,7 @@ func (b *bridge) sessionFolders(out object, method string, p object) *refusal {
 func (b *bridge) blocksToAgent(list []any) ([]any, bool) {
 	blocks := []any{}
 	for _, v := range list {
-		block, ok := contentBlock(v, b.folder.uriToAgent)
+		block, ok := contentBlock(v, b.folder.uriToAgent, b.folder.labelToAgent)
 		if !ok {
 			return nil, false
 		}
