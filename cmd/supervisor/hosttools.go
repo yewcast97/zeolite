@@ -40,7 +40,9 @@ const (
 		"A program named by its path that another of the Mac's own programs starts finds no hardware encoder, and ends where it keeps what Metal compiled: " +
 		"`env`, `xargs`, `find`, `sh` inside a script, a `#!/bin/sh` script, a Makefile's lines, Python's `shell=True`. " +
 		"Start it through bash there: `bash -c './prog'`, `SHELL := /bin/bash` in a Makefile, `executable=\"/bin/bash\"` in Python. " +
-		"`sh` as the program of `argv` is started as bash: its `echo -n` prints no `-n`."
+		"`sh` as the program of `argv` is started as bash: its `echo -n` prints no `-n`. " +
+		"Hardened Runtime bundles such as `/Applications/Blender.app` ignore the loader, so `CYCLES_METAL_DISABLE_BINARY_ARCHIVES=1` is set by default; " +
+		"to keep Cycles Metal binary archives across runs, clone the bundle under `$HOME` (`cp -cR`), re-sign its executable ad-hoc (`codesign --force --sign - --timestamp=none`), and pass `CYCLES_METAL_DISABLE_BINARY_ARCHIVES=0` in `env`."
 	hostToolsWithoutGPU = "The Mac's GPU is not given: Metal finds no device, and the hardware's video encoders are not there. " +
 		"Render and encode on the CPU, or ask your user for the GPU."
 	hostToolsWithName    = "The Mac's name is given: `uname` answers."
@@ -77,7 +79,8 @@ func hostToolWords(notice sandbox.HostToolsNotice) string {
 			"and copy data or presets a macOS program looks for under `~/Library` from " + shared + " into `$HOME/Library`.",
 		"It reads what is installed on the Mac: Homebrew under /opt/homebrew, the system's tools and its compilers, " + hostToolApplications(notice.Applications) + " " +
 			"It has no network, no other file of the Mac and no window: have a program write pictures, and look at those.",
-		"What is not installed on the Mac, fetch yourself, built for macOS, into " + shared + ": a program runs from there, or after copying it into `$HOME`. It cannot fetch anything itself.",
+		"What is not installed on the Mac, fetch yourself, built for macOS, into " + shared + ": a program runs from there, or after copying it into `$HOME`. It cannot fetch anything itself. " +
+			"To lower CPU priority or run on efficiency cores, use `nice` or `/usr/sbin/taskpolicy` (such as `[\"/usr/sbin/taskpolicy\", \"-c\", \"utility\", \"bash\", \"-c\", \"...\"]`).",
 		gpu,
 		name,
 	}, "\n\n")

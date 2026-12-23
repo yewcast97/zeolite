@@ -811,7 +811,7 @@ func (d *Dashboard) splitView() {
 		}
 	})
 
-	sp := ui.Split(d.sidebarWidth, d.sidebarView, d.pageView)
+	sp := ui.Split(d.sidebarWidth, d.sidebarView, d.pageView).Handle(splitHandle)
 	sp.Style(s.Width(s.Fill), s.Height(s.Fill))
 
 	// The sidebar keeps its bounds, whatever its edge was dragged to and

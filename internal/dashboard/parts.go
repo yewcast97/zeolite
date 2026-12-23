@@ -304,7 +304,7 @@ func (v *sandboxView) partView(t *part) {
 	} else {
 		sp = ui.SplitPercent(t.share, first, second)
 	}
-	sp.Reset(evenShare).Key(fmt.Sprintf("part-%d", t.key)).Style(s.Width(s.Fill), s.Height(s.Fill)).Ref(&t.box)
+	sp.Handle(splitHandle).Reset(evenShare).Key(fmt.Sprintf("part-%d", t.key)).Style(s.Width(s.Fill), s.Height(s.Fill)).Ref(&t.box)
 	limits := func(_ float32) ui.SplitLimits {
 		w1, h1 := t.first.needs(nil, false)
 		w2, h2 := t.second.needs(nil, false)

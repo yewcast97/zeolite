@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 )
 
 // The supervisor is two MCP servers to an agent, each on standard
@@ -63,20 +64,59 @@ type rpcError struct {
 // noArguments is the schema of a tool that takes none.
 var noArguments = json.RawMessage(`{"type": "object", "properties": {}}`)
 
+// mcpProgressInterval is how often an in-flight tool call that supplied
+// a progressToken emits a notifications/progress heartbeat so MCP
+// clients with idle timers keep waiting until the call finishes.
+var mcpProgressInterval = 30 * time.Second
+
+func validProgressToken(raw json.RawMessage) (json.RawMessage, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, false
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return nil, false
+	}
+	switch v.(type) {
+	case string, float64:
+		norm, err := json.Marshal(v)
+		if err != nil {
+			return nil, false
+		}
+		return json.RawMessage(norm), true
+	default:
+		return nil, false
+	}
+}
+
 // serve answers an MCP client on standard streams until the client is
 // gone. Calls are answered as they end, side by side.
 func (s mcpServer) serve(in io.Reader, out io.Writer) error {
 	var (
-		mu      sync.Mutex
-		outMu   sync.Mutex
-		enc     = json.NewEncoder(out)
-		calls   sync.WaitGroup
-		running = map[string]chan struct{}{}
+		mu       sync.Mutex
+		outMu    sync.Mutex
+		enc      = json.NewEncoder(out)
+		calls    sync.WaitGroup
+		running  = map[string]chan struct{}{}
+		interval = mcpProgressInterval
 	)
 	reply := func(id json.RawMessage, result any, rpcErr *rpcError) {
 		outMu.Lock()
 		defer outMu.Unlock()
 		enc.Encode(rpcMessage{JSONRPC: "2.0", ID: id, Result: result, Error: rpcErr})
+	}
+	notifyProgress := func(token json.RawMessage, step int64) {
+		params, err := json.Marshal(map[string]any{
+			"progressToken": token,
+			"progress":      step,
+		})
+		if err != nil {
+			return
+		}
+		outMu.Lock()
+		defer outMu.Unlock()
+		enc.Encode(rpcMessage{JSONRPC: "2.0", Method: "notifications/progress", Params: params})
 	}
 	defer calls.Wait()
 
@@ -94,10 +134,14 @@ func (s mcpServer) serve(in io.Reader, out io.Writer) error {
 						RequestID json.RawMessage `json:"requestId"`
 					}
 					json.Unmarshal(msg.Params, &p)
+					idKey, ok := normalizeRPCID(p.RequestID)
+					if !ok {
+						idKey = strings.TrimSpace(string(p.RequestID))
+					}
 					mu.Lock()
-					if stop := running[string(p.RequestID)]; stop != nil {
+					if stop := running[idKey]; stop != nil {
 						close(stop)
-						delete(running, string(p.RequestID))
+						delete(running, idKey)
 					}
 					mu.Unlock()
 				case msg.ID == nil:
@@ -128,6 +172,9 @@ func (s mcpServer) serve(in io.Reader, out io.Writer) error {
 					var p struct {
 						Name      string          `json:"name"`
 						Arguments json.RawMessage `json:"arguments"`
+						Meta      struct {
+							ProgressToken json.RawMessage `json:"progressToken"`
+						} `json:"_meta"`
 					}
 					if err := json.Unmarshal(msg.Params, &p); err != nil {
 						reply(msg.ID, nil, &rpcError{Code: -32602, Message: "the call's parameters must be an object with name (string) and optional arguments"})
@@ -143,7 +190,10 @@ func (s mcpServer) serve(in io.Reader, out io.Writer) error {
 						reply(msg.ID, nil, &rpcError{Code: -32602, Message: "the server has no tool " + p.Name})
 						break
 					}
-					idKey := string(msg.ID)
+					idKey, ok := normalizeRPCID(msg.ID)
+					if !ok {
+						idKey = strings.TrimSpace(string(msg.ID))
+					}
 					mu.Lock()
 					if _, dup := running[idKey]; dup {
 						mu.Unlock()
@@ -153,10 +203,42 @@ func (s mcpServer) serve(in io.Reader, out io.Writer) error {
 					stop := make(chan struct{})
 					running[idKey] = stop
 					mu.Unlock()
+					progressToken, sendProgress := validProgressToken(p.Meta.ProgressToken)
 					calls.Add(1)
 					go func() {
 						defer calls.Done()
+						progressStop := make(chan struct{})
+						progressDone := make(chan struct{})
+						if sendProgress && interval > 0 {
+							go func() {
+								defer close(progressDone)
+								ticker := time.NewTicker(interval)
+								defer ticker.Stop()
+								var step int64
+								for {
+									select {
+									case <-progressStop:
+										return
+									case <-stop:
+										return
+									case <-ticker.C:
+										mu.Lock()
+										active := running[idKey] == stop
+										mu.Unlock()
+										if !active {
+											return
+										}
+										step++
+										notifyProgress(progressToken, step)
+									}
+								}
+							}()
+						} else {
+							close(progressDone)
+						}
 						said, failed, rpcErr := tool.call(p.Arguments, stop)
+						close(progressStop)
+						<-progressDone
 						mu.Lock()
 						wanted := running[idKey] == stop
 						if wanted {

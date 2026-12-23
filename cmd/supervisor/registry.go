@@ -71,7 +71,7 @@ func writeRegistries(home, own, shared, self string, servers []string) []error {
 // waitFor is how long an agent is told to wait for one call of a
 // server, in the unit its registry counts in: one call can take
 // minutes, where an agent would by itself give up after seconds.
-func waitFor(r sandbox.Registry) int64 { return int64(mcpTimeout / r.TimeoutUnit) }
+func waitFor(r sandbox.Registry) int64 { return int64(sandbox.MCPTimeout / r.TimeoutUnit) }
 
 // jsonEntry is one server of the app's in a JSON registry, as the
 // registry's agent writes one down.

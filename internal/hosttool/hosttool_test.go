@@ -754,12 +754,24 @@ func TestAHostToolsEnvironmentIsItsOwn(t *testing.T) {
 	if path := w.tools.path(gpu); !strings.HasSuffix(path, ":"+filepath.Join(w.tools.root, "gpu", "bin")+":/opt/homebrew/bin:/usr/bin:/bin") {
 		t.Errorf("with the GPU a Host Tool's PATH is %q", path)
 	}
-	// A request names neither file to a shell, and cannot set
-	// CYCLES_METAL_DISABLE_BINARY_ARCHIVES.
-	for _, name := range []string{"BASH_ENV", "ZDOTDIR", "CYCLES_METAL_DISABLE_BINARY_ARCHIVES"} {
+	// A request names neither file to a shell, while
+	// CYCLES_METAL_DISABLE_BINARY_ARCHIVES defaults to "1" and may be
+	// overridden to "0" or unset ("") for a locally re-signed Scratch copy.
+	for _, name := range []string{"BASH_ENV", "ZDOTDIR"} {
 		if result := w.run(gpu, sandbox.HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{name: w.shared}}); result.Refused == "" {
 			t.Errorf("a request that sets %s was run: %+v", name, result)
 		}
+	}
+	cyclesZero, result := names(gpu, map[string]string{sandbox.HostToolCyclesBinaryArchivesEnv: "0"})
+	if result.Refused != "" || result.ExitCode != 0 || cyclesZero[sandbox.HostToolCyclesBinaryArchivesEnv] != "0" {
+		t.Errorf("%s override to 0: got %q (%+v)", sandbox.HostToolCyclesBinaryArchivesEnv, cyclesZero[sandbox.HostToolCyclesBinaryArchivesEnv], result)
+	}
+	cyclesUnset, result := names(gpu, map[string]string{sandbox.HostToolCyclesBinaryArchivesEnv: ""})
+	if _, present := cyclesUnset[sandbox.HostToolCyclesBinaryArchivesEnv]; result.Refused != "" || result.ExitCode != 0 || present {
+		t.Errorf("%s unset: present=%v value=%q (%+v)", sandbox.HostToolCyclesBinaryArchivesEnv, present, cyclesUnset[sandbox.HostToolCyclesBinaryArchivesEnv], result)
+	}
+	if result := w.run(gpu, sandbox.HostToolRequest{Argv: []string{"ls"}, Env: map[string]string{sandbox.HostToolCyclesBinaryArchivesEnv: "invalid"}}); result.Refused == "" {
+		t.Errorf("a request that sets invalid %s was run: %+v", sandbox.HostToolCyclesBinaryArchivesEnv, result)
 	}
 
 	// SDKROOT defaults to MacOSX.sdk above, but a request may override it

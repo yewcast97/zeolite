@@ -139,7 +139,8 @@ func (d *Dashboard) sidebarView() {
 								Tooltip(func() string {
 									d.rev.Get()
 									return "Shared Folder " + folder + " — " + d.givenLine(folder)
-								})
+								}).
+								TooltipAtPointer()
 						},
 					)
 				})

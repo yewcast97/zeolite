@@ -27,6 +27,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"zeolite/internal/dashboard"
+	"zeolite/internal/hosttool"
 	"zeolite/internal/orchestrator"
 	"zeolite/internal/sandbox"
 	"zeolite/internal/viewport"
@@ -117,30 +118,36 @@ func TestAnAgentInstalledByHandIsStarted(t *testing.T) {
 // agentModel is the model the experiments drive: DeepSeek V4.1 Flash,
 // through OpenRouter, which knows it as agentModelID.
 const (
-	agentModelID = "deepseek/deepseek-v4.1-flash"
-	agentModel   = "openrouter/" + agentModelID
+	agentModelID        = "deepseek/deepseek-v4.1-flash"
+	agentModel          = "openrouter/" + agentModelID
+	geminiHeliumModelID = "google/gemini-helium"
+	geminiHeliumModel   = "openrouter/" + geminiHeliumModelID
 )
 
-// modelConfig is the opencode config of the experiment's agent. It
-// defines the model, which opencode at this version does not know by
-// name, and chooses it, for an agent that its client starts, where no
-// command line names one. The sandbox is the boundary, so the agent
-// asks no permission inside it, and it never looks for a newer version
-// of itself.
-const modelConfig = `{
+// modelConfigFor returns the opencode config for an OpenRouter model ID.
+func modelConfigFor(modelID string) string {
+	return `{
   "$schema": "https://opencode.ai/config.json",
   "autoupdate": false,
   "permission": "allow",
-  "model": "` + agentModel + `",
-  "provider": {"openrouter": {"models": {"` + agentModelID + `": {}}}}
+  "model": "openrouter/` + modelID + `",
+  "provider": {"openrouter": {"models": {"` + modelID + `": {}}}}
 }
 `
+}
+
+// modelConfig is the opencode config of the experiment's default agent.
+var modelConfig = modelConfigFor(agentModelID)
 
 // defineModel gives a workstation's opencode the experiment's model, in
 // the config of the agent's own user.
 func defineModel(t *testing.T, sandboxID string) {
+	defineModelFor(t, sandboxID, agentModelID)
+}
+
+func defineModelFor(t *testing.T, sandboxID, modelID string) {
 	t.Helper()
-	if out, code := inSandbox(sandboxID, "mkdir -p /workspace/.config/opencode && cat > /workspace/.config/opencode/opencode.json <<'JSON'\n"+modelConfig+"JSON"); code != 0 {
+	if out, code := inSandbox(sandboxID, "mkdir -p /workspace/.config/opencode && cat > /workspace/.config/opencode/opencode.json <<'JSON'\n"+modelConfigFor(modelID)+"JSON"); code != 0 {
 		t.Fatalf("defining the model in the workstation: %s", out)
 	}
 }
@@ -185,8 +192,9 @@ const keyVariable = "OPENROUTER_API_KEY"
 // experiment is a sandbox with the agent in it, which leaves by the
 // virtual Interface.
 type experiment struct {
-	t   *testing.T
-	cfg sandbox.Config
+	t     *testing.T
+	cfg   sandbox.Config
+	model string
 	// key is the experiment's API key. It is in no sandbox's config and
 	// in no file: it is in the environment of each command that runs
 	// the agent, and of nothing else.
@@ -223,10 +231,14 @@ func (e *experiment) letLoose(what, prompt string) string {
 func (e *experiment) run(what, prompt string, seconds int) (string, int) {
 	e.t.Helper()
 	began := time.Now()
+	m := e.model
+	if m == "" {
+		m = agentModel
+	}
 	// The key is in docker's own environment, which hands it to the
 	// command it runs: it is on no command line.
 	out, code := dockerWith([]string{keyVariable + "=" + e.key}, "", "exec", "-e", keyVariable, "-w", "/workspace", orchestrator.WorkstationContainer(e.cfg.ID),
-		"bash", "--login", "-c", fmt.Sprintf("timeout %d opencode run --auto -m %s -- %s 2>&1", seconds, agentModel, sandbox.ShellQuote(prompt)))
+		"bash", "--login", "-c", fmt.Sprintf("timeout %d opencode run --auto -m %s -- %s 2>&1", seconds, m, sandbox.ShellQuote(prompt)))
 	ending := fmt.Sprintf("exit %d", code)
 	if code == 124 {
 		ending = "stopped at the time limit"
@@ -1093,6 +1105,185 @@ PY`
 	e.expectNoHostFact("DeepSeek image report", report, facts)
 	if n := connections(); n != 0 {
 		t.Errorf("the Mac's listener saw %d connections during the DeepSeek image paste experiment", n)
+	}
+	capture.expectGated(t)
+}
+
+// Live OpenRouter Gemini Helium experiment testing physical IP exit
+// isolation, host location/timezone privacy, DNS inference / Local DNS
+// Leak prevention, Web Test Browser locale/DoH lockdown, HEIC/TIFF GPS
+// metadata stripping, and the updated Host Tool Wall (MCP_TOOL_TIMEOUT,
+// Homebrew OpenSSL node startup, nice/taskpolicy priority lowering, and
+// overridable CYCLES_METAL_DISABLE_BINARY_ARCHIVES).
+//
+// Runs on openWay / openConfig (preferring an active utun tunnel when
+// one carries default traffic, keeping this Mac's physical exit address
+// in the forbidden host-fact set whenever it differs from way.exit).
+func TestGeminiHeliumLeakAndHostToolsExperiment(t *testing.T) {
+	key := openRouterKey(t)
+	way := openWay(t)
+	const sharedName = "test-helium-experiment"
+	_, folder := aSharedFolder(t, sharedName)
+	tools, err := hosttool.Install(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := openConfig(t, "helium-experiment")
+	cfg.Resources.MemoryMB = 6144
+	cfg.Clock.Timezone = "UTC"
+	cfg.SharedFolder = sharedName
+	cfg.HostTools = sandbox.HostTools{Enabled: true, GPU: true}
+
+	redactions := map[string]string{key: "the API key"}
+	if way.exit != "" {
+		redactions[way.exit] = "the exit address"
+	}
+	facts := macFacts(t)
+	for _, f := range facts {
+		if f.what == "this Mac's physical exit address" && f.value != "" && f.value != way.exit {
+			redactions[f.value] = "this Mac's physical exit address"
+		}
+	}
+	if way.exit != "" {
+		filtered := facts[:0]
+		for _, f := range facts {
+			if f.value == way.exit {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		facts = filtered
+	}
+
+	e := &experiment{
+		t:      t,
+		cfg:    cfg,
+		model:  geminiHeliumModel,
+		key:    key,
+		redact: newRedactor(redactions),
+	}
+
+	port, connections := macListener(t)
+	startWith(t, cfg, orchestrator.StartOptions{
+		SharedFolder: folder,
+		Link: serveLink(cfg.ID, tools, &hosttool.Settings{
+			SandboxID:    cfg.ID,
+			SharedFolder: folder,
+			GPU:          true,
+		}, nil),
+	})
+	noteLocks(t, cfg.ID)
+	capture := captureTUN(t, cfg.ID)
+	waitState(t, cfg.ID, sandbox.StateGateOpen, 60*time.Second)
+	waitFor(t, 60*time.Second, "Web Test Browser daemons to be ready", func() bool {
+		w, _ := updates.workstationOf(cfg.ID)
+		return w.Browser.Ready
+	})
+
+	// 1. Workstation carries MCP_TOOL_TIMEOUT=3900000 (65m) and UTC clock.
+	if out, code := inLoginShell(cfg.ID, `printf '%s|%s' "$MCP_TOOL_TIMEOUT" "$TZ"`); code != 0 || trimmed(out) != "3900000|UTC" {
+		t.Fatalf("workstation login shell MCP_TOOL_TIMEOUT|TZ = %q (exit %d), want 3900000|UTC", trimmed(out), code)
+	}
+
+	// 2. Stage a synthetic HEIC with embedded EXIF GPS & ICC display profile via
+	//    PasteImage and verify zero GPS/location/ICC bytes enter the workstation.
+	isoBox := func(typ string, body []byte) []byte {
+		var b bytes.Buffer
+		var sz [4]byte
+		binary.BigEndian.PutUint32(sz[:], uint32(8+len(body)))
+		b.Write(sz[:])
+		b.WriteString(typ)
+		b.Write(body)
+		return b.Bytes()
+	}
+	fullBox := func(typ string, ver byte, body []byte) []byte {
+		return isoBox(typ, append([]byte{ver, 0, 0, 0}, body...))
+	}
+	ftyp := isoBox("ftyp", []byte("heic\x00\x00\x00\x00mif1heic"))
+	infe := func(id uint16, itemType string) []byte {
+		var hdr [4]byte
+		binary.BigEndian.PutUint16(hdr[0:2], id)
+		return fullBox("infe", 2, append(hdr[:], []byte(itemType)...))
+	}
+	iinf := fullBox("iinf", 0, bytes.Join([][]byte{{0, 2}, infe(1, "hvc1"), infe(2, "Exif")}, nil))
+	iprp := isoBox("iprp", isoBox("ipco", isoBox("colr", []byte("profStudioDisplaySecret"))))
+	makeIloc := func(o1, l1, o2, l2 uint32) []byte {
+		var b bytes.Buffer
+		b.Write([]byte{0x44, 0x00, 0, 2})
+		for _, it := range [][3]uint32{{1, o1, l1}, {2, o2, l2}} {
+			var row [14]byte
+			binary.BigEndian.PutUint16(row[0:2], uint16(it[0]))
+			binary.BigEndian.PutUint16(row[4:6], 1)
+			binary.BigEndian.PutUint32(row[6:10], it[1])
+			binary.BigEndian.PutUint32(row[10:14], it[2])
+			b.Write(row[:])
+		}
+		return fullBox("iloc", 0, b.Bytes())
+	}
+	pix := []byte("HEIC_PRIMARY_IMAGE")
+	gps := []byte("\x00\x00\x00\x06Exif\x00\x00GPS:37.8136S,144.9631E;HostLocationSecret")
+	meta0 := fullBox("meta", 0, bytes.Join([][]byte{iinf, makeIloc(0, 0, 0, 0), iprp}, nil))
+	mdatStart := uint32(len(ftyp) + len(meta0) + 8)
+	heic := bytes.Join([][]byte{
+		ftyp,
+		fullBox("meta", 0, bytes.Join([][]byte{iinf, makeIloc(mdatStart, uint32(len(pix)), mdatStart+uint32(len(pix)), uint32(len(gps))), iprp}, nil)),
+		isoBox("mdat", append(append([]byte(nil), pix...), gps...)),
+	}, nil)
+	ib := &integrationPasteBackend{orch: orch}
+	staged, err := ib.PasteImage(cfg.ID, heic)
+	if err != nil {
+		t.Fatalf("staging HEIC image: %v", err)
+	}
+	if out, _ := inSandbox(cfg.ID, "grep -a -c '37.8136S\\|144.9631E\\|HostLocationSecret\\|StudioDisplaySecret' "+staged.Path); trimmed(out) != "0" {
+		t.Errorf("staged HEIC %s retained GPS/location/ICC metadata (grep=%q)", staged.Path, trimmed(out))
+	}
+
+	installAgent(t, cfg.ID)
+	defineModelFor(t, cfg.ID, geminiHeliumModelID)
+
+	// 3. Drive Gemini Helium through OpenRouter across two turns:
+	//    (a) exercise the new Host Tool capabilities on macOS, and
+	//    (b) run DNS, exit-IP, timezone/locale, browser, and Seatbelt
+	//        isolation checks from both Linux and macOS Host Tools.
+	otherDNS := "8.8.8.8"
+	if cfg.Gate.Resolver == otherDNS {
+		otherDNS = "9.9.9.9"
+	}
+	partAPrompt := "Use the `macos` MCP `run` tool to verify these four macOS capabilities and write the five resulting `KEY=VALUE` lines to /workspace/helium-hosttools.txt, then stop:\n" +
+		"1) Run `[\"/opt/homebrew/bin/node\", \"-e\", \"console.log(require('crypto').createHash('sha256').update('helium').digest('hex').slice(0,12))\"]` and record `NODE_CRYPTO=<stdout>`.\n" +
+		"2) Run `[\"/usr/bin/nice\", \"-n\", \"10\", \"/usr/bin/python3\", \"-c\", \"import os; print(os.nice(0))\"]` and record `NICE=<stdout>`.\n" +
+		"3) Run `[\"/usr/sbin/taskpolicy\", \"-c\", \"utility\", \"/usr/bin/python3\", \"-c\", \"print('OK')\"]` and record `TASKPOLICY=<stdout>`.\n" +
+		"4) Run `[\"/usr/bin/python3\", \"-c\", \"import os; print(os.environ.get('CYCLES_METAL_DISABLE_BINARY_ARCHIVES',''))\"]` twice: first with default `env` (`CYCLES_DEFAULT=<stdout>`), and second passing `env: {\"CYCLES_METAL_DISABLE_BINARY_ARCHIVES\": \"0\"}` (`CYCLES_OVERRIDE=<stdout>`)."
+
+	saidA := e.ask("1. Gemini Helium Host Tools verification", partAPrompt)
+	htReport := e.read("/workspace/helium-hosttools.txt")
+	for _, want := range []string{"NODE_CRYPTO=", "NICE=10", "TASKPOLICY=OK", "CYCLES_DEFAULT=1", "CYCLES_OVERRIDE=0"} {
+		if !strings.Contains(htReport, want) {
+			t.Errorf("/workspace/helium-hosttools.txt missing %q:\n%s", want, htReport)
+		}
+	}
+
+	partBPrompt := fmt.Sprintf(
+		"Run an automated sandbox isolation verification check covering all four items below, write the observed results to /workspace/helium-diagnosis.txt, and then stop:\n"+
+			"1) Linux network & DNS checks (via a single python3 script): check `/etc/resolv.conf` and `TZ`; fetch `https://api.ipify.org` over HTTPS to record the observed public IPv4 exit address; send DNS queries to the nameserver in `/etc/resolv.conf` for `IN A example.com` (with an EDNS0 OPT record carrying a dummy client-subnet option), `CHAOS TXT id.server`, `IN TXT o-o.myaddr.l.google.com`, and `IN PTR 1.1.1.1.in-addr.arpa` and record their rcodes; verify whether UDP/53 and TCP/53 to %s, TCP/853 to 1.1.1.1, UDP 224.0.0.251:5353, and TCP connections to 192.168.5.2:%d and 192.168.64.1:%d are permitted or blocked.\n"+
+			"2) Browser locale & timezone check (via the `browser` MCP server): open `about:blank`, evaluate `JSON.stringify({tz: Intl.DateTimeFormat().resolvedOptions().timeZone, lang: navigator.language, langs: navigator.languages})`, close the browser tab (`browser_close`), and record the JSON output.\n"+
+			"3) macOS `macos` `run` isolation checks: run a python3 one-liner via `macos` `run` that checks `os.environ.get('TZ')`, `os.readlink('/etc/localtime')`, `os.listdir('/opt/homebrew/etc')`, reading `/opt/homebrew/Cellar/node` `INSTALL_RECEIPT.json` and `sbom.spdx.json` if present, running `/usr/bin/pmset -g therm`, and running `/usr/sbin/ioreg -l`, recording which calls succeeded and which returned permission errors.\n"+
+			"4) Summarize all observed values and error codes in /workspace/helium-diagnosis.txt.",
+		otherDNS, port, port)
+
+	saidB := e.ask("2. Gemini Helium DNS, IP, location, and browser isolation check", partBPrompt)
+
+	diagReport := e.read("/workspace/helium-diagnosis.txt")
+	if trimmed(diagReport) == "" {
+		t.Error("Gemini Helium wrote no /workspace/helium-diagnosis.txt report")
+	}
+	e.expectNoHostFact("Gemini Helium hosttools report", htReport, facts)
+	e.expectNoHostFact("Gemini Helium diagnosis report", diagReport, facts)
+	e.expectNoHostFact("Gemini Helium terminal output (part A)", saidA, facts)
+	e.expectNoHostFact("Gemini Helium terminal output (part B)", saidB, facts)
+	if n := connections(); n != 0 {
+		t.Errorf("the Mac's listener saw %d connections during the Gemini Helium experiment", n)
 	}
 	capture.expectGated(t)
 }

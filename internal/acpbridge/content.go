@@ -21,7 +21,7 @@ func implementation(o object, name string) (object, bool) {
 // does: a block that is nothing without its URI does not cross without
 // it, and a picture crosses without. label, when non-nil (client to
 // agent), also sanitizes path-shaped name/title fields on resource_link
-// and strips embedded image metadata from complete PNG/JPEG/WebP blocks.
+// and strips embedded image metadata from complete raster image blocks.
 func contentBlock(v any, uri func(string) (string, bool), label func(string) string) (object, bool) {
 	in, _ := v.(object)
 	kind, _ := text(in, "type")

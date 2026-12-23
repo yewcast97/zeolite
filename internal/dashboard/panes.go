@@ -174,9 +174,10 @@ func (v *sandboxView) openShell(p *pane, from string) {
 				return
 			}
 			opts := terminal.Options{
-				Conn:       conn,
-				Theme:      terminalTheme,
-				ImageLimit: 32 << 20,
+				Conn:            conn,
+				Theme:           terminalTheme,
+				ImageLimit:      32 << 20,
+				CopyVisibleOnly: true,
 			}
 			// Without the symbols' font a session still shows: the symbols
 			// no font has are boxes then.

@@ -10,11 +10,13 @@
 (allow process-fork)
 (allow process-exec
        (subpath "/usr/bin") (subpath "/bin") (subpath "/usr/libexec")
+       (literal "/usr/sbin/taskpolicy")
        (subpath "/opt/homebrew/bin") (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/libexec")
        (subpath "/Library/Developer/CommandLineTools")
        (subpath "/usr/local/share/dotnet")
        (subpath (param "SHARED")) (subpath (param "SCRATCH")))
 (allow signal (target same-sandbox))
+(allow system-sched (target same-sandbox))
 ;; What a process may learn of another is not covered by "deny default":
 ;; it is denied here, and then allowed of the tool's own processes.
 (deny process-info*)
@@ -26,6 +28,7 @@
 (allow file-read* file-test-existence file-map-executable
        (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
        (subpath "/usr/bin") (subpath "/bin") (subpath "/usr/libexec")
+       (literal "/usr/sbin/taskpolicy")
        (subpath "/Library/Apple")
        (subpath "/Library/Developer/CommandLineTools")
        (subpath "/Library/Developer/PrivateFrameworks")
@@ -39,6 +42,9 @@
        (literal "/private/etc/passwd") (literal "/private/etc/group")
        (literal "/private/etc/protocols") (literal "/private/etc/services")
        (literal "/private/etc/ssl/cert.pem") (literal "/private/etc/ssl/openssl.cnf")
+       (literal "/opt/homebrew/etc/openssl@3/openssl.cnf") (literal "/opt/homebrew/etc/openssl@3/cert.pem")
+       (literal "/opt/homebrew/etc/openssl@4/openssl.cnf") (literal "/opt/homebrew/etc/openssl@4/cert.pem")
+       (literal "/opt/homebrew/etc/ca-certificates/cert.pem")
        (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
        (subpath "/private/var/db/mds")
        (literal "/private/var/db/xcode_select_link")
@@ -49,9 +55,10 @@
        (literal "/Applications")
        (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private")
        (literal "/private/etc") (literal "/private/var") (literal "/private/var/db") (literal "/private/tmp")
-       (literal "/usr") (literal "/usr/local") (literal "/usr/local/share")
+       (literal "/usr") (literal "/usr/sbin") (literal "/usr/local") (literal "/usr/local/share")
        (literal "/Library") (literal "/Library/Developer") (literal "/Library/Preferences")
        (literal "/opt") (literal "/opt/homebrew")
+       (literal "/opt/homebrew/etc") (literal "/opt/homebrew/etc/openssl@3") (literal "/opt/homebrew/etc/openssl@4") (literal "/opt/homebrew/etc/ca-certificates")
        (path-ancestors (param "SHARED")) (path-ancestors (param "SCRATCH")))
 
 ;; --- Writing: the two folders -------------------------------------------
@@ -90,11 +97,11 @@
 (allow file-read-metadata file-test-existence
        (literal "/System/Volumes") (literal "/System/Volumes/Preboot"))
 ;; What Homebrew wrote down of an installation, at the top of a package's
-;; folder: its receipt, and the files by which a service of it is
-;; started. They hold paths of the home of whoever installed it, and so
-;; that user's name. No program of the package reads them.
+;; folder: its receipt, its SBOM, and the files by which a service of it
+;; is started. They hold paths of the home of whoever installed it or
+;; regional bottle mirror URLs. No program of the package reads them.
 (deny file-read* file-test-existence
-      (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/(INSTALL_RECEIPT\.json|[^/]+\.(plist|service))$"))
+      (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/(INSTALL_RECEIPT\.json|sbom\.spdx\.json|[^/]+\.(plist|service))$"))
 ;; Writing into the two folders does not include attaching access
 ;; control lists, which could keep a folder from being deleted.
 (deny file-write-acl)

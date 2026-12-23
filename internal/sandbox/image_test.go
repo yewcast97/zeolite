@@ -249,4 +249,175 @@ func TestStripPasteImageMetadata(t *testing.T) {
 	if !bytes.Equal(StripPasteImageMetadata(stubJPEG), stubJPEG) {
 		t.Errorf("synthetic JPEG stub was altered")
 	}
+
+	// 5. Complete GIF89a with NETSCAPE2.0 animation loop (kept), Comment
+	//    Extension (stripped), and XMP Application Extension (stripped).
+	var gifBuf bytes.Buffer
+	gifBuf.WriteString("GIF89a")
+	gifBuf.Write([]byte{1, 0, 1, 0, 0x80, 0, 0}) // 1x1 with 2-entry GCT
+	gifBuf.Write([]byte{0, 0, 0, 255, 255, 255}) // GCT
+	// NETSCAPE2.0 animation loop extension (kept)
+	gifBuf.Write([]byte{0x21, 0xff, 11})
+	gifBuf.WriteString("NETSCAPE2.0")
+	gifBuf.Write([]byte{3, 1, 0, 0, 0})
+	// Comment extension (stripped)
+	comment := []byte("GPS:37.7749 Author:alice")
+	gifBuf.Write([]byte{0x21, 0xfe, byte(len(comment))})
+	gifBuf.Write(comment)
+	gifBuf.WriteByte(0)
+	// XMP Application extension (stripped)
+	gifBuf.Write([]byte{0x21, 0xff, 11})
+	gifBuf.WriteString("XMP DataXMP")
+	xmpPayload := []byte("+11:00 Melbourne")
+	gifBuf.WriteByte(byte(len(xmpPayload)))
+	gifBuf.Write(xmpPayload)
+	gifBuf.WriteByte(0)
+	// 1x1 image descriptor + minimal LZW sub-block
+	gifBuf.Write([]byte{0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0})
+	gifBuf.WriteByte(0x3b)
+
+	strippedGIF := StripPasteImageMetadata(gifBuf.Bytes())
+	for _, secret := range []string{"GPS:37.7749", "alice", "XMP DataXMP", "Melbourne"} {
+		if bytes.Contains(strippedGIF, []byte(secret)) {
+			t.Errorf("stripped GIF still contains %q", secret)
+		}
+	}
+	if !bytes.Contains(strippedGIF, []byte("NETSCAPE2.0")) {
+		t.Errorf("stripped GIF dropped NETSCAPE2.0 animation loop")
+	}
+
+	// 6. Complete little-endian TIFF with ImageWidth/Height (kept) + Make +
+	//    HostComputer + GPSInfoIFD sub-IFD (all removed and their external
+	//    payloads zeroed).
+	var tiffBuf bytes.Buffer
+	putU16 := func(v uint16) { var b [2]byte; binary.LittleEndian.PutUint16(b[:], v); tiffBuf.Write(b[:]) }
+	putU32 := func(v uint32) { var b [4]byte; binary.LittleEndian.PutUint32(b[:], v); tiffBuf.Write(b[:]) }
+	tiffBuf.Write([]byte{'I', 'I', '*', 0})
+	putU32(8) // IFD0 at offset 8
+	// IFD0: 5 entries => 2 + 5*12 + 4 = 66 bytes (offsets 8..74)
+	// External data layout:
+	//   74..90 (16B): HostComputer = "Alice-MacBookPro"
+	//   90..112 (22B): GPS sub-IFD (1 entry: 2 + 12 + 4 = 18B, padded to 22B)
+	//   112..136 (24B): GPSLatitude 3 RATIONALs ("37.7749N- Melbourne-GPS!")
+	//   136..140 (4B): pixel data
+	putU16(5)
+	writeEntry := func(tag, typ uint16, cnt, val uint32) {
+		putU16(tag)
+		putU16(typ)
+		putU32(cnt)
+		putU32(val)
+	}
+	writeEntry(0x0100, 4, 1, 1)   // ImageWidth = 1 (kept)
+	writeEntry(0x0101, 4, 1, 1)   // ImageLength = 1 (kept)
+	writeEntry(0x013c, 2, 16, 74) // HostComputer -> offset 74 (stripped + zeroed)
+	writeEntry(0x8825, 4, 1, 90)  // GPSInfoIFD -> offset 90 (stripped + sub-IFD zeroed)
+	writeEntry(0x0111, 4, 1, 136) // StripOffsets -> offset 136 (kept untouched!)
+	putU32(0)                     // nextIFD = 0
+	tiffBuf.WriteString("Alice-MacBookPro")
+	// Offset 90: GPS sub-IFD with 1 entry pointing to offset 112 (3 RATIONALs = 24B)
+	putU16(1)
+	writeEntry(0x0002, 5, 3, 112)
+	putU32(0)
+	tiffBuf.Write([]byte{0, 0, 0, 0}) // pad 108..112
+	tiffBuf.WriteString("37.7749N- Melbourne-GPS!")
+	tiffBuf.Write([]byte{0xde, 0xad, 0xbe, 0xef}) // pixel bytes at 136..140
+
+	strippedTIFF := StripPasteImageMetadata(tiffBuf.Bytes())
+	for _, secret := range []string{"Alice-MacBookPro", "37.7749N", "Melbourne-GPS"} {
+		if bytes.Contains(strippedTIFF, []byte(secret)) {
+			t.Errorf("stripped TIFF still contains %q", secret)
+		}
+	}
+	if gotCount := binary.LittleEndian.Uint16(strippedTIFF[8:10]); gotCount != 3 {
+		t.Errorf("stripped TIFF IFD0 entry count = %d, want 3", gotCount)
+	}
+	if !bytes.Equal(strippedTIFF[136:140], []byte{0xde, 0xad, 0xbe, 0xef}) {
+		t.Errorf("stripped TIFF altered pixel bytes at StripOffsets 136")
+	}
+
+	// 7. Complete HEIC (ISOBMFF) with Exif item + mime XMP item in mdat and
+	//    colr "prof" ICC display profile in iprp->ipco: all metadata extents
+	//    are zeroed and box/item types neutralized while image item bytes stay.
+	isoBox := func(typ string, body []byte) []byte {
+		var b bytes.Buffer
+		var sz [4]byte
+		binary.BigEndian.PutUint32(sz[:], uint32(8+len(body)))
+		b.Write(sz[:])
+		b.WriteString(typ)
+		b.Write(body)
+		return b.Bytes()
+	}
+	fullBox := func(typ string, ver byte, body []byte) []byte {
+		var fb bytes.Buffer
+		fb.Write([]byte{ver, 0, 0, 0})
+		fb.Write(body)
+		return isoBox(typ, fb.Bytes())
+	}
+	ftyp := isoBox("ftyp", []byte("heic\x00\x00\x00\x00mif1heic"))
+	infe := func(id uint16, itemType, extra string) []byte {
+		var b bytes.Buffer
+		var hdr [4]byte
+		binary.BigEndian.PutUint16(hdr[0:2], id)
+		b.Write(hdr[:])
+		b.WriteString(itemType)
+		b.WriteString(extra)
+		return fullBox("infe", 2, b.Bytes())
+	}
+	var iinfBody bytes.Buffer
+	iinfBody.Write([]byte{0, 3}) // 3 entries
+	iinfBody.Write(infe(1, "hvc1", ""))
+	iinfBody.Write(infe(2, "Exif", ""))
+	iinfBody.Write(infe(3, "mime", "application/rdf+xml\x00"))
+	iinf := fullBox("iinf", 0, iinfBody.Bytes())
+
+	colrProf := isoBox("colr", append([]byte("prof"), []byte("Apple Studio Display ICC")...))
+	iprp := isoBox("iprp", isoBox("ipco", colrProf))
+
+	// Build iloc (v0, offset_size=4, length_size=4, base_offset_size=0) with placeholder offsets,
+	// compute final mdat start, then fill exact file offsets.
+	makeIloc := func(off1, len1, off2, len2, off3, len3 uint32) []byte {
+		var b bytes.Buffer
+		b.Write([]byte{0x44, 0x00, 0, 3}) // offset=4,len=4,base=0, count=3
+		addItem := func(id uint16, off, ln uint32) {
+			var tmp [14]byte
+			binary.BigEndian.PutUint16(tmp[0:2], id)
+			// data_ref=0 (2..4), extent_count=1 (4..6)
+			binary.BigEndian.PutUint16(tmp[4:6], 1)
+			binary.BigEndian.PutUint32(tmp[6:10], off)
+			binary.BigEndian.PutUint32(tmp[10:14], ln)
+			b.Write(tmp[:])
+		}
+		addItem(1, off1, len1)
+		addItem(2, off2, len2)
+		addItem(3, off3, len3)
+		return fullBox("iloc", 0, b.Bytes())
+	}
+	hevcPixels := []byte("HEVC_FRAME_PIXELS_KEEP")
+	exifBytes := []byte("\x00\x00\x00\x06Exif\x00\x00GPS:37.7749,144.9631")
+	xmpBytes := []byte("<x:xmpmeta>Melbourne +11:00</x:xmpmeta>")
+	placeholderMeta := fullBox("meta", 0, bytes.Join([][]byte{iinf, makeIloc(0, 0, 0, 0, 0, 0), iprp}, nil))
+	mdatPayloadStart := uint32(len(ftyp) + len(placeholderMeta) + 8)
+	off1 := mdatPayloadStart
+	off2 := off1 + uint32(len(hevcPixels))
+	off3 := off2 + uint32(len(exifBytes))
+	realMeta := fullBox("meta", 0, bytes.Join([][]byte{
+		iinf,
+		makeIloc(off1, uint32(len(hevcPixels)), off2, uint32(len(exifBytes)), off3, uint32(len(xmpBytes))),
+		iprp,
+	}, nil))
+	mdat := isoBox("mdat", bytes.Join([][]byte{hevcPixels, exifBytes, xmpBytes}, nil))
+	heicData := bytes.Join([][]byte{ftyp, realMeta, mdat}, nil)
+
+	strippedHEIC := StripPasteImageMetadata(heicData)
+	for _, secret := range []string{"GPS:37.7749", "144.9631", "Melbourne", "Studio Display", "application/rdf+xml"} {
+		if bytes.Contains(strippedHEIC, []byte(secret)) {
+			t.Errorf("stripped HEIC still contains %q", secret)
+		}
+	}
+	if !bytes.Contains(strippedHEIC, hevcPixels) {
+		t.Errorf("stripped HEIC damaged primary HEVC image payload")
+	}
+	if _, ext, ok := DetectPasteImage(strippedHEIC); !ok || ext != ".heic" {
+		t.Errorf("DetectPasteImage on stripped HEIC = (%q, %v), want (.heic, true)", ext, ok)
+	}
 }

@@ -57,6 +57,9 @@ const (
 	// paneMin is the least a Pane takes, either way: what a divider
 	// leaves either side of itself.
 	paneMin = 40
+	// splitHandle is the drag-band thickness of the 1 DIP dividers
+	// between the sidebar and the page and between Panes.
+	splitHandle = 10
 )
 
 // memoryFull is how many hundredths of its memory a sandbox has in use

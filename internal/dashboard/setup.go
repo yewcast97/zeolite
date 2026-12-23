@@ -113,14 +113,14 @@ func (v *sandboxView) setupView() {
 					v.interfacesField(row)
 					ui.Field("Probe URLs", func() {
 						row("Probe URLs", "Enter one HTTPS URL per line. Each must return the caller’s exit address as plain text. Probes run every two seconds, or every second while overdue. Opening or renewing the gate requires a majority of configured probe URLs to answer with an expected address. A mismatch from any probe URL locks it at once.", s.Start, func() {
-							ui.TextArea(d.probeURLs).Key("probe").Style(s.Height(t.Space(18)), s.Grow(1))
+							ui.TextArea(d.probeURLs).InputMethod(false).Key("probe").Style(s.Height(t.Space(18)), s.Grow(1))
 						})
 					}).Error(fieldErr(sandbox.FieldProbeURLs))
 					field("Probe pin", sandbox.FieldProbePin, "Optional: the base64 SHA-256 of the public key the probe endpoints must present.", func() {
-						ui.TextInput(d.probePin).Placeholder("Optional (base64 SHA-256)").Key("pin").Style(s.Grow(1))
+						ui.TextInput(d.probePin).Placeholder("Optional (base64 SHA-256)").InputMethod(false).Key("pin").Style(s.Grow(1))
 					})
 					field("Resolver", sandbox.FieldResolver, "Enter the public IPv4 address of the Resolver. All sandbox port 53 DNS lookups go there. DNS-over-TLS on port 853 is blocked; custom HTTPS on port 443 is not restricted.", func() {
-						ui.TextInput(d.resolver).Placeholder(sandbox.DefaultResolver).Key("resolver").Style(s.Grow(1))
+						ui.TextInput(d.resolver).Placeholder(sandbox.DefaultResolver).InputMethod(false).Key("resolver").Style(s.Grow(1))
 					})
 					ui.Field("Hold", func() {
 						row("Hold", holdHelp, s.Center, func() {
@@ -210,7 +210,7 @@ func (v *sandboxView) setupView() {
 					})
 					ui.Show(func() bool { return d.timezone.Get() == timezoneOfExit }, func() {
 						field("Timezone probe", sandbox.FieldTimezoneProbeURL, "An HTTPS endpoint that answers with the IANA timezone of the caller's address.", func() {
-							ui.TextInput(d.timezoneProbeURL).Placeholder("https://").
+							ui.TextInput(d.timezoneProbeURL).Placeholder("https://").InputMethod(false).
 								Key("timezone-probe").Label("Timezone probe URL").Style(s.Grow(1))
 						})
 					})

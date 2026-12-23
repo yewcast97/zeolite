@@ -110,15 +110,43 @@ func TestTerminalProgramsHaveBoundedImagesAndAllowClipboardWrites(t *testing.T) 
 		if opts.ImageLimit <= 0 || opts.ImageLimit > 32<<20 {
 			t.Errorf("terminal policy allows excessive image storage: ImageLimit=%d", opts.ImageLimit)
 		}
+		if !opts.CopyVisibleOnly {
+			t.Error("terminal policy copies concealed SGR 8 text: CopyVisibleOnly=false")
+		}
 		if opts.OnPaste == nil {
 			t.Error("terminal policy does not wire OnPaste for image staging")
 		}
 		if opts.OnDrop == nil {
 			t.Error("terminal policy does not wire OnDrop to stage images and block host path leaks")
 		}
-		return terminal.New(opts)
+	return terminal.New(opts)
 	}
 	h.runs("s1")
+}
+
+// Copying selected terminal text omits ANSI SGR 8 concealed characters so
+// untrusted output cannot smuggle hidden commands onto this Mac's clipboard.
+func TestTerminalCopyOmitsConcealedSGR8Text(t *testing.T) {
+	h := newHarness(t, []sandbox.Config{gated("s1", "Research")})
+	h.runs("s1")
+	conn := h.connOf("s1", 0)
+	screen := h.d.view("s1").panes[0].session.term
+	conn.shell.Write([]byte("echo safe\x1b[8m; rm -rf /\x1b[28m-end\r\n"))
+	h.settle("concealed line to render", func() bool {
+		return strings.Contains(screen.Text(), "-end")
+	})
+	h.d.view("s1").panes[0].focus.Focus()
+	h.tt.Frame()
+	h.tt.Command("selectAll")
+	h.tt.Command("copy")
+	h.tt.Frame()
+	got := h.tt.Clipboard()
+	if !strings.Contains(got, "echo safe") || !strings.Contains(got, "-end") {
+		t.Fatalf("copied terminal selection = %q, want visible text", got)
+	}
+	if strings.Contains(got, "rm -rf") {
+		t.Errorf("copied terminal selection included concealed SGR 8 text: %q", got)
+	}
 }
 
 func TestTerminalImagePasteAndDrop(t *testing.T) {

@@ -217,7 +217,20 @@ func foreignAddresses(text string, own netip.Prefix) []string {
 }
 
 func TestSandboxHoldsNoHostFacts(t *testing.T) {
+	facts := macFacts(t)
+	if len(facts) < 3 {
+		t.Fatalf("only %d host facts could be read from this Mac: the test would prove little", len(facts))
+	}
 	cfg := lockedConfig("host-facts", "Host facts")
+	// Pick a configured public resolver distinct from this Mac's current
+	// DNS servers so /etc/resolv.conf proves it came from cfg.Gate.Resolver
+	// rather than leaking this Mac's DNS configuration.
+	for _, candidate := range []string{cfg.Gate.Resolver, "9.9.9.9", "8.8.8.8", "208.67.222.222"} {
+		if len(held(candidate, facts)) == 0 {
+			cfg.Gate.Resolver = candidate
+			break
+		}
+	}
 	start(t, cfg, nil)
 	waitState(t, cfg.ID, sandbox.StateGateLocked, 20*time.Second)
 
@@ -267,10 +280,6 @@ func TestSandboxHoldsNoHostFacts(t *testing.T) {
 		}
 	}
 
-	facts := macFacts(t)
-	if len(facts) < 3 {
-		t.Fatalf("only %d host facts could be read from this Mac: the test would prove little", len(facts))
-	}
 	kinds := map[string]int{}
 	for _, f := range facts {
 		kinds[f.what]++

@@ -78,9 +78,14 @@ type HostToolResult struct {
 var hostToolFixedEnvironment = map[string]bool{
 	"HOME": true, "TMPDIR": true, "PATH": true, "XDG_CACHE_HOME": true, "TZ": true, "LANG": true,
 	"DEVELOPER_DIR": true, HostToolCacheEnv: true,
-	"CYCLES_METAL_DISABLE_BINARY_ARCHIVES": true,
-	"BASH_ENV":                             true, "ZDOTDIR": true,
+	"BASH_ENV": true, "ZDOTDIR": true,
 }
+
+// HostToolCyclesBinaryArchivesEnv is Blender's switch for Cycles Metal
+// binary archives: defaulted to "1" with the GPU so Hardened Runtime
+// bundles without the GPU Shim do not abort, and overridable to "0",
+// "1", or "" (unset) for a locally re-signed bundle in Scratch.
+const HostToolCyclesBinaryArchivesEnv = "CYCLES_METAL_DISABLE_BINARY_ARCHIVES"
 
 // HostToolCacheEnv names the variable by which the GPU Shim is told
 // where the user's cache folder is: a folder of the Host Tool Scratch.
@@ -118,6 +123,8 @@ func (r HostToolRequest) Check() error {
 			return fmt.Errorf("%s: the loader's variables are not a call's to set", name)
 		case strings.ContainsRune(value, 0):
 			return fmt.Errorf("the value of %s holds a NUL character", name)
+		case name == HostToolCyclesBinaryArchivesEnv && value != "" && value != "0" && value != "1":
+			return fmt.Errorf("%s must be \"0\", \"1\", or empty", name)
 		}
 		size += len(name) + len(value) + 2
 	}

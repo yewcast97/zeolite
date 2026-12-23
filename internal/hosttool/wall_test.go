@@ -74,10 +74,13 @@ func TestTheWallAsItIsWritten(t *testing.T) {
 				t.Errorf("the Wall allows network beyond Scratch Unix sockets: %s", rule)
 			}
 		}
-		for _, never := range []string{"(allow default", "trustd", "opendirectoryd", "notification_center", "pasteboard", "windowserver", "coreservicesd", "securityd", "launchservicesd", "appleevent", "nvram", "system-socket", "(subpath \"/\")", "(subpath \"/Users\")", "(subpath \"/Volumes\")", "(subpath \"/private\")", "(subpath \"/Applications\")", "ipc-sysv", "necp"} {
+		for _, never := range []string{"(allow default", "trustd", "opendirectoryd", "notification_center", "pasteboard", "windowserver", "coreservicesd", "securityd", "launchservicesd", "appleevent", "nvram", "system-socket", "(subpath \"/\")", "(subpath \"/Users\")", "(subpath \"/Volumes\")", "(subpath \"/private\")", "(subpath \"/Applications\")", "(subpath \"/usr/sbin\")", "(subpath \"/opt/homebrew/etc\")", "PowerManagement", "IOPMrootDomain", "MachPortRendezvousServer", "ipc-sysv", "necp"} {
 			if strings.Contains(rule, never) {
 				t.Errorf("the Wall allows %s: %s", never, rule)
 			}
+		}
+		if strings.Contains(rule, "system-sched") && rule != "(allow system-sched (target same-sandbox))" {
+			t.Errorf("the Wall allows scheduling beyond same-sandbox: %s", rule)
 		}
 	}
 	if scratchUnixRules != 1 {
@@ -237,7 +240,7 @@ func TestTheWallAsItIsWritten(t *testing.T) {
 		"(deny syscall-mig (kernel-mig-routine host_get_io_master))",
 		"(deny syscall-mig (kernel-mig-routine io_registry_get_root_entry io_registry_create_iterator io_registry_entry_create_iterator io_registry_iterator_enter_entry io_registry_iterator_exit_entry io_registry_entry_from_path io_registry_entry_from_path_ool io_registry_entry_get_name io_registry_entry_get_name_in_plane io_registry_entry_get_path io_registry_entry_get_path_ool io_registry_entry_get_location_in_plane io_registry_entry_get_child_iterator io_registry_entry_get_parent_iterator io_registry_entry_in_plane io_registry_entry_get_registry_entry_id io_object_get_class io_object_get_superclass io_object_get_bundle_identifier io_catalog_get_data io_catalog_get_gen_count))",
 		`(deny file-read* file-test-existence file-map-executable (subpath "/System/Volumes"))`,
-		`(deny file-read* file-test-existence (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/(INSTALL_RECEIPT\.json|[^/]+\.(plist|service))$"))`,
+		`(deny file-read* file-test-existence (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/(INSTALL_RECEIPT\.json|sbom\.spdx\.json|[^/]+\.(plist|service))$"))`,
 		`(deny file-write-acl)`,
 	} {
 		found := false
@@ -911,6 +914,7 @@ func TestHomebrewsReceiptsAreNotRead(t *testing.T) {
 	}
 	services, _ := filepath.Glob("/opt/homebrew/Cellar/*/*/*.plist")
 	more, _ := filepath.Glob("/opt/homebrew/Cellar/*/*/*.service")
+	sboms, _ := filepath.Glob("/opt/homebrew/Cellar/*/*/sbom.spdx.json")
 	w := newWalled(t)
 	checkDenied := func(file string) {
 		t.Helper()
@@ -926,6 +930,9 @@ func TestHomebrewsReceiptsAreNotRead(t *testing.T) {
 	}
 	files := append([]string{receipts[0]}, services...)
 	files = append(files, more...)
+	if len(sboms) > 0 {
+		files = append(files, sboms[0])
+	}
 	for _, file := range files {
 		checkDenied(file)
 	}
@@ -952,5 +959,74 @@ func TestHomebrewsReceiptsAreNotRead(t *testing.T) {
 	// the one Homebrew links to it.
 	if result := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/bin/ls", dir}}); result.ExitCode != 0 {
 		t.Errorf("a package's folder under the Wall: %+v", result)
+	}
+}
+
+// Homebrew's OpenSSL config and public CA bundle are readable by exact
+// path so tools linked against Homebrew's libcrypto (such as node) start
+// without error, while /opt/homebrew/etc and /opt/homebrew/etc/openssl@3
+// stay unlisted and sibling files stay unreadable. Likewise, nice and
+// /usr/sbin/taskpolicy can lower a run's priority within same-sandbox,
+// while raising priority is refused and /usr/sbin stays unlisted and its
+// other tools unreadable.
+func TestHomebrewOpenSSLAndTaskpolicyUnderTheWall(t *testing.T) {
+	w := newWalled(t)
+
+	// 1. Priority lowering via nice and /usr/sbin/taskpolicy succeeds,
+	//    while raising priority (< 0) and listing/running other /usr/sbin
+	//    programs are refused.
+	niceRes := w.run(w.settings, sandbox.HostToolRequest{
+		Argv: []string{"/usr/bin/nice", "-n", "10", "/usr/bin/python3", "-c", "import os; print(os.nice(0))"},
+	})
+	if niceRes.ExitCode != 0 || strings.TrimSpace(niceRes.Stdout) != "10" || strings.Contains(niceRes.Stderr, "Operation not permitted") {
+		t.Errorf("nice -n 10 under the Wall: %+v", niceRes)
+	}
+	raiseRes := w.run(w.settings, sandbox.HostToolRequest{
+		Argv: []string{"/usr/bin/nice", "-n", "-5", "/usr/bin/python3", "-c", "import os; print(os.nice(0))"},
+	})
+	if strings.TrimSpace(raiseRes.Stdout) == "-5" {
+		t.Errorf("unprivileged nice raised priority under the Wall: %+v", raiseRes)
+	}
+	for _, flag := range [][]string{{"-b"}, {"-c", "utility"}, {"-c", "background"}} {
+		argv := append([]string{"/usr/sbin/taskpolicy"}, flag...)
+		argv = append(argv, "/usr/bin/true")
+		if res := w.run(w.settings, sandbox.HostToolRequest{Argv: argv}); res.ExitCode != 0 || res.Stderr != "" {
+			t.Errorf("taskpolicy %v under the Wall: %+v", flag, res)
+		}
+	}
+	if res := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/bin/ls", "/usr/sbin"}}); res.ExitCode == 0 {
+		t.Errorf("/usr/sbin was listed under the Wall: %+v", res)
+	}
+	if _, err := os.Stat("/usr/sbin/ioreg"); err == nil {
+		if res := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/usr/sbin/ioreg", "-l"}}); res.ExitCode == 0 || res.Stdout != "" {
+			t.Errorf("/usr/sbin/ioreg ran under the Wall: %+v", res)
+		}
+	}
+
+	// 2. Homebrew OpenSSL config & node startup, without exposing
+	//    /opt/homebrew/etc directory listings or sibling files.
+	if _, err := os.Stat("/opt/homebrew/etc/openssl@3/openssl.cnf"); err == nil {
+		if res := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/usr/bin/head", "-n", "1", "/opt/homebrew/etc/openssl@3/openssl.cnf"}}); res.ExitCode != 0 || res.Stdout == "" {
+			t.Errorf("reading /opt/homebrew/etc/openssl@3/openssl.cnf under the Wall: %+v", res)
+		}
+		if res := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/bin/ls", "/opt/homebrew/etc"}}); res.ExitCode == 0 {
+			t.Errorf("/opt/homebrew/etc was listed under the Wall: %+v", res)
+		}
+		if res := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/bin/ls", "/opt/homebrew/etc/openssl@3"}}); res.ExitCode == 0 {
+			t.Errorf("/opt/homebrew/etc/openssl@3 was listed under the Wall: %+v", res)
+		}
+		if _, err := os.Stat("/opt/homebrew/etc/openssl@3/openssl.cnf.dist"); err == nil {
+			if res := w.run(w.settings, sandbox.HostToolRequest{Argv: []string{"/bin/cat", "/opt/homebrew/etc/openssl@3/openssl.cnf.dist"}}); res.ExitCode == 0 {
+				t.Errorf("unlisted sibling openssl.cnf.dist was read under the Wall: %+v", res)
+			}
+		}
+	}
+	if _, err := os.Stat("/opt/homebrew/bin/node"); err == nil {
+		res := w.run(w.settings, sandbox.HostToolRequest{
+			Argv: []string{"/opt/homebrew/bin/node", "-e", "const c = require('crypto'); console.log(c.createHash('sha256').update('zeolite').digest('hex').slice(0, 8))"},
+		})
+		if res.ExitCode != 0 || len(strings.TrimSpace(res.Stdout)) != 8 {
+			t.Errorf("Homebrew node crypto startup under the Wall: %+v", res)
+		}
 	}
 }

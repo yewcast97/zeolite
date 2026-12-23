@@ -20,10 +20,6 @@ import (
 )
 
 const (
-	// mcpTimeout is how long an agent is told to wait for an MCP server,
-	// where its registry has a place to say so: one call can take
-	// minutes, where an agent would by itself give up after seconds.
-	mcpTimeout = 65 * time.Minute
 	// reportInterval is how often the workstation's status is reported.
 	reportInterval = 2 * time.Second
 	// restartDelay is how long a daemon that exited stays down.
@@ -111,7 +107,10 @@ func browserCommand(port int, profileDir, userAgent string) []string {
 		"--disable-quic",
 		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 		"--enforce-webrtc-ip-permission-check",
-		"--disable-features=DnsOverHttpsUpgrade,AsyncDns",
+		"--dns-over-https-mode=off",
+		"--disable-features=DnsOverHttpsUpgrade,AsyncDns,BuiltInDnsClient",
+		"--lang=en-US",
+		"--accept-lang=en-US",
 		"--disable-gpu-compositing",
 		"--use-gl=angle",
 		"--use-angle=swiftshader",

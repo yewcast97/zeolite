@@ -430,7 +430,7 @@ func (t *Tools) RemoveScratch(sandboxID string) error {
 // environment is what every Host Tool of a sandbox is given, and
 // nothing of the app's own: where its files go, which is its Scratch,
 // and where this Mac's programs are.
-func (t *Tools) environment(s Settings, sc scratch, customSDKRoot bool) []string {
+func (t *Tools) environment(s Settings, sc scratch, customSDKRoot, customCyclesArchives bool) []string {
 	env := []string{
 		"PATH=" + t.path(s),
 		"HOME=" + sc.home,
@@ -449,12 +449,17 @@ func (t *Tools) environment(s Settings, sc scratch, customSDKRoot bool) []string
 	if s.GPU {
 		env = append(env,
 			sandbox.HostToolCacheEnv+"="+sc.userCache+"/",
+		)
+		if !customCyclesArchives {
 			// Blender is signed so that nothing is loaded into it, the
 			// GPU Shim neither. Its renderer keeps compiled kernels in
 			// Metal's binary archives, which end the program where the
 			// user's cache folder is not known: this is its own switch
-			// that turns them off.
-			"CYCLES_METAL_DISABLE_BINARY_ARCHIVES=1",
+			// that turns them off unless a locally re-signed Scratch copy
+			// overrides it.
+			env = append(env, sandbox.HostToolCyclesBinaryArchivesEnv+"=1")
+		}
+		env = append(env,
 			// Where bash and zsh find the Shell Startup File.
 			"BASH_ENV="+t.gpu.startup,
 			"ZDOTDIR="+t.gpu.dir,
@@ -486,16 +491,18 @@ func (t *Tools) command(s Settings, sc scratch, shared string, r sandbox.HostToo
 	}
 	sort.Strings(names)
 	_, customSDKRoot := r.Env["SDKROOT"]
+	_, customCyclesArchives := r.Env[sandbox.HostToolCyclesBinaryArchivesEnv]
 	env := make([]string, 0, len(names)+12)
 	for _, name := range names {
-		if name == "SDKROOT" && r.Env[name] == "" {
+		if (name == "SDKROOT" || name == sandbox.HostToolCyclesBinaryArchivesEnv) && r.Env[name] == "" {
 			continue
 		}
 		env = append(env, name+"="+r.Env[name])
 	}
 	// The app's fixed environment comes last so no request entry can
-	// override it. SDKROOT is defaulted only when the request did not set it.
-	cmd.Env = append(env, t.environment(s, sc, customSDKRoot)...)
+	// override it. SDKROOT and CYCLES_METAL_DISABLE_BINARY_ARCHIVES are
+	// defaulted only when the request did not set them.
+	cmd.Env = append(env, t.environment(s, sc, customSDKRoot, customCyclesArchives)...)
 	// No standard input: exec gives the null device. A process group of
 	// its own, so that the run's every process ends with it.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

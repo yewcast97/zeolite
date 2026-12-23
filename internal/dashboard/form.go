@@ -310,7 +310,7 @@ func (d *draft) config(base sandbox.Config) (sandbox.Config, []sandbox.FieldErro
 		MemoryMB: int(math.Round(d.memoryGB.Peek() * mbPerGB)),
 		ShmMB:    int(math.Round(d.shmGB.Peek() * mbPerGB)),
 	}
-	cfg.SharedFolder = d.sharedFolderPeek()
+	cfg.SharedFolder = d.sharedFolder()
 	if d.folderChoice.Peek() == sharedFolderNew && cfg.SharedFolder == "" {
 		errs = append(errs, sandbox.FieldError{Field: sandbox.FieldSharedFolder, Message: "Name the new Shared Folder, or choose " + sharedFolderNone})
 	}
@@ -576,6 +576,7 @@ func (v *sandboxView) exitsField(ifc *interfaceDraft, key string, label func() s
 		}
 	})
 	cb.Input.Placeholder("e.g. 93.184.216.34").
+		InputMethod(false).
 		OnSubmit(func() {
 			if !cb.Open() || !cb.Filtering() {
 				return
@@ -675,7 +676,7 @@ func resourceInput(key string, value *ui.Signal[float64], lo, hi float64) {
 			return true
 		}).
 		Children(func() {
-			ui.TextInput(text).Style(s.Width(fieldNarrow), s.MinWidth(0)).
+			ui.TextInput(text).InputMethod(false).Style(s.Width(fieldNarrow), s.MinWidth(0)).
 				OnFocus(func(in bool) {
 					if !in {
 						text.Set(format(value.Peek()))
@@ -715,25 +716,14 @@ const (
 
 // sharedFolder is the name of the Shared Folder the draft gives the
 // sandbox, empty for none: the one chosen, or the one typed for a new
-// one. Calling it inside a reactive binding subscribes to folderChoice
-// and newFolder.
+// one. Signal.Get subscribes inside reactive bindings and reads once in
+// handlers and tests.
 func (d *draft) sharedFolder() string {
 	switch choice := d.folderChoice.Get(); choice {
 	case sharedFolderNone:
 		return ""
 	case sharedFolderNew:
 		return strings.TrimSpace(d.newFolder.Get())
-	default:
-		return choice
-	}
-}
-
-func (d *draft) sharedFolderPeek() string {
-	switch choice := d.folderChoice.Peek(); choice {
-	case sharedFolderNone:
-		return ""
-	case sharedFolderNew:
-		return strings.TrimSpace(d.newFolder.Peek())
 	default:
 		return choice
 	}
@@ -755,8 +745,8 @@ func (v *sandboxView) sharedFolderField(row formRow) {
 					names := v.d.sharedFolderNames()
 					choices := append([]string{sharedFolderNone}, names...)
 					// The one the draft holds is offered though it is there no longer.
-					choice := d.folderChoice.Peek()
-					if d.sharedFolderPeek() != "" && choice != sharedFolderNew && !slices.Contains(names, choice) {
+					choice := d.folderChoice.Get()
+					if d.sharedFolder() != "" && choice != sharedFolderNew && !slices.Contains(names, choice) {
 						choices = append(choices, choice)
 					}
 					return append(choices, sharedFolderNew)
@@ -764,7 +754,7 @@ func (v *sandboxView) sharedFolderField(row formRow) {
 			})
 			ui.Show(func() bool { return d.folderChoice.Get() == sharedFolderNew }, func() {
 				row("", "", s.Center, func() {
-					ui.TextInput(d.newFolder).Placeholder("research").
+					ui.TextInput(d.newFolder).Placeholder("research").InputMethod(false).
 						Key("shared-folder-new").Label(newSharedFolderName).AutoFocus().Style(s.Grow(1))
 				})
 			})
@@ -780,33 +770,19 @@ func (v *sandboxView) sharedFolderField(row formRow) {
 func (v *sandboxView) allowedApplicationRows(row formRow) {
 	d := v.draft
 	v.d.maybeListApplications()
-	held := func(apps []*applicationDraft, name string, but *applicationDraft, track bool) bool {
+	held := func(apps []*applicationDraft, name string, but *applicationDraft) bool {
 		for _, application := range apps {
-			if application == but {
-				continue
-			}
-			cur := application.name.Peek()
-			if track {
-				cur = application.name.Get()
-			}
-			if cur == name {
+			if application != but && application.name.Get() == name {
 				return true
 			}
 		}
 		return false
 	}
-	nextOffer := func(track bool) string {
-		var offered []string
-		var apps []*applicationDraft
-		if track {
-			offered = v.d.applications.Get()
-			apps = d.applications.Get()
-		} else {
-			offered = v.d.applications.Peek()
-			apps = d.applications.Peek()
-		}
+	nextOffer := func() string {
+		offered := v.d.applications.Get()
+		apps := d.applications.Get()
 		for _, name := range offered {
-			if !held(apps, name, nil, track) {
+			if !held(apps, name, nil) {
 				return name
 			}
 		}
@@ -814,9 +790,9 @@ func (v *sandboxView) allowedApplicationRows(row formRow) {
 	}
 	row("Allowed Applications", allowedApplicationsHelp, s.Center, func() {
 		ui.Text("Allowed Applications").Style(s.Grow(1))
-		ui.Show(func() bool { return nextOffer(true) != "" }, func() {
+		ui.Show(func() bool { return nextOffer() != "" }, func() {
 			glyphButton("host-tools-application-add", glyphAdd, "Add Allowed Application").OnClick(func() {
-				if next := nextOffer(false); next != "" {
+				if next := nextOffer(); next != "" {
 					d.addApplication(next)
 				}
 			})
@@ -827,15 +803,15 @@ func (v *sandboxView) allowedApplicationRows(row formRow) {
 		num := func() string { return fmt.Sprint(slices.Index(d.applications.Get(), application) + 1) }
 		row("", "", s.Center, func() {
 			ui.Select(application.name, func() []string {
-				offered := v.d.applications.Peek()
-				apps := d.applications.Peek()
+				offered := v.d.applications.Get()
+				apps := d.applications.Get()
 				choices := []string{}
 				for _, name := range offered {
-					if !held(apps, name, application, false) {
+					if !held(apps, name, application) {
 						choices = append(choices, name)
 					}
 				}
-				cur := application.name.Peek()
+				cur := application.name.Get()
 				if !slices.Contains(choices, cur) {
 					choices = append(choices, cur)
 				}

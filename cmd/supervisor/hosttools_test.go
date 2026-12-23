@@ -370,6 +370,7 @@ func TestTheServerTellsAnAgentOfHostTools(t *testing.T) {
 		"Of your files the program sees /workspace/shared and nothing else", "no other file of the Mac",
 		"its own `$HOME`, `$TMPDIR` and `$XDG_CACHE_HOME`", "persist across `run` calls", "into `$HOME/Library`",
 		"fetch yourself, built for macOS, into /workspace/shared",
+		"To lower CPU priority or run on efficiency cores, use `nice` or `/usr/sbin/taskpolicy`",
 		"The Mac's GPU is not given", "The Mac's name is not given",
 		"Homebrew under /opt/homebrew, the system's tools and its compilers, and nothing of /Applications: ask your user for an application you need.",
 	} {
@@ -397,6 +398,7 @@ func TestTheServerTellsAnAgentOfHostTools(t *testing.T) {
 	for _, want := range []string{
 		"The Mac's GPU is given", "The Mac's name is given", "when bash or zsh starts it", "Homebrew's and started by its name",
 		"Start it through bash", "`sh` as the program of `argv` is started as bash",
+		"CYCLES_METAL_DISABLE_BINARY_ARCHIVES=1", "CYCLES_METAL_DISABLE_BINARY_ARCHIVES=0",
 	} {
 		if !strings.Contains(description, want) {
 			t.Errorf("with the GPU and the name the tool's description does not say %q:\n%s", want, description)
@@ -786,5 +788,93 @@ func TestMCPServerErrorsAndDuplicateInFlightID(t *testing.T) {
 	case <-cancelled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("first call's cancel channel was leaked after duplicate id")
+	}
+}
+
+func TestMCPServerEmitsProgressNotificationsWhenRequested(t *testing.T) {
+	prev := mcpProgressInterval
+	mcpProgressInterval = 15 * time.Millisecond
+	t.Cleanup(func() { mcpProgressInterval = prev })
+
+	release := make(chan struct{})
+	srv := mcpServer{
+		name: "test",
+		tools: []mcpTool{{
+			name:   "slow",
+			schema: noArguments,
+			call: func(_ json.RawMessage, stop <-chan struct{}) (string, bool, *rpcError) {
+				select {
+				case <-release:
+					return "done", false, nil
+				case <-stop:
+					return "cancelled", true, nil
+				}
+			},
+		}},
+	}
+	c := serveClient(t, srv)
+
+	// 1. Call with _meta.progressToken emits monotonically increasing
+	//    notifications/progress messages before the final reply.
+	c.send(`{"jsonrpc":"2.0","id":"call-1","method":"tools/call","params":{"name":"slow","arguments":{},"_meta":{"progressToken":"tok-99"}}}`)
+	var steps []float64
+	for len(steps) < 2 {
+		line, err := c.out.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg struct {
+			Method string `json:"method"`
+			Params struct {
+				ProgressToken string  `json:"progressToken"`
+				Progress      float64 `json:"progress"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(line, &msg); err != nil {
+			t.Fatalf("unmarshaling progress message %q: %v", line, err)
+		}
+		if msg.Method != "notifications/progress" || msg.Params.ProgressToken != "tok-99" {
+			t.Fatalf("unexpected notification %s", line)
+		}
+		steps = append(steps, msg.Params.Progress)
+	}
+	if !(steps[0] == 1 && steps[1] == 2) {
+		t.Errorf("progress steps = %v, want [1 2]", steps)
+	}
+	close(release)
+
+	// Drain any remaining progress message sent before release was observed,
+	// then assert the final reply arrives cleanly and no progress follows it.
+	for {
+		line, err := c.out.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg struct {
+			ID     string         `json:"id"`
+			Method string         `json:"method"`
+			Result map[string]any `json:"result"`
+		}
+		if err := json.Unmarshal(line, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Method == "notifications/progress" {
+			continue
+		}
+		if msg.ID != "call-1" {
+			t.Fatalf("expected reply for call-1, got %s", line)
+		}
+		if said, failed := text(msg.Result); failed || said != "done" {
+			t.Errorf("final reply = (%q, %v), want (\"done\", false)", said, failed)
+		}
+		break
+	}
+
+	// 2. Call without progressToken sends zero progress notifications, and
+	//    ping replies straight away after completion.
+	time.Sleep(35 * time.Millisecond)
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+	if id, _, _ := c.reply(); id != "2" {
+		t.Errorf("ping reply id = %q, want 2 (no trailing progress allowed)", id)
 	}
 }

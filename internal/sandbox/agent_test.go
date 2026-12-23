@@ -51,14 +51,15 @@ func TestKnownAgents(t *testing.T) {
 		case !own && (strings.HasPrefix(r.File, "/") || strings.Contains(r.File, "..")):
 			t.Errorf("%s: its registry %q is not under the home", a.Title, r.File)
 		}
-		if (r.TimeoutKey == "") != (r.TimeoutUnit == 0) {
-			t.Errorf("%s: a timeout has a key and a unit, or neither: %+v", a.Title, r)
+		hasTimeout := r.TimeoutKey != "" || r.TimeoutVariable != ""
+		if hasTimeout != (r.TimeoutUnit != 0) || (r.TimeoutKey != "" && r.TimeoutVariable != "") {
+			t.Errorf("%s: a timeout has either a key or a variable, with a unit, or none: %+v", a.Title, r)
 		}
 		if r.Format == RegistryTOML && (r.CommandList || r.Enabled || r.Type != "") {
 			t.Errorf("%s: a TOML registry's server is its command and its arguments: %+v", a.Title, r)
 		}
 	}
-	if got := RegistryEnvironment(); len(got) != 1 || got["OPENCODE_CONFIG"] != "/tmp/zeolite/opencode.json" {
+	if got := RegistryEnvironment(); len(got) != 2 || got["OPENCODE_CONFIG"] != "/tmp/zeolite/opencode.json" || got["MCP_TOOL_TIMEOUT"] != "3900000" {
 		t.Errorf("a workstation's environment names the registries %v", got)
 	}
 	// Each speaks ACP by a command of plain words, which no shell reads

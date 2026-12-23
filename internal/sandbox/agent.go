@@ -1,6 +1,14 @@
 package sandbox
 
-import "time"
+import (
+	"strconv"
+	"time"
+)
+
+// MCPTimeout is how long an agent is told to wait for one call of an
+// MCP server, where its registry or environment has a place to say so:
+// longer than HostToolMaxSeconds so a run can reach its own time limit.
+const MCPTimeout = 65 * time.Minute
 
 // Agent is an agent the app knows: what the dashboard calls it, its
 // Agent Executable, the command by which it speaks ACP, and where it
@@ -61,10 +69,13 @@ type Registry struct {
 	// Enabled says that a server is switched on by "enabled".
 	Enabled bool
 	// TimeoutKey is the key under which a server says how long the agent
-	// waits for one call, and TimeoutUnit what its number counts; empty
-	// where the agent has no such key.
-	TimeoutKey  string
-	TimeoutUnit time.Duration
+	// waits for one call, TimeoutVariable the environment variable where
+	// the agent takes that wait from its environment instead, and
+	// TimeoutUnit what the number counts; empty where the agent has
+	// neither.
+	TimeoutKey      string
+	TimeoutVariable string
+	TimeoutUnit     time.Duration
 }
 
 // SupervisorDir is the folder of a workstation in which its supervisor
@@ -81,6 +92,7 @@ var KnownAgents = []Agent{
 	// which their user installs besides the agent.
 	{Title: "Claude Code", Executable: "claude", ACP: []string{"claude-agent-acp"}, Registry: Registry{
 		File: ".claude.json", Format: RegistryJSON, Servers: "mcpServers", Type: "stdio",
+		TimeoutVariable: "MCP_TOOL_TIMEOUT", TimeoutUnit: time.Millisecond,
 	}},
 	{Title: "Codex", Executable: "codex", ACP: []string{"codex-acp"}, Registry: Registry{
 		File: ".codex/config.toml", Format: RegistryTOML, Servers: "mcp_servers", TimeoutKey: "tool_timeout_sec", TimeoutUnit: time.Second,
@@ -116,13 +128,17 @@ func KnownAgent(executable string) (Agent, bool) {
 }
 
 // RegistryEnvironment is what a workstation's environment says of the
-// registries that are the app's own files: each agent's variable, and
-// the file it names.
+// registries that are the app's own files and of the MCP call waits
+// that agents take from their environment.
 func RegistryEnvironment() map[string]string {
 	env := map[string]string{}
 	for _, a := range KnownAgents {
-		if a.Registry.Variable != "" {
-			env[a.Registry.Variable] = a.Registry.File
+		r := a.Registry
+		if r.Variable != "" {
+			env[r.Variable] = r.File
+		}
+		if r.TimeoutVariable != "" && r.TimeoutUnit > 0 {
+			env[r.TimeoutVariable] = strconv.FormatInt(int64(MCPTimeout/r.TimeoutUnit), 10)
 		}
 	}
 	return env
